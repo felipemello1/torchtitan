@@ -13,6 +13,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
+import pytest
+
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.monarch import (
     provisioning,
@@ -22,8 +24,7 @@ from torchtitan.rl.actors.monarch.rollout_worker import RolloutWorkerActor
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.observability import metrics as m
 
-from torchtitan.rl.rollout import rollouter as rollouter_module, RolloutGroup
-from torchtitan.rl.rollout.curriculum import Curriculum
+from torchtitan.rl.rollout import RolloutGroup
 from torchtitan.rl.rollout.rollouter import (
     BaseRolloutWorker,
     MessageEnvRolloutWorker,
@@ -70,7 +71,6 @@ def test_rollout_worker_actor_builds_its_worker_and_inits_its_logger(
         RolloutWorkerActor.__init__(
             actor,
             worker_config=worker_config,
-            worker_kwargs={},
             num_threads=1,
             # Bound like the controller's; the worker overrides source and rank.
             structured_logger_init_fn=functools.partial(
@@ -174,92 +174,11 @@ def test_rollout_worker_reports_its_metrics() -> None:
     assert second_metrics["rollout_worker/thread_pool_lag_ms/max"] >= 250.0
     assert second_metrics["rollout_worker/ram_gib/max"] > 0.0
     assert second_metrics["rollout_worker/peak_ram_gib/max"] > 0.0
-    assert second_metrics["rollout_worker/host_memory_available_gib/min"] > 0.0
 
 
-class _BlockingWorker:
-    """Runs each group until it is cancelled."""
+class _CallEndpoint:
+    """An endpoint called on every worker of the mesh with `.call`."""
 
-    async def run_group(self, **kwargs) -> RolloutGroup:
-        await asyncio.Event().wait()
-
-
-def test_rollout_worker_cancel_group_stops_only_that_group() -> None:
-    async def run() -> None:
-        actor = object.__new__(RolloutWorkerActor)
-        RolloutWorkerActor.__init__(
-            actor,
-            worker_config=SimpleNamespace(build=_BlockingWorker),
-            worker_kwargs={},
-            num_threads=1,
-            structured_logger_init_fn=None,
-        )
-        # Each endpoint's own body, as in test_rollout_worker_reports_its_metrics.
-        run_group = RolloutWorkerActor.run_group._method.__wrapped__
-        cancel_group = RolloutWorkerActor.cancel_group._method.__wrapped__
-        kwargs = dict(
-            generate_fn=None,
-            release_session_fn=None,
-            sample=None,
-            group_size=1,
-            sampling=None,
-        )
-        group_3 = asyncio.create_task(run_group(actor, group_id=3, **kwargs))
-        group_4 = asyncio.create_task(run_group(actor, group_id=4, **kwargs))
-        await asyncio.sleep(0)
-
-        # Not on this worker: returns at once.
-        await cancel_group(actor, 7)
-        assert not group_3.done() and not group_4.done()
-
-        # Returns once group 3's run_group ended; group 4 keeps running.
-        await cancel_group(actor, 3)
-        assert group_3.cancelled()
-        assert not group_4.done()
-        assert list(actor._group_tasks) == [4]
-
-        group_4.cancel()
-        await asyncio.gather(group_4, return_exceptions=True)
-        assert actor._group_tasks == {}
-
-    asyncio.run(run())
-
-
-def test_cancel_group_does_not_raise_on_a_failed_or_stuck_cancel(monkeypatch) -> None:
-    async def run() -> None:
-        rollouter = _rollouter_without_datasets()
-        cancelled_group_ids = []
-
-        async def cancel(group_id: int) -> None:
-            cancelled_group_ids.append(group_id)
-
-        async def fail(group_id: int) -> None:
-            raise RuntimeError("worker gone")
-
-        async def hang(group_id: int) -> None:
-            await asyncio.Event().wait()
-
-        rollouter._worker_actors = SimpleNamespace(
-            cancel_group=SimpleNamespace(call=cancel)
-        )
-        await rollouter.cancel_group(5)
-        assert cancelled_group_ids == [5]
-
-        # Neither raises: the caller's rollout loop keeps serving groups.
-        rollouter._worker_actors = SimpleNamespace(
-            cancel_group=SimpleNamespace(call=fail)
-        )
-        await rollouter.cancel_group(6)
-        monkeypatch.setattr(rollouter_module, "_RUN_GROUP_DRAIN_TIMEOUT_S", 0.0)
-        rollouter._worker_actors = SimpleNamespace(
-            cancel_group=SimpleNamespace(call=hang)
-        )
-        await rollouter.cancel_group(7)
-
-    asyncio.run(run())
-
-
-class _SetupEndpoint:
     def __init__(self) -> None:
         self.calls: list[dict] = []
 
@@ -269,12 +188,16 @@ class _SetupEndpoint:
 
 class _WorkerActorMesh:
     def __init__(self) -> None:
-        self.setup_async = _SetupEndpoint()
+        self.setup_async = _CallEndpoint()
         self.run_group = _ChooseRunGroupEndpoint()
+        self.close = _CallEndpoint()
         self.stopped = False
+        # How many times `close` ran when the workers stopped.
+        self.close_calls_at_stop: int | None = None
 
     async def stop(self) -> None:
         self.stopped = True
+        self.close_calls_at_stop = len(self.close.calls)
 
 
 class _WorkerMesh:
@@ -309,13 +232,14 @@ def _rollouter_without_datasets() -> Rollouter:
     worker_config = WorkerConfig()
     rollouter = object.__new__(Rollouter)
     rollouter._config = SimpleNamespace(
-        worker=worker_config, rollouts_per_worker=7, rollouts_per_thread=4
+        worker=worker_config,
+        rollouts_per_worker=7,
+        rollouts_per_thread=4,
+        run_group_drain_timeout_s=30.0,
+        worker_close_timeout_s=60.0,
     )
     # 20 training rollouts in flight / 7 per worker -> 3 workers
     rollouter._max_rollouts_in_flight = 20
-    rollouter._curriculum = Curriculum.Config().build()
-    rollouter._step = 0
-    rollouter._summaries = {}
     rollouter._worker_actors = None
     rollouter._actor_system = None
     rollouter._inflight_run_group_calls = set()
@@ -366,7 +290,6 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
         # The actor gets the worker's own config, not the whole Rollouter config.
         assert kwargs == {
             "worker_config": rollouter._config.worker,
-            "worker_kwargs": {},
             "num_threads": 2,
             "structured_logger_init_fn": structured_logger_init_fn,
         }
@@ -379,7 +302,8 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
             }
         ]
         await rollouter.close()
-        assert worker_mesh.actor_mesh.stopped
+        # The workers' close ran once, before they stopped.
+        assert worker_mesh.actor_mesh.close_calls_at_stop == 1
         assert worker_mesh.stopped
 
     asyncio.run(run())
@@ -471,9 +395,9 @@ def test_close_waits_for_run_group_of_cancelled_caller(monkeypatch) -> None:
 
 def test_close_stops_waiting_after_drain_timeout(monkeypatch) -> None:
     async def run() -> None:
-        monkeypatch.setattr(rollouter_module, "_RUN_GROUP_DRAIN_TIMEOUT_S", 0.0)
         actor_mesh = _WorkerActorMesh()
         rollouter = _rollouter_without_datasets()
+        rollouter._config.run_group_drain_timeout_s = 0.0
         worker_mesh = await _setup(rollouter, actor_mesh, monkeypatch)
         await _dispatch_then_cancel_caller(rollouter, actor_mesh)
 
@@ -483,3 +407,53 @@ def test_close_stops_waiting_after_drain_timeout(monkeypatch) -> None:
         assert not rollouter._inflight_run_group_calls
 
     asyncio.run(run())
+
+
+class _HangingCallEndpoint(_CallEndpoint):
+    """Records each `.call(...)`, which then never returns."""
+
+    async def call(self, **kwargs) -> None:
+        self.calls.append(kwargs)
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("close_ends_with", ["return", "hang"])
+def test_close_closes_the_workers_then_stops_them(
+    close_ends_with, monkeypatch, caplog
+) -> None:
+    """The workers get `close`. If it hangs, `close` waits `worker_close_timeout_s`, then stops
+    the workers anyway."""
+
+    async def run() -> _WorkerMesh:
+        actor_mesh = _WorkerActorMesh()
+        if close_ends_with == "hang":
+            actor_mesh.close = _HangingCallEndpoint()
+        rollouter = _rollouter_without_datasets()
+        rollouter._config.worker_close_timeout_s = 0.05
+        worker_mesh = await _setup(rollouter, actor_mesh, monkeypatch)
+        await rollouter.close()
+        return worker_mesh
+
+    worker_mesh = asyncio.run(run())
+    # The workers stop once, after their close was called.
+    assert worker_mesh.actor_mesh.close_calls_at_stop == 1
+    assert worker_mesh.stopped
+    assert ("still closing after" in caplog.text) == (close_ends_with == "hang")
+
+
+def test_close_stops_the_pool_of_a_spawn_that_failed() -> None:
+    """`spawn_rollout_workers` raised: no worker handle, but the pool still stops."""
+    stop_calls = []
+
+    async def stop_rollout_workers() -> None:
+        stop_calls.append(True)
+
+    async def run() -> None:
+        rollouter = _rollouter_without_datasets()
+        rollouter._actor_system = SimpleNamespace(
+            stop_rollout_workers=stop_rollout_workers
+        )
+        await rollouter.close()
+
+    asyncio.run(run())
+    assert stop_calls == [True]
