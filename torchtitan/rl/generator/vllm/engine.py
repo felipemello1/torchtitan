@@ -154,8 +154,10 @@ class VLLMEngine(GenerationEngine):
         - Weights: the draft shares the target's embedding and lm_head storage, so it sees
           their updates. Its own layers (`mtp.*`) keep the checkpoint's weights, so
           acceptance can fall as the policy drifts.
+        - With `session_kv_holder`, prefix hits keep the last block vLLM drops by default
+          for drafts (see `_build_engine_args`).
         - Not supported with `cuda_graph.mode="FULL"` (use FULL_DECODE_ONLY),
-          `session_kv_holder`, `debug.batch_invariant` or models with a vision encoder."""
+          `debug.batch_invariant` or models with a vision encoder."""
 
         def __post_init__(self) -> None:
             GenerationEngine.Config.__post_init__(self)
@@ -168,14 +170,6 @@ class VLLMEngine(GenerationEngine):
                     f"num_speculative_tokens={self.num_speculative_tokens} needs "
                     'cuda_graph.mode="FULL_DECODE_ONLY" or "NONE": with drafts, vLLM\'s GDN '
                     "metadata builder supports CUDA graphs for decode steps only"
-                )
-            if self.num_speculative_tokens > 0 and self.session_kv_holder is not None:
-                # TODO: support it, so sessions keep their KV between turns with MTP on. vLLM
-                # drops the last cached block for MTP drafts, which moves the holder's replay
-                # point; try SpeculativeConfig.disable_eagle_block_drop.
-                raise ValueError(
-                    f"num_speculative_tokens={self.num_speculative_tokens} does not support "
-                    "session_kv_holder yet"
                 )
 
     def __init__(
@@ -408,6 +402,11 @@ class VLLMEngine(GenerationEngine):
                 # own pick (FlashInfer) has no block size in common with CUSTOM's
                 # 128-token pages (FA4 on SM100).
                 "attention_backend": attention_backend,
+                # vLLM drops the last block of each prefix hit for drafts: the draft's KV at
+                # a block's last token was built from the next token, which another sequence
+                # may not share. The session KV holder holds hits without that drop. Keeping
+                # the block can lower acceptance, never change the target's distribution.
+                "disable_eagle_block_drop": self.config.session_kv_holder is not None,
             }
         vllm_compilation_config = self.config.cuda_graph.get_vllm_compilation_config(
             max_num_seqs=max_num_seqs,
