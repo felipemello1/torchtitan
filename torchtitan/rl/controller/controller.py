@@ -1697,6 +1697,7 @@ class Controller(Configurable):
                         ],
                         *self._group_buffer.metrics(),
                         *admission_metrics,
+                        *self._rollouter.curriculum_metrics(),
                         *time_metrics,
                         # The event loop's longest delay, and how many ms late it ran per second
                         *self._event_loop_lag.flush(),
