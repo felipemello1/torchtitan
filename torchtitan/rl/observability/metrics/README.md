@@ -251,6 +251,8 @@ With `SimpleCPUOffloadConnector`, it exports what the CPU KV cache stores and fa
   state was missing. A next block still on the GPU counts toward neither cause.
 - `vllm.cpu_kv.stored_blocks` (counter): blocks copied to the CPU cache.
 - `vllm.cpu_kv.gdn_state_blocks` (gauge): CPU cache blocks of GDN state groups (vLLM `MambaSpec`).
+- `vllm.cpu_kv.refreshed_blocks` (counter): CPU copies moved to the keep end when the session KV holder
+  evicted their session from the GPU.
 
 #### Prefix-cache hit rate
 

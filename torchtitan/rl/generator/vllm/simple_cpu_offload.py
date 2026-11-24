@@ -48,6 +48,7 @@ class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
         gpu_evicted_blocks{"yes"|"no"}       hashed GPU blocks reused, by whether the CPU had a copy
         broken_chain_requests/tokens{cause}  prompts whose hit stopped before blocks on the CPU
         num_stored_blocks                    blocks copied to the CPU
+        num_refreshed_blocks                 CPU copies `refresh_session_cache` moved
         num_cpu_gdn_state_blocks             CPU blocks of GDN state groups (vLLM `MambaSpec`),
                                              scanned every VLLM_LOG_STATS_INTERVAL seconds
     """
@@ -69,6 +70,7 @@ class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
         self.broken_chain_requests = {"hole": 0, "no_state": 0}
         self.broken_chain_tokens = {"hole": 0, "no_state": 0}
         self.num_stored_blocks = 0
+        self.num_refreshed_blocks = 0
         self.num_cpu_gdn_state_blocks = 0
         self._next_cpu_scan_time = 0.0
         self._gpu_block_pool: BlockPool | None = None
@@ -248,6 +250,37 @@ class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
         for block in ordered_blocks:
             pool.free_block_queue.remove(block)
         pool.free_block_queue.prepend_n(ordered_blocks)
+
+    def refresh_session_cache(self, blocks: list[KVCacheBlock]) -> None:
+        """Move the CPU copies of these GPU blocks to the keep end of the CPU LRU, in order.
+
+        The first block's copy is evicted first among them. Copies in use (`ref_cnt > 0`) are
+        not in the free queue and stay where they are.
+
+        Example, CPU free queue from the evict end: [x, a, y, b]
+            refresh_session_cache([GPU block b, GPU block a])  ->  [x, y, b, a]
+        """
+        # TODO: replace these free-queue moves with upstream session eviction hints
+        # (https://github.com/vllm-project/vllm/issues/51428). A refresh in vLLM's lazy walk,
+        # which skips blocks the CPU already holds, would also cover engines without the holder.
+        pool = self.scheduler_manager.cpu_block_pool
+        copies = []
+        for block in blocks:
+            cached = pool.cached_block_hash_to_block._cache.get(block.block_hash)
+            if cached is None:
+                continue
+            # Simultaneous saves may cache several copies of a hash; block ids agree across TP ranks.
+            same_hash = (
+                [cached[block_id] for block_id in sorted(cached)]
+                if isinstance(cached, dict)
+                else [cached]
+            )
+            copies.extend(copy for copy in same_hash if copy.ref_cnt == 0)
+
+        for copy in copies:
+            pool.free_block_queue.remove(copy)
+        pool.free_block_queue.append_n(copies)
+        self.num_refreshed_blocks += len(copies)
 
 
 class _CPUCopyEvictionCounter(KVCacheMetricsCollector):

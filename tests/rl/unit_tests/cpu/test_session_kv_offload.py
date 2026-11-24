@@ -251,3 +251,37 @@ def test_store_count_and_cpu_gdn_state_scan():
     assert connector.num_stored_blocks == 4
     # Only the MambaSpec group's block: attention and sliding-window blocks are not GDN states.
     assert connector.num_cpu_gdn_state_blocks == 1
+
+
+def test_refresh_moves_cpu_copies_to_the_keep_end_in_the_given_order():
+    cpu_pool = BlockPool(7, True, 16)
+    a, b, x, a_copy, pinned = cpu_pool.get_new_blocks(5)
+    # The second copy of "a" is cached first: duplicates must still move in block-id order.
+    for block, block_hash in (
+        (a_copy, b"a"),
+        (a, b"a"),
+        (b, b"b"),
+        (x, b"x"),
+        (pinned, b"c"),
+    ):
+        cpu_pool._insert_block_hash(
+            make_block_hash_with_group_id(block_hash, 0), block, num_tokens=16
+        )
+    cpu_pool.free_blocks([a, b, x, a_copy])
+    (never_used,) = [
+        block for block in cpu_pool.blocks[1:] if block not in (a, b, x, a_copy, pinned)
+    ]
+    gpu_pool = BlockPool(4, True, 16)
+    gpu_b, gpu_a, gpu_c = gpu_pool.get_new_blocks(3)
+    for block, block_hash in ((gpu_b, b"b"), (gpu_a, b"a"), (gpu_c, b"c")):
+        gpu_pool._insert_block_hash(
+            make_block_hash_with_group_id(block_hash, 0), block, num_tokens=16
+        )
+    connector = _connector(cpu_pool)
+
+    connector.refresh_session_cache([gpu_b, gpu_a, gpu_c])
+
+    # The pinned copy of "c" (ref_cnt 1) is not in the free queue and stays out of it.
+    assert connector.num_refreshed_blocks == 3
+    assert cpu_pool.get_num_free_blocks() == 5
+    assert cpu_pool.get_new_blocks(5) == [never_used, x, b, a, a_copy]
