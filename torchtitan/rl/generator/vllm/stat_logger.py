@@ -454,6 +454,11 @@ class VllmOtelStatLogger(Configurable, StatLoggerBase):
                 callbacks=read(lambda: connector.num_refreshed_blocks),
                 unit="block",
             )
+            meter.create_observable_counter(
+                "vllm.cpu_kv.demoted_blocks",
+                callbacks=read(lambda: connector.num_demoted_blocks),
+                unit="block",
+            )
 
     def record(
         self,

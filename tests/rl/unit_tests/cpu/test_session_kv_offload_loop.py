@@ -286,6 +286,7 @@ def test_sessions_cycle_through_holder_evictions_refreshes_and_cpu_loads(schedul
 
     assert holder.num_evicted > 0
     assert connector.num_refreshed_blocks > 0
+    assert connector.num_demoted_blocks > 0
     assert connector.num_stored_blocks > 0
     assert num_cpu_loads > 0
     assert sum(connector.gpu_evicted_blocks.values()) > 0

@@ -49,6 +49,7 @@ class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
         broken_chain_requests/tokens{cause}  prompts whose hit stopped before blocks on the CPU
         num_stored_blocks                    blocks copied to the CPU
         num_refreshed_blocks                 CPU copies `refresh_session_cache` moved
+        num_demoted_blocks                   CPU copies `demote_session_cache` moved
         num_cpu_gdn_state_blocks             CPU blocks of GDN state groups (vLLM `MambaSpec`),
                                              scanned every VLLM_LOG_STATS_INTERVAL seconds
     """
@@ -71,6 +72,7 @@ class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
         self.broken_chain_tokens = {"hole": 0, "no_state": 0}
         self.num_stored_blocks = 0
         self.num_refreshed_blocks = 0
+        self.num_demoted_blocks = 0
         self.num_cpu_gdn_state_blocks = 0
         self._next_cpu_scan_time = 0.0
         self._gpu_block_pool: BlockPool | None = None
@@ -219,8 +221,11 @@ class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
 
     def release_session_cache(
         self, block_hashes: set[BlockHash], active_hashes: set[BlockHash]
-    ) -> None:
-        """Make unused CPU blocks the next evicted, preserving their cached data."""
+    ) -> int:
+        """Make unused CPU blocks the next evicted, preserving their cached data.
+
+        Returns the number of CPU blocks moved.
+        """
         manager = self.scheduler_manager
         assert manager is not None
         pool = manager.cpu_block_pool
@@ -250,6 +255,18 @@ class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
         for block in ordered_blocks:
             pool.free_block_queue.remove(block)
         pool.free_block_queue.prepend_n(ordered_blocks)
+        return len(ordered_blocks)
+
+    def demote_session_cache(
+        self, block_hashes: set[BlockHash], active_hashes: set[BlockHash]
+    ) -> None:
+        """Make a running session's CPU copies the next evicted: the GPU holds the session again.
+
+        The same move as `release_session_cache`, counted apart, in `num_demoted_blocks`.
+        """
+        self.num_demoted_blocks += self.release_session_cache(
+            block_hashes, active_hashes
+        )
 
     def refresh_session_cache(self, blocks: list[KVCacheBlock]) -> None:
         """Move the CPU copies of these GPU blocks to the keep end of the CPU LRU, in order.

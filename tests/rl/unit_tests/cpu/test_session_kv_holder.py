@@ -599,3 +599,23 @@ def test_release_and_an_aborted_last_turn_refresh_nothing(manager, aborted_by):
 
     assert holder.num_sessions == 0 and holder.num_evicted == 1
     connector.refresh_session_cache.assert_not_called()
+
+
+def test_prefill_done_demotes_cpu_copies_an_idle_sibling_does_not_need(manager):
+    connector = _offload_connector()
+    requests = {}
+    holder = _holder(manager, requests, offload_connector=connector)
+    _finished_turn(manager, holder, requests, "idle", list(range(50)))
+    idle_hashes = set(holder._cpu_sessions["idle"][1])
+    connector.demote_session_cache.reset_mock()
+
+    # A GRPO sibling: same prompt, and its turn is running.
+    running = _request("running", list(range(50)) + [900, 901])
+    requests["running"] = running
+    holder.track("running", session_id="running", group_id=0)
+    _prefill(manager, running)
+    holder.after_step()
+
+    connector.demote_session_cache.assert_called_once_with(
+        set(running.block_hashes), idle_hashes
+    )

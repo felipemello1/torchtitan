@@ -86,6 +86,11 @@ session's CPU copies to the keep end of the CPU LRU
 without this a session that ran many turns on GPU hits holds the oldest copies and
 loses them first. A session whose last request aborted is not refreshed.
 
+When a turn's prefill finishes, the GPU holds the session again, so the holder moves
+its CPU copies to the evict end (`connector.demote_session_cache(hashes,
+active_hashes)`). The CPU cache then keeps idle sessions longest. Blocks an idle
+session or a queued request still needs, such as a group's shared prompt, stay.
+
 ## Multi-GPU coordination
 
 Each TP scheduler queries its local CPU cache. The

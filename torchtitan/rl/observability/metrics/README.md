@@ -253,6 +253,8 @@ With `SimpleCPUOffloadConnector`, it exports what the CPU KV cache stores and fa
 - `vllm.cpu_kv.gdn_state_blocks` (gauge): CPU cache blocks of GDN state groups (vLLM `MambaSpec`).
 - `vllm.cpu_kv.refreshed_blocks` (counter): CPU copies moved to the keep end when the session KV holder
   evicted their session from the GPU.
+- `vllm.cpu_kv.demoted_blocks` (counter): CPU copies moved to the evict end when a turn's prefill finished
+  (the GPU holds the session again).
 
 #### Prefix-cache hit rate
 

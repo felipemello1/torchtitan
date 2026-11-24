@@ -470,6 +470,7 @@ def test_observe_kv_reuse_exports_holder_and_connector_counters(
         num_stored_blocks=9,
         num_cpu_gdn_state_blocks=3,
         num_refreshed_blocks=11,
+        num_demoted_blocks=13,
     )
 
     log.observe_kv_reuse(holder=holder, connector=connector if with_connector else None)
@@ -499,6 +500,7 @@ def test_observe_kv_reuse_exports_holder_and_connector_counters(
             "vllm.cpu_kv.stored_blocks",
             "vllm.cpu_kv.gdn_state_blocks",
             "vllm.cpu_kv.refreshed_blocks",
+            "vllm.cpu_kv.demoted_blocks",
         )
     }
     assert values == {
@@ -509,6 +511,7 @@ def test_observe_kv_reuse_exports_holder_and_connector_counters(
         "vllm.cpu_kv.stored_blocks": 9,
         "vllm.cpu_kv.gdn_state_blocks": 3,
         "vllm.cpu_kv.refreshed_blocks": 11,
+        "vllm.cpu_kv.demoted_blocks": 13,
     }
 
     def by_attribute(name: str, attribute: str) -> dict[str, int]:

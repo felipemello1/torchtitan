@@ -68,7 +68,8 @@ class VLLMSessionKVHolder(Configurable):
         scheduler: The vLLM v1 scheduler of this rank's in-process engine.
         offload_connector: Optional connector with ``get_pending_save_ids()``,
             ``release_session_cache(released_hashes, active_hashes)``,
-            ``refresh_session_cache(blocks)`` and ``pop_cached_tokens(request_id)``.
+            ``refresh_session_cache(blocks)``, ``demote_session_cache(hashes, active_hashes)``
+            and ``pop_cached_tokens(request_id)``.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -176,6 +177,8 @@ class VLLMSessionKVHolder(Configurable):
                 if self._offload_connector is not None:
                     self._count_lost_prefix(request, session_id)
                 self._hold(request, session_id, group_id)
+                if self._offload_connector is not None:
+                    self._demote_cpu_copies(request)
 
         if self._offload_connector is not None:
             self._release_cpu_cache()
@@ -218,6 +221,35 @@ class VLLMSessionKVHolder(Configurable):
                 return
             if session_id not in running_sessions:
                 self._evict(session_id)
+
+    def _demote_cpu_copies(self, request: Request) -> None:
+        """Move this running turn's CPU copies to the evict end: the GPU holds the session again.
+
+            CPU free queue, evict end first:  [s2 copies] [s1 copies]
+            s1's prefill is done:             [s1 copies] [s2 copies]
+
+        Copies an idle session or a queued request still needs (a GRPO group's shared prompt) stay.
+        """
+        running = {
+            session
+            for _, session, _, prefill_seen in self._live.values()
+            if prefill_seen
+        }
+        active_hashes = set().union(
+            *(
+                hashes
+                for session, (_, hashes) in self._cpu_sessions.items()
+                if session not in running
+            ),
+            *(
+                queued.block_hashes
+                for queued, _, _, prefill_seen in self._live.values()
+                if not prefill_seen
+            ),
+        )
+        self._offload_connector.demote_session_cache(
+            set(request.block_hashes), active_hashes
+        )
 
     def _evict(self, session_id: str) -> None:
         """Release an idle session's GPU hold under GPU pressure, and keep its CPU copies longest.

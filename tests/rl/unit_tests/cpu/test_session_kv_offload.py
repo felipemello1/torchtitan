@@ -285,3 +285,17 @@ def test_refresh_moves_cpu_copies_to_the_keep_end_in_the_given_order():
     assert connector.num_refreshed_blocks == 3
     assert cpu_pool.get_num_free_blocks() == 5
     assert cpu_pool.get_new_blocks(5) == [never_used, x, b, a, a_copy]
+
+
+def test_demote_moves_unneeded_cpu_copies_to_the_evict_end_and_counts_them():
+    cpu_pool = BlockPool(5, True, 16)
+    _cache(cpu_pool, [b"running", b"shared", b"other"])
+    first_free = cpu_pool.free_block_queue.get_all_free_blocks()[0]
+    connector = _connector(cpu_pool, group_block_sizes=[16])
+
+    # A GRPO sibling that is idle still needs the shared prompt block.
+    connector.demote_session_cache({b"running", b"shared"}, {b"shared"})
+
+    (demoted,) = cpu_pool.get_cached_block(b"running", [0])
+    assert connector.num_demoted_blocks == 1
+    assert cpu_pool.get_new_blocks(2) == [demoted, first_free]
