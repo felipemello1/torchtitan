@@ -156,7 +156,8 @@ class Generator(Configurable):
         max_engine_steps_between_decisions: int = 16
         """Controls how many `engine.step()` calls the `engine_loop` performs before processing a new decision.
         Every generation call is queued for execution by the `engine_loop`. A higher value enables buffering
-        of more requests to avoid a prefill between every engine decode step, which is inefficient."""
+        of more requests to avoid a prefill between every engine decode step, which is inefficient.
+        A queued hot-swap model state dict load ends a burst early."""
 
         reset_kv_cache_on_model_state_dict_load: bool = False
         """Reset cached and running-request KV after each model state dict load.
@@ -175,8 +176,9 @@ class Generator(Configurable):
         """How a model state dict load moves the pushed weights into the engine's weights.
 
         - ``"cpu_prefetch"``: `prefetch_model_state_dict` reads the weights into pinned CPU
-          buffers while generation continues, and the load copies them to the GPU. Costs one
-          full copy of the weights in generator host memory.
+          buffers while running requests keep generating, and the load copies them to the GPU.
+          New requests wait for the load, so they prefill on the new weights. Costs one full
+          copy of the weights in generator host memory.
         - ``"gpu_fetch"``: the load reads the snapshot directly into the GPU weights, one FSDP
           group at a time, with no CPU copy. For hosts with little CPU memory, e.g. GB300. The
           transfer happens while the engine is paused: with hot_swap, in-flight requests stall
@@ -514,23 +516,32 @@ class Generator(Configurable):
 
     @sl.log_trace_span("prefetch_model_state_dict")
     async def prefetch_model_state_dict(self) -> None:
-        """Fetch weights into pinned CPU memory without interrupting generation.
+        """Fetch weights into pinned CPU memory while running requests keep generating.
+
+        Requests that arrive after the prefetch starts wait for the next load, so they prefill on
+        the new weights (`EngineLoop.set_admission_hold`).
 
         A no-op with ``model_state_dict_load_mode="gpu_fetch"``: the load reads the weights.
         """
         if self.config.model_state_dict_load_mode == "gpu_fetch":
             return
-        if self._model_state_dict_transport is not None:
-            await self._model_state_dict_transport.read()
-            return
-        # Async RL uses a StorageVolume snapshot so generators do not read
-        # live trainer GPU tensors while optimizer steps may be mutating them.
-        await ts.get_state_dict(
-            "model_state_dict",
-            user_state_dict=self._prefetched_model_state_dict,
-            strict=False,
-            direct_rdma=False,
-        )
+        self._engine_loop.set_admission_hold(True)
+        try:
+            if self._model_state_dict_transport is not None:
+                await self._model_state_dict_transport.read()
+            else:
+                # Async RL uses a StorageVolume snapshot so generators do not read
+                # live trainer GPU tensors while optimizer steps may be mutating them.
+                await ts.get_state_dict(
+                    "model_state_dict",
+                    user_state_dict=self._prefetched_model_state_dict,
+                    strict=False,
+                    direct_rdma=False,
+                )
+        except BaseException:
+            # No load may follow a failed or cancelled prefetch, so lift the hold here.
+            self._engine_loop.set_admission_hold(False)
+            raise
 
     def _copy_prefetched_model_state_dict(
         self, state_dict: dict[str, torch.Tensor]

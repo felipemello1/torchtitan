@@ -196,6 +196,7 @@ def test_prefetch_model_state_dict_updates_staging_buffers_in_place():
         generator.config = SimpleNamespace(model_state_dict_load_mode="cpu_prefetch")
         generator._model_state_dict_transport = None
         generator._prefetched_model_state_dict = staging_state_dict
+        generator._engine_loop = Mock()
 
         def fill_state_dict(*args, **kwargs):
             assert kwargs["user_state_dict"] is staging_state_dict

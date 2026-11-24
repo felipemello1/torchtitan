@@ -105,7 +105,7 @@ class EngineLoop:
     run on the caller's event loop and reach the loop only through the thread-safe queue and the
     `concurrent.futures.Future`s it resolves. `release_groups` is an exception: it pops cache-salt
     pins directly; each pop, like the loop's `setdefault`, is a single dict operation, atomic
-    under the GIL.
+    under the GIL. So is `load_model_state_dict`'s write of the bool `_rank0_hot_swap_load_queued`.
 
     A model state dict load rides the same loop: `load_model_state_dict` puts a
     `ModelStateDictLoadMessage` on the queue, which rank 0 turns into a
@@ -119,6 +119,19 @@ class EngineLoop:
         decision: STEP, admit nothing    # ... until r0 finishes
         decision: LOAD_MODEL_STATE_DICT
         decision: STEP, admit [r1]       # under the new weights
+
+    `set_admission_hold(True)` (called by `Generator.prefetch_model_state_dict`) holds back new
+    requests the same way, until the next load is taken off the queue. Running requests keep
+    stepping, including a prompt partway through a chunked prefill: its policy version was fixed
+    when it was admitted.
+
+    A hot-swap load doesn't wait for the running burst: after every engine step, rank 0 checks for
+    one and ends the burst. With more than one rank, rank 0 broadcasts that check after every step,
+    so every rank runs the same number of steps. How long a queued load waits before it is applied:
+
+        hot swap, engine stepping   -> at most one engine step (until the current or the next one ends)
+        drain, engine stepping      -> until the last admitted request finishes (bursts stay full)
+        engine idle                 -> no wait
 
     The load fills the engine's weights through `fetch_model_state_dict`: with
     ``model_state_dict_load_mode="cpu_prefetch"`` a local copy from the pinned CPU buffers the
@@ -179,6 +192,11 @@ class EngineLoop:
         self._future: concurrent.futures.Future[None] | None = None
         # RANK 0: raised after broadcasting CLOSE so peers leave their collective first.
         self._rank0_result_drain_failure: Exception | None = None
+        # RANK 0: set when a hot-swap load is queued, cleared when the loop takes it off the queue.
+        # While set, the running burst ends after its current engine step.
+        self._rank0_hot_swap_load_queued = False
+        # RANK 0: while set, the loop admits no new requests; see `set_admission_hold`.
+        self._rank0_admission_held = False
 
     def start(self) -> None:
         """Start the loop on the engine loop thread (one-time, idempotent)."""
@@ -208,13 +226,34 @@ class EngineLoop:
         """RANK 0: queue a model state dict load for `version` and wait until the loop has applied
         it. Loads queued together are applied once, at the highest version. With `drain`, the
         loop first finishes every admitted request and holds back new ones until the load is
-        applied."""
+        applied. Without it, the load waits for at most one engine step."""
         self._rank0_check_running("load_model_state_dict")
         reply: concurrent.futures.Future[None] = concurrent.futures.Future()
+        if not drain:
+            # Set before the put. Set after it, the flag could outlive the load: the loop could take
+            # the load off the queue first, and every later burst would end after one step.
+            self._rank0_hot_swap_load_queued = True
         self._queue.put(
             ModelStateDictLoadMessage(version=version, drain=drain, reply=reply)
         )
         await asyncio.wrap_future(reply)
+
+    def set_admission_hold(self, held: bool) -> None:
+        """Hold back new requests until the next model state dict load, or lift the hold. Rank 0
+        only; a no-op on the other ranks, which follow rank 0's decisions.
+
+        Example:
+
+            set_admission_hold(True), r0 running, r1 arrives
+            decision: STEP, admit nothing    # r0 keeps decoding; r1 waits
+            load queued
+            decision: LOAD_MODEL_STATE_DICT  # any load off the queue lifts the hold, even a cancelled one
+            decision: STEP, admit [r1]       # r1 prefills on the new weights
+
+        The hold goes through the queue, so a lift also wakes a loop that has nothing to step.
+        """
+        if self._rank == 0:
+            self._queue.put(AdmissionHoldMessage(held=held))
 
     def release_groups(self, group_ids: list[int]) -> None:
         """RANK 0: drop the pinned cache salts of finished rollout groups."""
@@ -282,7 +321,8 @@ class EngineLoop:
         release the dispatcher and the engine.
 
         `_decide_next_action` is consulted once every `max_engine_steps_between_decisions` steps (a burst),
-        so new requests buffer and prefill together instead of on every step.
+        so new requests buffer and prefill together instead of on every step. A queued hot-swap load ends
+        a burst early.
 
         Example:
             max_engine_steps_between_decisions = 16
@@ -301,6 +341,7 @@ class EngineLoop:
         try:
             # One-time dispatcher setup before the loop starts.
             self._request_dispatcher.setup(self._rank0_result_drain_failed)
+            num_ranks = dist.get_world_size(self._broadcast_group)
             while True:
                 # Rank 0 decides next decision; followers pass None and learn from the broadcast.
                 decision = (
@@ -387,6 +428,19 @@ class EngineLoop:
                         )
                         await asyncio.sleep(0)  # let pending generate() calls enqueue
 
+                        # A queued hot-swap load ends the burst. With more than one rank, rank 0
+                        # broadcasts its check, so every rank stops after the same step.
+                        stop_burst = self._rank0_hot_swap_load_queued
+                        if num_ranks > 1:
+                            stop_flag = torch.tensor([int(stop_burst)])
+                            # A blocking call is fine: every rank arrives right after the same engine step.
+                            dist.broadcast(
+                                stop_flag, src=0, group=self._broadcast_group
+                            )
+                            stop_burst = bool(stop_flag.item())
+                        if stop_burst:
+                            break
+
         except Exception as exc:
             logger.exception("engine loop crashed; failing all outstanding replies")
             if self._rank == 0:
@@ -407,7 +461,12 @@ class EngineLoop:
             message = self._queue.get_nowait()
             if isinstance(
                 message,
-                (CloseMessage, ResultDrainFailureMessage, SessionReleaseMessage),
+                (
+                    CloseMessage,
+                    ResultDrainFailureMessage,
+                    SessionReleaseMessage,
+                    AdmissionHoldMessage,
+                ),
             ):
                 continue
             if message.reply.set_running_or_notify_cancel():
@@ -432,15 +491,22 @@ class EngineLoop:
         #   so outstanding generations can keep stepping.
         # * If a draining load is pending, decide right away too: its last admitted request may just
         #   have finished, and nothing else may arrive to wake the loop.
-        # * Otherwise there is nothing to step, so we wait on the queue for the next decision.
+        # * Otherwise there is nothing to step, so we wait on the queue for the next decision. That
+        #   includes an admission hold with nothing admitted: only a message can lift it.
         messages: list[EngineLoopMessage]
-        if (
+        num_outstanding_generations = (
             self._request_dispatcher.rank0_num_outstanding_generations()
-            or pending_load_messages
+        )
+        held_with_nothing_admitted = (
+            self._rank0_admission_held
+            and num_outstanding_generations == len(pending_engine_requests)
+        )
+        if pending_load_messages or (
+            num_outstanding_generations and not held_with_nothing_admitted
         ):
             messages = []
         else:
-            if pending_engine_requests:
+            if pending_engine_requests and not num_outstanding_generations:
                 raise AssertionError(
                     f"{len(pending_engine_requests)} pending engine requests but no outstanding "
                     "generation"
@@ -466,6 +532,18 @@ class EngineLoop:
                 released_session_ids.extend(message.session_ids)
                 released_group_ids.extend(message.group_ids)
                 continue
+            if isinstance(message, AdmissionHoldMessage):
+                self._rank0_admission_held = message.held
+                continue
+
+            # Any load off the queue lifts the admission hold. A live load is applied before the
+            # held requests are admitted (below); a cancelled one would never come.
+            # A hot-swap load off the queue also lets bursts run full again.
+            if isinstance(message, ModelStateDictLoadMessage):
+                self._rank0_admission_held = False
+                if not message.drain:
+                    self._rank0_hot_swap_load_queued = False
+
             # Skip a call its caller already cancelled; once running, the reply ignores cancellation, so only
             # the loop resolves it.
             if not message.reply.set_running_or_notify_cancel():
@@ -503,6 +581,15 @@ class EngineLoop:
                 action=LoopAction.LOAD_MODEL_STATE_DICT,
                 requests_per_dp_rank=[],
                 load_version=max(load.version for load in pending_load_messages),
+            )
+        elif self._rank0_admission_held:
+            # Hold: keep stepping the admitted requests; new ones wait to prefill on the new weights.
+            # TODO: requests in the engine's own waiting queue (e.g. KV cache full) can still start
+            # their prefill while held. Holding them needs an engine-side pause, like vLLM's
+            # `PauseState.PAUSED_NEW`, which `GenerationEngine` does not expose yet.
+            decision = LoopDecision(
+                action=LoopAction.STEP,
+                requests_per_dp_rank=self._request_dispatcher.rank0_route([]),
             )
         else:
             # `LoopAction.STEP`: admit whatever is pending (may be empty -> just keep stepping in-flight work).
@@ -624,12 +711,20 @@ class ResultDrainFailureMessage:
     exc: Exception
 
 
+@dataclass(kw_only=True, slots=True)
+class AdmissionHoldMessage:
+    """Sets (`held=True`) or lifts the hold on new requests until the next load; no reply."""
+
+    held: bool
+
+
 EngineLoopMessage = (
     GenerationMessage
     | ModelStateDictLoadMessage
     | CloseMessage
     | SessionReleaseMessage
     | ResultDrainFailureMessage
+    | AdmissionHoldMessage
 )
 
 

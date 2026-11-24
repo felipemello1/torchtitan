@@ -412,6 +412,9 @@ def test_calls_cancelled_on_the_queue_are_skipped(runner) -> None:
     message, load = _message(_request()), _load(5)
     for call in (message, load):
         call.reply.cancel()
+    # Set as `load_model_state_dict` sets it for this hot-swap load, and as a prefetch holds admission.
+    engine_loop._rank0_hot_swap_load_queued = True
+    engine_loop._rank0_admission_held = True
     pending_engine_requests: list[EngineRequest] = []
     pending_load_messages: list[ModelStateDictLoadMessage] = []
     decision = _decide(
@@ -425,6 +428,10 @@ def test_calls_cancelled_on_the_queue_are_skipped(runner) -> None:
     assert decision.action is LoopAction.STEP and decision.requests_per_dp_rank == [[]]
     assert pending_engine_requests == [] and pending_load_messages == []
     assert engine_loop._request_dispatcher._rank0_outstanding_generations == {}
+    # The cancelled load still clears both: else every later burst would stop after one step, and
+    # new requests would wait for a load that never comes.
+    assert not engine_loop._rank0_hot_swap_load_queued
+    assert not engine_loop._rank0_admission_held
 
 
 def test_duplicate_request_id_is_fatal(runner) -> None:
@@ -707,6 +714,7 @@ def engine_thread(monkeypatch):
     """Returns a function that builds an engine loop around `engine`, with its engine loop thread
     running; stops those threads afterwards."""
     # Rank 0 is the only rank, so the decision broadcast and the load's all-reduce are no-ops.
+    monkeypatch.setattr(engine_loop_module.dist, "get_world_size", lambda group: 1)
     monkeypatch.setattr(
         engine_loop_module.dist, "broadcast_object_list", lambda *a, **k: None
     )
@@ -961,6 +969,114 @@ def test_prefetch_reads_torchstore_on_the_actor_loop_while_the_engine_steps(
     asyncio.run(run())
 
 
+def _cpu_prefetch_generator(
+    engine_thread: Callable[..., EngineLoop], engine: _FakeEngine
+) -> Generator:
+    """The generator's endpoints around an engine loop on `engine`, without building vLLM."""
+    generator = object.__new__(Generator)
+    generator.config = SimpleNamespace(model_state_dict_load_mode="cpu_prefetch")
+    generator._prefetched_model_state_dict = {}
+    generator._model_state_dict_transport = None
+    generator._engine_loop = engine_thread(
+        engine, fetch_model_state_dict=generator._copy_prefetched_model_state_dict
+    )
+    return generator
+
+
+def test_requests_arriving_after_a_prefetch_starts_wait_for_the_load(
+    engine_thread, monkeypatch
+) -> None:
+    async def get_state_dict(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(generator_module.ts, "get_state_dict", get_state_dict)
+    steps: list[None] = []
+    engine = _HeldEngine(lambda: steps.append(None))
+
+    async def steps_past(num_steps: int) -> None:
+        while len(steps) <= num_steps:
+            await asyncio.sleep(0.01)
+
+    async def run() -> None:
+        generator = _cpu_prefetch_generator(engine_thread, engine)
+        engine_loop = generator._engine_loop
+        await generator.start_engine_loop()
+        first = _generate(engine_loop, "r0")
+        await asyncio.wait_for(steps_past(0), _TIMEOUT_S)  # r0 is admitted
+
+        await asyncio.wait_for(generator.prefetch_model_state_dict(), _TIMEOUT_S)
+        # Another group, or r1 would reuse r0's group pin at version 0.
+        second = _generate(engine_loop, "r1", group_id=1)
+        await asyncio.sleep(0)  # r1 is put on the queue
+
+        # Two bursts later, a decision took r1 off the queue but did not admit it; r0 kept stepping.
+        await asyncio.wait_for(steps_past(len(steps) + 32), _TIMEOUT_S)
+        running_and_outstanding = await _on_engine_loop(
+            engine_loop,
+            lambda: (
+                list(engine.running),
+                engine_loop._request_dispatcher.rank0_num_outstanding_generations(),
+            ),
+        )
+        assert running_and_outstanding == (["r0"], 2)
+
+        await asyncio.wait_for(
+            generator.load_model_state_dict(4, drain=False), _TIMEOUT_S
+        )
+        engine.finish.set()
+        assert (await asyncio.wait_for(first, _TIMEOUT_S)).min_policy_version == 0
+        # r1 prefilled on the new weights.
+        assert (await asyncio.wait_for(second, _TIMEOUT_S)).min_policy_version == 4
+
+        await asyncio.wait_for(generator.close(), _TIMEOUT_S)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("prefetch_outcome", ["raises", "cancelled"])
+def test_failed_or_cancelled_prefetch_lifts_the_admission_hold(
+    engine_thread, monkeypatch, prefetch_outcome: str
+) -> None:
+    decisions: list[LoopDecision] = []
+    monkeypatch.setattr(
+        engine_loop_module.dist,
+        "broadcast_object_list",
+        lambda container, **kwargs: decisions.append(container[0]),
+    )
+
+    async def run() -> None:
+        fail_read = asyncio.Event()
+
+        async def get_state_dict(*args, **kwargs):
+            await fail_read.wait()
+            raise RuntimeError("TorchStore is down")
+
+        monkeypatch.setattr(generator_module.ts, "get_state_dict", get_state_dict)
+        generator = _cpu_prefetch_generator(engine_thread, _FakeEngine())
+        await generator.start_engine_loop()
+        prefetch = asyncio.create_task(generator.prefetch_model_state_dict())
+        first = _generate(generator._engine_loop, "r0")
+
+        # Held with nothing admitted, the loop waits for messages instead of deciding nonstop:
+        # one decision for the hold and one for r0, or one for both.
+        await asyncio.sleep(0.1)
+        assert not first.done()
+        assert len(decisions) <= 2
+
+        if prefetch_outcome == "raises":
+            fail_read.set()
+        else:
+            prefetch.cancel()
+        with pytest.raises((RuntimeError, asyncio.CancelledError)):
+            await asyncio.wait_for(prefetch, _TIMEOUT_S)
+        # The lift wakes the loop, which admits r0 with no load.
+        assert (await asyncio.wait_for(first, _TIMEOUT_S)).min_policy_version == 0
+
+        await asyncio.wait_for(generator.close(), _TIMEOUT_S)
+
+    asyncio.run(run())
+
+
 def test_gpu_fetch_reads_torchstore_on_the_actor_loop_during_the_load(
     engine_thread, monkeypatch
 ) -> None:
@@ -1131,6 +1247,57 @@ def test_draining_load_applies_after_admitted_requests_and_before_held_back_ones
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    ("num_ranks", "first_stop_flags_sent"), [(1, []), (2, [0, 0, 1, 0])]
+)
+def test_hot_swap_load_ends_the_burst_after_the_current_engine_step(
+    engine_thread, monkeypatch, num_ranks: int, first_stop_flags_sent: list[int]
+) -> None:
+    # With 2 ranks, rank 0 broadcasts its stop check after every engine step.
+    stop_flags_sent: list[int] = []
+    monkeypatch.setattr(
+        engine_loop_module.dist, "get_world_size", lambda group: num_ranks
+    )
+    monkeypatch.setattr(
+        engine_loop_module.dist,
+        "broadcast",
+        lambda tensor, **kwargs: stop_flags_sent.append(int(tensor.item())),
+    )
+    events: list[str] = []
+    gate = _StepGate()
+
+    def step_hook() -> None:
+        events.append("step")
+        if events.count("step") == 3:
+            gate()
+
+    engine = _HeldEngine(step_hook)
+    engine.load_model_state_dict = lambda fetch: events.append("load")
+
+    async def run() -> None:
+        engine_loop = engine_thread(engine)
+        engine_loop.start()
+        first = _generate(engine_loop, "r0")
+
+        # Queue the load while the third engine step runs.
+        assert await asyncio.to_thread(gate.entered.wait, _TIMEOUT_S)
+        load = asyncio.create_task(engine_loop.load_model_state_dict(4, drain=False))
+        await asyncio.sleep(0)  # the load is on the queue
+        events.append("load queued")
+        gate.release()
+        await asyncio.wait_for(load, _TIMEOUT_S)
+
+        engine.finish.set()
+        await asyncio.wait_for(first, _TIMEOUT_S)
+        await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+
+    asyncio.run(run())
+    # No engine step runs between queueing the load and applying it.
+    assert events[:5] == ["step", "step", "step", "load queued", "load"]
+    # With 2 ranks, rank 0 sends stop after the third step only; the load resets it for the fourth.
+    assert stop_flags_sent[:4] == first_stop_flags_sent
+
+
 def test_loads_queued_during_a_load_are_applied_together_after_it(
     engine_thread, monkeypatch
 ) -> None:
@@ -1192,8 +1359,10 @@ def test_crash_fails_outstanding_and_queued_calls_and_later_calls(
         )
         assert await asyncio.to_thread(reading.wait, _TIMEOUT_S)
 
-        # A session release (no reply) queued ahead of the calls must not stop them from failing.
+        # Messages with no reply (a session release, a hold) queued ahead of the calls must not stop
+        # them from failing.
         engine_loop._queue.put(SessionReleaseMessage(session_ids=["s"]))
+        engine_loop.set_admission_hold(True)
         queued = [
             _generate(engine_loop, "r0"),
             asyncio.create_task(engine_loop.load_model_state_dict(4, drain=False)),
@@ -1386,13 +1555,21 @@ def test_follower_applies_broadcast_decisions_on_the_engine_thread(
     monkeypatch.setattr(
         engine_loop_module.dist, "broadcast_object_list", broadcast_object_list
     )
-    reads: list[threading.Thread] = []
+    monkeypatch.setattr(engine_loop_module.dist, "get_world_size", lambda group: 2)
+    stop_flags = iter([0, 1])
 
-    async def load_pre_hook():
-        reads.append(threading.current_thread())
+    def broadcast(tensor, **kwargs):
+        # A follower receives rank 0's stop check after every engine step.
+        tensor.fill_(next(stop_flags))
+
+    monkeypatch.setattr(engine_loop_module.dist, "broadcast", broadcast)
+    loads: list[threading.Thread] = []
 
     async def run() -> None:
-        engine = _loading_engine(monkeypatch, load_pre_hook)
+        engine = _HeldEngine()
+        engine.load_model_state_dict = lambda fetch: loads.append(
+            threading.current_thread()
+        )
         stepped: list[list[str]] = []
         engine.step_hook = lambda: stepped.append(list(engine.running))
         # TP rank 1 of a DP=1, TP=2 generator.
@@ -1403,9 +1580,10 @@ def test_follower_applies_broadcast_decisions_on_the_engine_thread(
 
         # The broadcast CLOSE ends the loop; a follower's close only waits for that.
         await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
-        assert stepped == [["r0"]]
+        # r0 never finishes, so the burst stops after the second step, as rank 0 broadcast.
+        assert stepped == [["r0"], ["r0"]]
         assert engine.threads == {engine_loop.engine_thread.thread}
-        assert reads == [engine_loop.engine_thread.thread]
+        assert loads == [engine_loop.engine_thread.thread]
         assert engine_loop.policy_version == 4
         # Every rank releases the sessions rank 0 decided, before acting on the decision.
         assert engine.released_sessions == [([], []), (["s0"], [3])]
