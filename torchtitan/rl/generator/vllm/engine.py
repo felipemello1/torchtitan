@@ -176,6 +176,9 @@ class VLLMEngine(GenerationEngine):
         cuda_graph: VLLMCudaGraphConfig = field(default_factory=VLLMCudaGraphConfig)
         """CUDA graph capture settings for the vLLM engine."""
 
+        # TODO: with the session KV holder, free blocks above the watermark also cache idle
+        # sessions, so a lower watermark can cost prefix hits. Measure with the vllm.cpu_kv
+        # metrics before advising either way.
         watermark: float = 0.1
         """vLLM's ``EngineArgs.watermark``: the fraction of KV cache blocks that must stay
         free after admitting a waiting or preempted request. vLLM's default is 0.0.
@@ -601,6 +604,8 @@ class VLLMEngine(GenerationEngine):
         #   previous completion, cannot reuse anything past the previous prompt.
         # - None: every full block boundary, as before v0.29. Blocks are still freed
         #   when the request moves past them; hashed ones stay reusable until evicted.
+        # TODO: with CPU offload, a session reuses only its latest boundary's GDN states.
+        # vllm.cpu_kv.gdn_state_blocks shows how many older ones the CPU keeps.
         engine_kwargs["prefix_cache_retention_interval"] = None
         if self.config.kv_transfer_config is not None:
             extra = self.config.kv_transfer_config.kv_connector_extra_config
