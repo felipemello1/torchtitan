@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -66,8 +67,8 @@ class VLLMSessionKVHolder(Configurable):
     Args:
         scheduler: The vLLM v1 scheduler of this rank's in-process engine.
         offload_connector: Optional connector with ``get_pending_save_ids()``,
-            ``release_session_cache(released_hashes, active_hashes)`` and
-            ``pop_cached_tokens(request_id)``.
+            ``release_session_cache(released_hashes, active_hashes)``,
+            ``refresh_session_cache(blocks)`` and ``pop_cached_tokens(request_id)``.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -124,7 +125,8 @@ class VLLMSessionKVHolder(Configurable):
         # Distinct held blocks: GRPO siblings hold their shared prompt blocks once each.
         self.num_held_blocks = 0
         self._held_block_refs: Counter[int] = Counter()
-        # Lost-prefix accounting (with an offload connector only): see `_count_lost_prefix`.
+        # With an offload connector only. `_count_lost_prefix` and `_evict` read each session's
+        # last turn.
         self.num_reusable_prefix_tokens = 0
         self.num_lost_prefix_tokens = 0
         self._last_turns: dict[str, _LastTurn] = {}
@@ -144,9 +146,13 @@ class VLLMSessionKVHolder(Configurable):
             group, _ = self._cpu_sessions.setdefault(session_id, (group_id, set()))
             assert group == group_id
 
-    def after_step(self) -> None:
+    def after_step(self, aborted_request_ids: Collection[str] = ()) -> None:
         """After each engine step: hold the prefix of requests whose prefill finished, mark sessions
-        whose request left, and process GPU pressure and CPU release hints."""
+        whose request left, and process GPU pressure and CPU release hints.
+
+        A request that left counts as aborted if vLLM aborted it or its id is in
+        `aborted_request_ids` (vLLM's ids; the engine also aborts some that vLLM finished).
+        """
         for internal_id, (request, session_id, group_id, held) in list(
             self._live.items()
         ):
@@ -159,6 +165,8 @@ class VLLMSessionKVHolder(Configurable):
                         last_block_hash=(
                             request.block_hashes[-1] if request.block_hashes else None
                         ),
+                        aborted=request.status == RequestStatus.FINISHED_ABORTED
+                        or internal_id in aborted_request_ids,
                     )
                 del self._live[internal_id]
                 if session_id in self._held:
@@ -181,8 +189,7 @@ class VLLMSessionKVHolder(Configurable):
         ):
             free_before = self._block_pool.get_num_free_blocks()
             for session_id in list(self._held):
-                self._release(session_id)
-                self.num_evicted += 1
+                self._evict(session_id)
                 # GRPO siblings share prompt blocks, so one release may free none.
                 if self._block_pool.get_num_free_blocks() > free_before:
                     break
@@ -210,8 +217,29 @@ class VLLMSessionKVHolder(Configurable):
             if self._block_pool.get_num_free_blocks() >= floor:
                 return
             if session_id not in running_sessions:
-                self._release(session_id)
-                self.num_evicted += 1
+                self._evict(session_id)
+
+    def _evict(self, session_id: str) -> None:
+        """Release an idle session's GPU hold under GPU pressure, and keep its CPU copies longest.
+
+        A GPU hit never moves a block's CPU copy, so a session that ran on GPU hits has the oldest:
+
+            CPU free queue, evict end first:  [s1 copies] [s2 copies]
+            _evict("s1"):                     [s2 copies] [s1 copies]
+
+        No refresh when the last request aborted: its cached prefix may be bad.
+        """
+        last_turn = self._last_turns.get(session_id)
+        refresh = self._offload_connector is not None and not (
+            last_turn is not None and last_turn.aborted
+        )
+        if refresh:
+            # The order the GPU frees them in `_release`.
+            self._offload_connector.refresh_session_cache(
+                list(reversed(self._held[session_id]))
+            )
+        self._release(session_id)
+        self.num_evicted += 1
 
     def release(self, session_ids: list[str] = (), group_ids: list[int] = ()) -> None:
         """Release sessions that make no more calls, and every session of finished groups."""
@@ -360,8 +388,9 @@ class VLLMSessionKVHolder(Configurable):
 
 
 class _LastTurn(NamedTuple):
-    """What lost-prefix accounting needs from a session's last request that left vLLM."""
+    """What the holder needs from a session's last request that left vLLM."""
 
     group_id: int
     num_block_hashes: int
     last_block_hash: BlockHash | None
+    aborted: bool

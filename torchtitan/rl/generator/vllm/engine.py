@@ -483,6 +483,8 @@ class VLLMEngine(GenerationEngine):
             else None
         )
         self._session_kv_holder: VLLMSessionKVHolder | None = None
+        # vLLM's request id for each of ours in flight (it may add a suffix), for the holder.
+        self._internal_request_ids: dict[str, str] = {}
         if config.session_kv_holder is not None:
             self._session_kv_holder = config.session_kv_holder.build(
                 scheduler=scheduler, offload_connector=offload_connector
@@ -753,6 +755,7 @@ class VLLMEngine(GenerationEngine):
                         request.routing_session_id,
                         request.group_id,
                     )
+                    self._internal_request_ids[request.request_id] = internal_request_id
             except (ValueError, VLLMClientError) as exc:
                 rejected_requests.append((request.request_id, exc))
         return rejected_requests
@@ -878,7 +881,13 @@ class VLLMEngine(GenerationEngine):
         finished_requests += self._abort_running_requests_with_non_finite_logprobs()
 
         if self._session_kv_holder is not None:
-            self._session_kv_holder.after_step()
+            # Both abort paths, so the holder keeps no aborted turn's prefix longest.
+            aborted_request_ids = set()
+            for request in finished_requests:
+                internal_request_id = self._internal_request_ids.pop(request.request_id)
+                if request.finish_reason == "abort":
+                    aborted_request_ids.add(internal_request_id)
+            self._session_kv_holder.after_step(aborted_request_ids)
         return finished_requests
 
     def _abort_running_requests_with_non_finite_logprobs(self) -> list[FinishedRequest]:

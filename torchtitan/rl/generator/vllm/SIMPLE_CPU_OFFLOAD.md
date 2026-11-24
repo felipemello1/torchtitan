@@ -80,6 +80,12 @@ active sessions on the local DP replica are protected. This is a one-shot hint;
 later requests can cache the prefix again. GPU pressure alone does not release
 CPU KV.
 
+When GPU pressure makes the holder evict an idle session, the connector moves that
+session's CPU copies to the keep end of the CPU LRU
+(`connector.refresh_session_cache(blocks)`). A GPU hit never moves a CPU copy, so
+without this a session that ran many turns on GPU hits holds the oldest copies and
+loses them first. A session whose last request aborted is not refreshed.
+
 ## Multi-GPU coordination
 
 Each TP scheduler queries its local CPU cache. The

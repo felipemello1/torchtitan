@@ -542,3 +542,60 @@ def test_lost_prefix_counts_history_the_next_turn_recomputes(manager):
     assert holder.num_sessions == 0
     holder.release(group_ids=[0])
     assert not holder._last_turns
+
+
+def _offload_connector() -> Mock:
+    connector = Mock()
+    connector.get_pending_save_ids.return_value = set()
+    connector.pop_cached_tokens.return_value = None
+    return connector
+
+
+@pytest.mark.parametrize("pressure", ["below_floor", "nothing_runs"])
+def test_gpu_pressure_refreshes_the_evicted_sessions_cpu_copies(manager, pressure):
+    connector = _offload_connector()
+    requests, waiting = {}, []
+    holder = _holder(manager, requests, waiting=waiting, offload_connector=connector)
+    _finished_turn(manager, holder, requests, "s", list(range(50)))
+    held = list(holder._held["s"])
+    # Holding at prefill and the turn's end refresh nothing.
+    connector.refresh_session_cache.assert_not_called()
+
+    if pressure == "below_floor":
+        holder.free_floor_blocks = manager.block_pool.get_num_free_blocks() + 1
+    else:
+        waiting.append(_request("queued", list(range(300, 360))))
+    holder.after_step()
+
+    assert holder.num_sessions == 0 and holder.num_evicted == 1
+    # Last block first: the order `_release` frees them on the GPU.
+    connector.refresh_session_cache.assert_called_once_with(list(reversed(held)))
+
+
+@pytest.mark.parametrize("aborted_by", ["vllm", "engine"])
+def test_release_and_an_aborted_last_turn_refresh_nothing(manager, aborted_by):
+    connector = _offload_connector()
+    requests = {}
+    holder = _holder(manager, requests, offload_connector=connector)
+    _finished_turn(manager, holder, requests, "done", list(range(50)))
+    holder.release(session_ids=["done"])
+
+    aborted = _request("aborted", list(range(500, 550)))
+    requests["aborted"] = aborted
+    holder.track("aborted", session_id="aborted", group_id=0)
+    _prefill(manager, aborted)
+    holder.after_step()
+    # The engine also aborts a request that vLLM finished in the step of its non-finite logprob.
+    aborted.status = (
+        RequestStatus.FINISHED_ABORTED
+        if aborted_by == "vllm"
+        else RequestStatus.FINISHED_LENGTH_CAPPED
+    )
+    manager.free(aborted)
+    del requests["aborted"]
+    holder.after_step(aborted_request_ids={"aborted"} if aborted_by == "engine" else ())
+    holder.free_floor_blocks = manager.block_pool.get_num_free_blocks() + 1
+    holder.after_step()
+
+    assert holder.num_sessions == 0 and holder.num_evicted == 1
+    connector.refresh_session_cache.assert_not_called()
