@@ -174,6 +174,22 @@ def _step(
     return new_loads
 
 
+def _assert_free_queues_consistent(scheduler: Scheduler) -> None:
+    connector = scheduler.connector
+    for pool in (
+        scheduler.kv_cache_manager.block_pool,
+        connector.scheduler_manager.cpu_block_pool,
+    ):
+        free = pool.free_block_queue.get_all_free_blocks()
+        assert len(free) == pool.free_block_queue.num_free_blocks
+        assert len({block.block_id for block in free}) == len(free)
+        assert all(block.ref_cnt == 0 for block in free)
+        # And every unreferenced block is queued.
+        assert len(free) == sum(
+            not block.is_null and block.ref_cnt == 0 for block in pool.blocks
+        )
+
+
 def test_fresh_prompt_and_full_gpu_hit_count_no_broken_chain(scheduler):
     # vLLM hashes a request's new full blocks before the connector's admission hook runs.
     connector = scheduler.connector
@@ -205,3 +221,83 @@ def test_fresh_prompt_and_full_gpu_hit_count_no_broken_chain(scheduler):
     assert holder.num_reusable_prefix_tokens > 0 and holder.num_lost_prefix_tokens == 0
     assert connector.broken_chain_requests == {"hole": 0, "no_state": 0}
     assert connector.broken_chain_tokens == {"hole": 0, "no_state": 0}
+
+
+def test_sessions_cycle_through_holder_evictions_refreshes_and_cpu_loads(scheduler):
+    connector = scheduler.connector
+    holder = VLLMSessionKVHolder.Config().build(
+        scheduler=scheduler, offload_connector=connector
+    )
+    block_hasher = get_request_block_hasher(BLOCK, sha256)
+    num_sessions, num_turns, tool_wait_steps = 6, 8, 3
+    # Per session: the last request (None before turn 1), turns done, and the step its next turn is due.
+    sessions = {
+        f"s{index}": SimpleNamespace(request=None, turns=0, due_step=index)
+        for index in range(num_sessions)
+    }
+    num_cpu_loads = 0
+    loads_in_flight: set[str] = set()
+
+    for step in range(2_000):
+        for session_id, session in sessions.items():
+            in_flight = (
+                session.request is not None
+                and session.request.request_id in scheduler.requests
+            )
+            if in_flight or session.turns == num_turns or step < session.due_step:
+                continue
+
+            # Turn 1: a unique 40-token prompt. Later turns: the history plus 20 new tool tokens.
+            history = [] if session.request is None else session.request.all_token_ids
+            new_tokens = [
+                100 + 37 * int(session_id[1:]) + 5 * session.turns + offset
+                for offset in range(40 if session.request is None else 20)
+            ]
+            session.request = Request(
+                request_id=f"{session_id}/turn{session.turns}",
+                prompt_token_ids=list(history) + new_tokens,
+                sampling_params=SamplingParams(max_tokens=4, ignore_eos=True),
+                pooling_params=None,
+                block_hasher=block_hasher,
+            )
+            scheduler.add_request(session.request)
+            holder.track(session.request.request_id, session_id=session_id, group_id=0)
+            session.turns += 1
+
+        loads_in_flight = _step(scheduler, holder, loads_in_flight)
+        num_cpu_loads += len(loads_in_flight)
+        _assert_free_queues_consistent(scheduler)
+
+        for session in sessions.values():
+            just_finished = (
+                session.request is not None
+                and session.request.request_id not in scheduler.requests
+                and session.due_step <= step
+            )
+            if just_finished:
+                session.due_step = step + tool_wait_steps
+
+        if all(session.turns == num_turns for session in sessions.values()) and not (
+            scheduler.has_requests()
+        ):
+            break
+    else:
+        pytest.fail(f"sessions did not finish: {sessions}")
+
+    assert holder.num_evicted > 0
+    assert connector.num_refreshed_blocks > 0
+    assert connector.num_stored_blocks > 0
+    assert num_cpu_loads > 0
+    assert sum(connector.gpu_evicted_blocks.values()) > 0
+    assert 0 < holder.num_reusable_prefix_tokens
+    assert 0 <= holder.num_lost_prefix_tokens <= holder.num_reusable_prefix_tokens
+
+    # The rollouts end: every hold goes back to vLLM, and the release hints drain.
+    holder.release(group_ids=[0])
+    for _ in range(10):
+        if not holder.has_pending_work:
+            break
+        loads_in_flight = _step(scheduler, holder, loads_in_flight)
+    assert not holder.has_pending_work
+    assert holder.num_sessions == 0 and holder.num_held_blocks == 0
+    _assert_free_queues_consistent(scheduler)
