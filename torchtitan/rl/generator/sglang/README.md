@@ -361,6 +361,8 @@ which emits 1 to 4 tokens.
   model's embedding and LM head tensors, so model state dict loads reach it. Its
   own layers keep the checkpoint's weights while the policy trains, so the share
   of accepted drafts can fall: `generator/tokens_per_verify_step` tracks it.
+- FlashInfer compiles the draft's kernels at engine build, so drafts need `nvcc`
+  (`scripts/install_rl_env.sh --nvcc` installs it where no CUDA toolkit is).
 - GDN layers verify with SGLang's kernels (the conv update and the ReplaySSM
   recurrence), not the trainer's Attention Gym kernels. So logprobs are not
   bitwise equal to the trainer's or to those without drafts;
@@ -382,11 +384,13 @@ which emits 1 to 4 tokens.
   from the tokens without drafts.
 - Speed: Qwen3.5-27B on one GB300, 54 multi-turn agent sessions of 27K-60K
   tokens, 3 drafts: 1.45x the output tokens/s of no drafts (one run).
+- Raises when the `Config` is made: more than 5 drafts, `enable_mixed_chunk`
+  (its mixed steps would decode running requests from stale GDN states), and
+  `speculative_*` keys in `extra_server_args`.
 - Raises at engine build: TP > 1, DP > 1, SGLang's hierarchical cache, MoE or
-  KDA layers, a checkpoint without `mtp.*` weights, batch-invariant mode, more
-  than 5 drafts, and `enable_mixed_chunk` (its mixed steps would decode running
-  requests from stale GDN states). `extra_server_args` cannot set
-  `speculative_*` keys.
+  KDA layers, a model without GDN layers, batch-invariant mode, and a checkpoint
+  without `mtp.*` weights or of another architecture than SGLang's Qwen3.5 MTP
+  draft takes.
 
 ## Seeds
 

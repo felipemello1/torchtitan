@@ -415,8 +415,7 @@ def _prepare_generation_request_metrics(inputs: RequestMetricsInputs) -> list[m.
 
         if inputs.num_verify_steps > 0:
             # Tokens each MTP verify step emits (1 to k + 1); the first token comes
-            # from prefill. The draft's own layers stay frozen, so this falls as the
-            # policy drifts from the checkpoint.
+            # from prefill.
             metric_values["generator/tokens_per_verify_step"] = (
                 inputs.num_generation_tokens - 1
             ) / inputs.num_verify_steps

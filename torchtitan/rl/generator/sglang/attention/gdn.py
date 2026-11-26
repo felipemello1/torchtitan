@@ -227,8 +227,8 @@ class TorchTitanGDNAttnBackend(TorchTitanLinearAttnBackend):
         request (its last token and k drafts); returns ``(1, T, H, V)``.
 
         A request's recurrent state is a checkpoint plus a ring of its accepted tokens'
-        records. SGLang's commit after sampling keeps the accepted rows, and folds a
-        full ring into the checkpoint:
+        records. SGLang's commit after sampling (``commit_mamba_states_after_verify``)
+        keeps the accepted rows, and folds a full ring into the checkpoint:
 
             slot:   checkpoint C, ring [t1 t2]         verify rows x, d1, d2, d3
             verify: ring [t1 t2 | x d1 d2 d3]          -> x, d1 accepted, d2 rejected
@@ -241,8 +241,8 @@ class TorchTitanGDNAttnBackend(TorchTitanLinearAttnBackend):
         layer_cache = self.state_layer_cache(layer.layer_id)
         state_indices = self.forward_metadata.mamba_cache_indices
         num_tokens = mixed_qkv_TC.shape[0]
-        num_row_tokens = forward_batch.spec_info.draft_token_num
-        num_requests = num_tokens // num_row_tokens
+        num_tokens_per_request = forward_batch.spec_info.draft_token_num
+        num_requests = num_tokens // num_tokens_per_request
         scratch_rows = select_verify_intermediate_state_indices(
             self.verify_scratch_rows,
             forward_batch.req_pool_indices,
@@ -254,11 +254,11 @@ class TorchTitanGDNAttnBackend(TorchTitanLinearAttnBackend):
         # SGLang's kernel takes [C, W - 1] conv histories with contiguous channels:
         # transposed views of the pool's [W - 1, C].
         convolved_BCJ = causal_conv1d_update(
-            mixed_qkv_TC.view(num_requests, num_row_tokens, -1).transpose(1, 2),
+            mixed_qkv_TC.view(num_requests, num_tokens_per_request, -1).transpose(1, 2),
             layer_cache.conv[0].transpose(-1, -2),
-            conv_weight_CW,
-            None,
-            "silu",
+            weight=conv_weight_CW,
+            bias=None,
+            activation="silu",
             conv_state_indices=state_indices[:num_requests],
             intermediate_conv_window=layer_cache.intermediate_conv_window[0].transpose(
                 -1, -2
@@ -303,7 +303,7 @@ class TorchTitanGDNAttnBackend(TorchTitanLinearAttnBackend):
             cache_base=self.state_pool.replayssm_cache_base,
             is_flush=self.state_pool.replayssm_is_flush,
             max_cache_len=layer_cache.replayssm_d.shape[-2],
-            max_spec_len=num_row_tokens,
+            max_spec_len=num_tokens_per_request,
             scale=layer.head_k_dim**-0.5,
             use_qk_l2norm_in_kernel=True,
             # Rows of state slot -1 (SGLang's invalid rows) are skipped.

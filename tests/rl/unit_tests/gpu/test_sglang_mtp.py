@@ -21,7 +21,9 @@ not bitwise equal to the trainer's; each test bounds the gap instead.
   4. test_same_seed_same_tokens: a seeded request samples the same tokens twice.
   5. test_drafts_at_the_context_limit: a request whose drafts reach past
      max_context_length stops at it.
-  6. test_weight_load_reaches_the_draft (runs last: it changes both models' weights):
+  6. test_retracted_requests_resume: test 2 for requests that weight loads retract
+     mid-decode, which come back on fresh ReplaySSM rings.
+  7. test_weight_load_reaches_the_draft (runs last: it changes both models' weights):
      test 2 after a model state dict load, and the draft still shares the model's
      embedding and LM head.
 
@@ -133,7 +135,8 @@ class TestSGLangMTP(unittest.TestCase):
             # Seeds the drafts' sampling and the verify coins, so the bars below give
             # the same verdict on every run.
             debug=DebugConfig(seed=0),
-            # A model state dict load then clears SGLang's cache (tests 4 and 6).
+            # A model state dict load then clears SGLang's cache and retracts running
+            # requests (tests 4, 6 and 7).
             reset_kv_cache_on_model_state_dict_load=True,
             model_state_dict_load_mode="gpu_fetch",
             vision_processor=None,
@@ -158,10 +161,15 @@ class TestSGLangMTP(unittest.TestCase):
         ]
 
     def _generate(
-        self, prompt_ids: list[list[int]], *, temperature: float, max_tokens: int
+        self,
+        prompt_ids: list[list[int]],
+        *,
+        temperature: float,
+        max_tokens: int,
+        load_at_steps: tuple[int, ...] = (),
     ) -> list[FinishedRequest]:
         """One completion per prompt, each with its own seed and session, in prompt
-        order."""
+        order. Loads the trainer's weights before each step in ``load_at_steps``."""
         requests = []
         for i, ids in enumerate(prompt_ids):
             request = EngineRequest(
@@ -182,9 +190,14 @@ class TestSGLangMTP(unittest.TestCase):
 
         self.assertEqual(self.engine.add_requests(requests), [])
         finished = {}
+        num_steps = 0
         while self.engine.has_unfinished_requests():
+            if num_steps in load_at_steps:
+                _load_trainer_weights(self.engine, self.model, self.precision)
             for result in self.engine.step():
                 finished[result.request_id] = result
+            num_steps += 1
+        self.assertGreater(num_steps, max(load_at_steps, default=-1))
         return [finished[request.request_id] for request in requests]
 
     def _trainer_scores(
@@ -311,13 +324,27 @@ class TestSGLangMTP(unittest.TestCase):
             self.assertEqual(first.token_ids, second.token_ids)
 
     def test_drafts_at_the_context_limit(self):
-        # The last verify steps run up to 3 drafts past the limit: SGLang's context and
-        # the engine's RoPE caches are CONTEXT_LENGTH_MARGIN tokens longer. Tokens past
-        # the limit are cut.
-        prompt = self.token_ids[-(self.max_context_length - 20) :]
+        # Prefill emits the token at max_context_length - 2; the verify step after it
+        # runs drafts at max_context_length and max_context_length + 1. SGLang's context
+        # and the engine's RoPE caches are CONTEXT_LENGTH_MARGIN tokens longer, and
+        # tokens past the limit are cut.
+        prompt = self.token_ids[-(self.max_context_length - 2) :]
         (result,) = self._generate([prompt], temperature=1.0, max_tokens=64)
-        self.assertEqual(len(prompt) + len(result.token_ids), self.max_context_length)
+        self.assertEqual(len(result.token_ids), 2)
         self.assertGreater(result.metrics_inputs.num_verify_steps, 0)
+
+    def test_retracted_requests_resume(self):
+        # RL loads weights while requests decode. Each load retracts the running
+        # requests (reset_kv_cache_on_model_state_dict_load), which then prefill again
+        # on new rows with empty ReplaySSM rings. Reversed: prompts no other test sends.
+        prompt_ids = [prompt[::-1] for prompt in self.prompt_ids[8:16]]
+        results = self._generate(
+            prompt_ids, temperature=0.0, max_tokens=128, load_at_steps=(10, 22)
+        )
+        self.assertGreater(
+            min(result.metrics_inputs.num_preemptions for result in results), 0
+        )
+        self._check_greedy(prompt_ids, results)
 
     def test_weight_load_reaches_the_draft(self):
         # Runs last (unittest orders tests by name): it changes both models' weights.

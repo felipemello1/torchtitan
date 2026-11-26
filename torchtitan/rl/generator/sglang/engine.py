@@ -77,6 +77,12 @@ from torchtitan.rl.generator.types import (
 
 logger = logging.getLogger(__name__)
 
+# Dense checkpoint architectures SGLang's ModelConfig builds a Qwen3.5 MTP draft for
+# (Qwen3_5ForCausalLMMTP) with speculative decoding on.
+_MTP_DRAFT_ARCHITECTURES = frozenset(
+    {"Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"}
+)
+
 # ServerArgs fields that SGLangEngine sets itself or does not support, so
 # extra_server_args cannot set them. Every key that names CUDA graphs is also
 # reserved for the engine (see Config.__post_init__).
@@ -166,17 +172,8 @@ class SGLangEngine(GenerationEngine):
         """Tokens the checkpoint's MTP head drafts per decode step; 0: off. The model
         verifies them with rejection sampling, so the output follows the model's
         distribution and the logprobs are the model's. Example: 3 emits 1 to 4 tokens
-        per step.
-
-        - Drafts: SGLang's Qwen3.5 MTP model, built from the ``mtp.*`` weights of the
-          checkpoint at ``model_path``. It shares the model's embedding and LM head
-          storage, so it sees their updates; its own layers keep the checkpoint's
-          weights, so acceptance can fall as the policy drifts.
-        - GDN layers verify with SGLang's ReplaySSM kernels on SGLang's separate KV and
-          state pools (no unified memory). See the README for memory and the setups
-          that raise.
-        - Works with ``DebugConfig.seed``: the same seed gives the same tokens, which
-          differ from those without drafts."""
+        per step. See the README (MTP speculative decoding) for memory, numerics and the
+        setups that raise."""
 
         extra_server_args: dict[str, Any] = field(default_factory=dict)
         """Additional keyword arguments passed to SGLang's ``ServerArgs``, for options
@@ -362,10 +359,18 @@ class SGLangEngine(GenerationEngine):
                 untested.append("SGLang's hierarchical cache (HiCache, Mooncake)")
 
             if model.first_moe is not None:
+                # Also: SGLangModelWrapper's max_num_tokens_per_step counts one decode
+                # token per running request; a verify step runs k + 1.
                 untested.append("MoE layers")
 
             if any(isinstance(layer.attention, KDA.Config) for layer in model.layers):
-                untested.append("KDA layers")
+                untested.append("KDA layers (no verify path)")
+
+            if not any(
+                isinstance(layer.attention, LinearAttention.Config)
+                for layer in model.layers
+            ):
+                untested.append("a model without GDN layers")
 
             if untested:
                 raise ValueError(
@@ -373,7 +378,17 @@ class SGLangEngine(GenerationEngine):
                     f"{'; '.join(untested)}; set num_speculative_tokens=0"
                 )
 
-            # SGLang builds the draft from the checkpoint's MTP head.
+            # SGLang builds the draft from the checkpoint's MTP head, as its Qwen3.5 MTP
+            # model for these architectures (ModelConfig's draft remap).
+            with open(os.path.join(model_path, "config.json")) as config_file:
+                architecture = json.load(config_file)["architectures"][0]
+            if architecture not in _MTP_DRAFT_ARCHITECTURES:
+                raise ValueError(
+                    "num_speculative_tokens > 0 is untested with a checkpoint of "
+                    f"architecture {architecture!r}: SGLang builds its Qwen3.5 MTP draft "
+                    f"for {sorted(_MTP_DRAFT_ARCHITECTURES)}; set num_speculative_tokens=0"
+                )
+
             weight_names = set()
             for path in glob.glob(os.path.join(model_path, "*.safetensors")):
                 with safe_open(path, framework="pt") as weights:
@@ -663,7 +678,7 @@ class SGLangEngine(GenerationEngine):
         return ServerArgs(**server_kwargs)
 
     def _check_speculative_state_pool(self, max_num_seqs: int) -> None:
-        """Raise if SGLang built the drafts' GDN state pool other than as asked.
+        """Raise if SGLang built the GDN state pool for verify steps other than as asked.
 
         ReplaySSM rings missing     SGLang dropped enable_linear_replayssm_spec
         running requests < asked    SGLang's state cache cut max_running_requests
@@ -684,7 +699,7 @@ class SGLangEngine(GenerationEngine):
                 "few state slots per running request (see its 'capped by the mamba "
                 "state cache' warning), with or without drafts. Ask for fewer, with "
                 "headroom, since the cap moves with free GPU memory: fewer rollouts in "
-                "flight per generator DP rank, or a higher gpu_memory_limit"
+                "flight per generator, or a higher gpu_memory_limit"
             )
 
     def _init_event_loop(self) -> None:
