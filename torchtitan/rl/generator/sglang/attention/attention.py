@@ -66,11 +66,6 @@ class TorchTitanVarlenAttnBackend(FlashAttentionBackend):
             )
         # The FA version selects SGLang's metadata layout for that kernel.
         super().__init__(model_runner, fa_impl_ver=4 if fa_impl == "FA4" else 3)
-        # The dequantization scale of fp8 q, K and V: SGLang stores K and V unscaled
-        # without a quantization config, and TorchTitan's attention layers take none.
-        self._unit_descale = torch.ones(
-            (), dtype=torch.float32, device=model_runner.device
-        )
 
     def _init_flash_attention_functions(self, device_capability) -> None:
         # TODO(https://github.com/sgl-project/sglang/issues/48475): overrides a private
@@ -140,10 +135,9 @@ class TorchTitanVarlenAttnBackend(FlashAttentionBackend):
             # FA4's fp8 forward takes q in the cache's dtype. SGLang casts q for decode
             # batches only; its FA4 prefill leaves q in bf16.
             q = q.to(self.kv_cache_dtype)
-            unit_descale = self._unit_descale.expand(
-                cache_seqlens.shape[0], k_cache.shape[2]
-            )
-            descales = (unit_descale, unit_descale, unit_descale)
+            # Scale 1: SGLang stores K and V unscaled without a quantization config, and
+            # TorchTitan's attention layers have none. FA4 reads a None descale as 1.
+            descales = (None, None, None)
 
         # Causal attention is the window (left, 0) in the varlen API; SGLang passes a
         # right edge of -1 for unbounded, which causal=True caps at the diagonal.

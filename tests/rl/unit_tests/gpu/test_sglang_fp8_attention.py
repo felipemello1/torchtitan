@@ -9,16 +9,16 @@ SGLang environment (see torchtitan/rl/generator/sglang/README.md):
     pytest tests/rl/unit_tests/gpu/test_sglang_fp8_attention.py -v
 """
 
-from unittest import mock
-
 import pytest
 import torch
 
-from torchtitan.tools.utils import has_cuda_capability
+# The SGLang environment: torchtitan/rl/generator/sglang/README.md.
+pytest.importorskip("sglang")
 
+# The backend's own rule (TorchTitanVarlenAttnBackend.__init__).
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not has_cuda_capability(10, 0),
-    reason="FA4's fp8 forward requires SM100",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="FA4's fp8 forward requires an SM100-family GPU",
 )
 
 
@@ -51,7 +51,6 @@ def test_fp8_paged_attention_matches_causal_attention(
     )
     backend.kv_cache_dtype = torch.float8_e4m3fn
     backend.max_context_len = 4096
-    backend._unit_descale = torch.ones((), dtype=torch.float32, device=device)
 
     # [pages, page size 1, KV heads, K]
     num_pages = sum(seq_lens) + 5
@@ -72,23 +71,18 @@ def test_fp8_paged_attention_matches_causal_attention(
     )
     q = torch.randn(sum(query_lens), num_heads, head_dim, device=device).to(query_dtype)
 
-    with mock.patch.object(
-        attention,
-        "paged_varlen_attention_out",
-        wraps=attention.paged_varlen_attention_out,
-    ) as paged_attention:
-        out = backend._paged_attention(
-            q=q,
-            k_cache=k_cache,
-            v_cache=v_cache,
-            page_table=page_table.to(device),
-            cache_seqlens=torch.tensor(seq_lens, dtype=torch.int32, device=device),
-            cu_seqlens_q=cu_seqlens_q.to(device),
-            max_seqlen_q=max(query_lens),
-            softmax_scale=head_dim**-0.5,
-            causal=True,
-        )
-    assert paged_attention.call_args.kwargs["descales"] is not None
+    # torch's varlen attention takes no fp8 inputs, so only FA4's fp8 forward can return this.
+    out = backend._paged_attention(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table.to(device),
+        cache_seqlens=torch.tensor(seq_lens, dtype=torch.int32, device=device),
+        cu_seqlens_q=cu_seqlens_q.to(device),
+        max_seqlen_q=max(query_lens),
+        softmax_scale=head_dim**-0.5,
+        causal=True,
+    )
     assert out.dtype == torch.bfloat16
 
     queries = q.to(torch.float8_e4m3fn).float()

@@ -47,6 +47,7 @@ from sglang.srt.utils.common import next_power_of_2
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.config import DebugConfig, PrecisionConfig
+from torchtitan.models.common.attention import MLAAttention
 from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.attention.linear_attention import LinearAttention
 from torchtitan.models.common.decoder import Decoder
@@ -157,10 +158,13 @@ class SGLangEngine(GenerationEngine):
 
         fp8 vs auto:
 
-            KV cache full, or long unique contexts   fp8: 2x tokens fit, decode reads half the bytes
-            trainer-vs-generator logprob gap         fp8: ~2.3x auto's mean abs diff, ~5.6x k3 KL
+            KV cache full, or long unique contexts   fp8: 2x the KV tokens, decode reads half the
+                                                     KV bytes; GDN / KDA states keep their size, so a
+                                                     hybrid model fits fewer than 2x the sessions
+            trainer-vs-generator logprob gap         fp8: ~2.3x auto's mean abs diff, ~5.6x the
+                                                     per-token KL estimate (k3)
 
-        Ratios from Qwen3.5-0.8B at temperature 1, 1k-12k-token contexts. A run's
+        Ratios from Qwen3.5-0.8B at temperature 1, 1k-12k-token prompts. A run's
         step-1 `bit_wise/logprob_diff/mean` gives its own fp8 floor.
         """
 
@@ -261,11 +265,15 @@ class SGLangEngine(GenerationEngine):
                     "attention runs FA4's fp8 forward, which the trainer does not run, so "
                     "generator logprobs can't match the trainer's bitwise"
                 )
+            # Setups no fp8 run has covered.
+            untested = []
             if parallelism.tensor_parallel_degree > 1:
-                raise ValueError(
-                    "kv_cache_dtype='fp8' is untested with tensor parallelism, but "
-                    f"tensor_parallel_degree={parallelism.tensor_parallel_degree}; set "
-                    "tensor_parallel_degree=1 or kv_cache_dtype='auto'"
+                untested.append(
+                    f"tensor_parallel_degree={parallelism.tensor_parallel_degree}"
+                )
+            if parallelism.data_parallel_degree > 1:
+                untested.append(
+                    f"data_parallel_degree={parallelism.data_parallel_degree}"
                 )
             windowed_layers = [
                 (layer_id, layer.attention.sliding_window_size)
@@ -273,10 +281,26 @@ class SGLangEngine(GenerationEngine):
                 if getattr(layer.attention, "sliding_window_size", None) is not None
             ]
             if windowed_layers:
+                untested.append(
+                    f"sliding-window layers, (layer, window) {windowed_layers[:2]}"
+                )
+            mla_layers = [
+                layer_id
+                for layer_id, layer in enumerate(model.layers)
+                if isinstance(
+                    getattr(layer.attention, "inner_attention", None),
+                    MLAAttention.Config,
+                )
+            ]
+            if mla_layers:
+                untested.append(f"MLA layers {mla_layers[:2]}")
+            storage_backend = config.extra_server_args.get("hicache_storage_backend")
+            if storage_backend is not None:
+                untested.append(f"hicache_storage_backend={storage_backend!r}")
+            if untested:
                 raise ValueError(
-                    "kv_cache_dtype='fp8' is untested with sliding-window attention, but "
-                    f"(layer, window) {windowed_layers[:2]} use one; set "
-                    "kv_cache_dtype='auto'"
+                    f"kv_cache_dtype='fp8' is untested with {'; '.join(untested)}; "
+                    "set kv_cache_dtype='auto'"
                 )
         if SGLANG_RETURN_ORIGINAL_LOGPROB:
             raise ValueError(
