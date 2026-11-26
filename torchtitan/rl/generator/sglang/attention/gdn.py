@@ -19,6 +19,9 @@ import torch
 from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
     fused_sigmoid_gating_delta_rule_update,
 )
+from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+    gdn_replayssm_spec_decode,
+)
 from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_update
 from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
@@ -276,6 +279,43 @@ class TorchTitanGDNAttnBackend(TorchTitanLinearAttnBackend):
             ],
             dim=-1,
         )
+        if layer_cache.replayssm_d is not None:
+            # SGLang's enable_linear_replayssm_spec: the slot's state stays a frozen
+            # checkpoint plus a ring of accepted (d, k, g) records, which SGLang's
+            # commit advances and folds; no per-draft states.
+            output_THV = value.new_empty(
+                num_tokens, layer.num_v_heads, layer.head_v_dim
+            )
+            gdn_replayssm_spec_decode(
+                q=query.reshape(num_tokens, layer.num_k_heads, layer.head_k_dim),
+                k=key.reshape(num_tokens, layer.num_k_heads, layer.head_k_dim),
+                v=value.reshape(num_tokens, layer.num_v_heads, layer.head_v_dim),
+                a=a.reshape(num_tokens, layer.num_v_heads),
+                b=b.reshape(num_tokens, layer.num_v_heads),
+                A_log=A_log_H,
+                dt_bias=dt_bias_H,
+                checkpoint_state=layer_cache.temporal,
+                d_cache=layer_cache.replayssm_d,
+                k_cache=layer_cache.replayssm_k,
+                g_cache=layer_cache.replayssm_g,
+                rawv_cache=layer_cache.replayssm_rawv,
+                rawk_cache=layer_cache.replayssm_rawk,
+                beta_cache=layer_cache.replayssm_beta,
+                out=output_THV,
+                query_start_loc=self.forward_metadata.query_start_loc,
+                ssm_state_indices=state_indices,
+                replay_indices=forward_batch.req_pool_indices,
+                write_pos=self.state_pool.replayssm_spec_write_pos,
+                cache_base=self.state_pool.replayssm_cache_base,
+                is_flush=self.state_pool.replayssm_is_flush,
+                max_cache_len=layer_cache.replayssm_d.shape[-2],
+                max_spec_len=num_row_tokens,
+                scale=layer.head_k_dim**-0.5,
+                use_qk_l2norm_in_kernel=True,
+                null_block_id=-1,
+                launch_mode="verify",
+            )
+            return output_THV.unsqueeze(0)
         return fused_sigmoid_gating_delta_rule_update(
             A_log=A_log_H,
             a=a,
