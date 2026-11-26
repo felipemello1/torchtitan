@@ -27,11 +27,16 @@ not bitwise equal to the trainer's; each test bounds the gap instead.
      test 2 after a model state dict load, and the draft still shares the model's
      embedding and LM head.
 
+TestSGLangMTPFp8KVCache runs tests 1, 2, 3 and 5 with kv_cache_dtype="fp8", and checks
+that the model's and the draft's KV caches are fp8.
+
 Runs in the B200 RL CI job. Needs a Qwen3.5-0.8B checkpoint
 (TORCHTITAN_QWEN3_5_0_8B_HF_PATH), whose mtp.* weights the drafts use, and the SGLang
-environment (torchtitan/rl/generator/sglang/README.md):
+environment (torchtitan/rl/generator/sglang/README.md). Run each class in its own launch:
     TORCHTITAN_QWEN3_5_0_8B_HF_PATH=<checkpoint> torchrun --nproc_per_node=1 -m pytest \
-        tests/rl/unit_tests/gpu/test_sglang_mtp.py -v
+        tests/rl/unit_tests/gpu/test_sglang_mtp.py::TestSGLangMTP -v
+    TORCHTITAN_QWEN3_5_0_8B_HF_PATH=<checkpoint> torchrun --nproc_per_node=1 -m pytest \
+        tests/rl/unit_tests/gpu/test_sglang_mtp.py::TestSGLangMTPFp8KVCache -v
 """
 
 import dataclasses
@@ -74,6 +79,7 @@ class TestSGLangMTP(unittest.TestCase):
     NUM_PROMPTS = 16
     PROMPT_LENGTH = 1024
     NEXT_TURN_SUFFIX_LENGTH = 8
+    kv_cache_dtype = "auto"
 
     # Each bar leaves a margin over this test's numbers on one GB300. Measured 2.37
     # tokens per verify step; SGLang's default verify (argmax drafts) gave 1.70 on a
@@ -121,7 +127,9 @@ class TestSGLangMTP(unittest.TestCase):
         cls.model, cls.device, cls.parallelism_context = build_trainer_model(config)
 
         cls.engine = SGLangEngine.Config(
-            cuda_graph="breakable", num_speculative_tokens=NUM_SPECULATIVE_TOKENS
+            cuda_graph="breakable",
+            kv_cache_dtype=cls.kv_cache_dtype,
+            num_speculative_tokens=NUM_SPECULATIVE_TOKENS,
         ).build(
             model=generator_model,
             parallelism=InferenceParallelismConfig(),
@@ -367,3 +375,44 @@ class TestSGLangMTP(unittest.TestCase):
         )
         results = self._generate(self.prompt_ids[:8], temperature=0.0, max_tokens=128)
         self._check_greedy(self.prompt_ids[:8], results)
+
+
+class TestSGLangMTPFp8KVCache(TestSGLangMTP):
+    """TestSGLangMTP with an fp8 KV cache: verify rows read and write fp8 KV, and the
+    draft, whose KV dtype follows the model's, reads its own fp8 cache.
+
+    fp8 about doubles the logprob gap to the trainer, with or without drafts. Every fp8
+    attention call runs at scale 1 (no descales), so the bars catch garbage KV, not a
+    wrong scale.
+    """
+
+    kv_cache_dtype = "fp8"
+    # Measured with fp8 and no drafts: 0.032 at temperature 1; greedy 0.0055, and
+    # 0.0048 on the cached turn. Drafts give the same.
+    MAX_MEAN_ABS_LOGPROB_DELTA_SAMPLED = 0.06
+    MAX_MEAN_ABS_LOGPROB_DELTA_GREEDY = 0.015
+    # A greedy token trails the trainer's argmax by at most the two tokens' logprob
+    # errors. Those reach 0.42 with fp8 (0.13 with bf16); the gap reached 0.32.
+    MAX_GREEDY_ARGMAX_GAP = 0.75
+
+    def test_kv_caches_are_fp8(self):
+        model_runner = self.engine._scheduler.tp_worker.model_runner
+        draft_runner = self.engine._scheduler.draft_worker.draft_worker.draft_runner
+        self.assertEqual(model_runner.kv_cache_dtype, torch.float8_e4m3fn)
+        self.assertEqual(draft_runner.kv_cache_dtype, torch.float8_e4m3fn)
+
+    def test_same_seed_same_tokens(self):
+        self.skipTest(
+            "seeding does not depend on the KV dtype; TestSGLangMTP covers it"
+        )
+
+    def test_retracted_requests_resume(self):
+        self.skipTest(
+            "retraction does not depend on the KV dtype; TestSGLangMTP covers it"
+        )
+
+    def test_weight_load_reaches_the_draft(self):
+        self.skipTest(
+            "the draft's shared embedding and LM head do not depend on the KV dtype; "
+            "TestSGLangMTP covers them"
+        )
