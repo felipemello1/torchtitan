@@ -109,6 +109,13 @@ _TORCHTITAN_SERVER_ARGS = frozenset(
         # SGLangEngine._awaiting_prefill).
         "max_queued_requests",
         "enable_unified_memory",
+        "speculative_algorithm",
+        "speculative_num_steps",
+        "speculative_eagle_topk",
+        "speculative_num_draft_tokens",
+        "speculative_use_rejection_sampling",
+        "speculative_draft_attention_backend",
+        "decrypted_draft_config_file",
     }
 )
 
@@ -147,10 +154,23 @@ class SGLangEngine(GenerationEngine):
         Without prefill graphs, prefill is bound by the eager model's CPU overhead.
         """
 
+        num_speculative_tokens: int = 0
+        """Tokens the checkpoint's MTP head drafts per decode step; 0: off. The target
+        verifies them with rejection sampling, so the output follows the target's
+        distribution and the logprobs are the target's. Example: 3 emits 1 to 4 tokens
+        per step.
+
+        - Drafts: SGLang's Qwen3.5 MTP model (``Qwen3_5ForCausalLMMTP``), built from
+          the ``mtp.*`` weights of the checkpoint at ``model_path``.
+        - Weights: the draft shares the target's embedding and LM head storage, so it
+          sees their updates. Its own layers keep the checkpoint's weights, so
+          acceptance can fall as the policy drifts."""
+
         extra_server_args: dict[str, Any] = field(default_factory=dict)
         """Additional keyword arguments passed to SGLang's ``ServerArgs``, for options
         without a dedicated field (e.g. SGLang's hierarchical cache). Keys that
-        TorchTitan sets itself, CUDA-graph keys included, raise a ``ValueError``."""
+        TorchTitan sets itself, CUDA-graph and speculative keys included, raise a
+        ``ValueError``."""
 
         def __post_init__(self) -> None:
             # cuda_graph owns SGLang's CUDA-graph settings: SGLang applies its
@@ -162,7 +182,9 @@ class SGLangEngine(GenerationEngine):
             owned_keys = sorted(
                 key
                 for key in self.extra_server_args
-                if key in _TORCHTITAN_SERVER_ARGS or "cuda_graph" in key
+                if key in _TORCHTITAN_SERVER_ARGS
+                or "cuda_graph" in key
+                or key.startswith("speculative_")
             )
             if owned_keys:
                 raise ValueError(
@@ -497,6 +519,26 @@ class SGLangEngine(GenerationEngine):
         if debug.batch_invariant:
             # SGLang's custom all-reduce picks its algorithm by message size.
             server_kwargs["disable_custom_all_reduce"] = True
+        num_speculative_tokens = self.config.num_speculative_tokens
+        if num_speculative_tokens > 0:
+            server_kwargs.update(
+                # NEXTN builds the checkpoint's MTP head as the draft (an EAGLE chain).
+                speculative_algorithm="NEXTN",
+                speculative_num_steps=num_speculative_tokens,
+                # One draft per position: TorchTitan's attention runs causal rows only.
+                speculative_eagle_topk=1,
+                speculative_num_draft_tokens=num_speculative_tokens + 1,
+                # The draft samples its tokens and the target keeps each with
+                # probability min(1, p_target / p_draft). SGLang's default keeps the
+                # draft's argmax with probability p_target, which accepts fewer at
+                # temperature 1.
+                speculative_use_rejection_sampling=True,
+                speculative_draft_attention_backend="triton",
+                # SGLang parses the draft's config with the target's parser; only the
+                # draft's parse carries this file, which the TorchTitan parser hands to
+                # SGLang's HF parser (see register_to_sglang).
+                decrypted_draft_config_file=os.path.join(model_path, "config.json"),
+            )
         assert server_kwargs.keys() <= _TORCHTITAN_SERVER_ARGS, (
             server_kwargs.keys() - _TORCHTITAN_SERVER_ARGS
         )

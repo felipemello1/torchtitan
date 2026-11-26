@@ -16,10 +16,18 @@ import dataclasses
 from dataclasses import dataclass
 
 import torch
+from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
+    fused_sigmoid_gating_delta_rule_update,
+)
+from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_update
 from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
     Mamba2StateDType,
     Mamba2StateShape,
+)
+from sglang.srt.layers.attention.linear.utils import (
+    build_verify_intermediate_state_indices,
+    select_verify_intermediate_state_indices,
 )
 from sglang.srt.runtime_context import get_parallel, linear_attn_tp_size
 
@@ -90,6 +98,13 @@ class TorchTitanGDNConfig(TorchTitanLinearAttentionConfig):
 
 class TorchTitanGDNAttnBackend(TorchTitanLinearAttnBackend):
     """SGLang's linear attention backend for TorchTitan's GDN layers."""
+
+    def __init__(self, model_runner) -> None:
+        super().__init__(model_runner)
+        # Request i of a verify batch keeps its per-draft states in scratch row i.
+        self.verify_scratch_rows = build_verify_intermediate_state_indices(
+            self.req_to_token_pool.size, model_runner.device
+        )
 
     def forward_decode(
         self,
@@ -166,6 +181,9 @@ class TorchTitanGDNAttnBackend(TorchTitanLinearAttnBackend):
     ) -> torch.Tensor:
         """Each request's new tokens, resuming the state of its cached prefix; returns
         ``(1, T, H, V)``."""
+        if forward_batch.forward_mode.is_target_verify():
+            return self._forward_target_verify(layer, forward_batch, mixed_qkv, a, b)
+
         conv_weight_CW, A_log_H, dt_bias_H = linear_attention_weights(layer)
         layer_cache = self.state_layer_cache(layer.layer_id)
         checkpoints = self.track_extend_states(
@@ -195,6 +213,88 @@ class TorchTitanGDNAttnBackend(TorchTitanLinearAttnBackend):
             head_v_dim=layer.head_v_dim,
             **checkpoints,
         ).unsqueeze(0)
+
+    def _forward_target_verify(
+        self,
+        layer: SGLangRadixLinearAttention,
+        forward_batch,
+        mixed_qkv_TC: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+    ) -> torch.Tensor:
+        """Verify rows of an MTP step: each request's token and its drafts, from the
+        request's state; returns ``(1, T, H, V)``.
+
+        The request's slot stays as it is. The conv history and recurrent state after
+        each row token go to the request's scratch row; SGLang then copies the ones
+        after the last accepted token into the slot (``update_mamba_state_after_mtp_verify``):
+
+            slot: state after x                 verify rows x, d1, d2, d3
+            scratch: states after x, d1, d2, d3 -> d1 accepted, d2 rejected
+            slot: state after d1 (scratch step 1)
+
+        SGLang's own verify kernels run here, as in its GDN backend; Attention Gym has
+        no verify kernels.
+        """
+        conv_weight_CW, A_log_H, dt_bias_H = linear_attention_weights(layer)
+        layer_cache = self.state_layer_cache(layer.layer_id)
+        state_indices = self.forward_metadata.mamba_cache_indices
+        num_tokens = mixed_qkv_TC.shape[0]
+        num_row_tokens = forward_batch.spec_info.draft_token_num
+        num_requests = num_tokens // num_row_tokens
+        scratch_rows = select_verify_intermediate_state_indices(
+            self.verify_scratch_rows,
+            forward_batch.req_pool_indices,
+            state_indices[:num_requests] >= 0,
+            self.req_to_token_pool.size,
+        )[:num_requests]
+
+        # ======== Convolution ========
+        # SGLang's kernel takes [C, W - 1] conv histories with contiguous channels:
+        # transposed views of the pool's [W - 1, C].
+        convolved_BCJ = causal_conv1d_update(
+            mixed_qkv_TC.view(num_requests, num_row_tokens, -1).transpose(1, 2),
+            layer_cache.conv[0].transpose(-1, -2),
+            conv_weight_CW,
+            None,
+            "silu",
+            conv_state_indices=state_indices[:num_requests],
+            intermediate_conv_window=layer_cache.intermediate_conv_window[0].transpose(
+                -1, -2
+            ),
+            intermediate_state_indices=scratch_rows,
+        )
+        convolved_TC = convolved_BCJ.transpose(1, 2).reshape(num_tokens, -1)
+
+        # ======== Recurrence ========
+        query, key, value = torch.split(
+            convolved_TC,
+            [
+                layer.num_q_heads * layer.head_q_dim,
+                layer.num_k_heads * layer.head_k_dim,
+                layer.num_v_heads * layer.head_v_dim,
+            ],
+            dim=-1,
+        )
+        return fused_sigmoid_gating_delta_rule_update(
+            A_log=A_log_H,
+            a=a,
+            dt_bias=dt_bias_H,
+            softplus_beta=1.0,
+            softplus_threshold=20.0,
+            q=query.view(1, num_tokens, layer.num_q_heads, layer.head_q_dim),
+            k=key.view(1, num_tokens, layer.num_k_heads, layer.head_k_dim),
+            v=value.view(1, num_tokens, layer.num_v_heads, layer.head_v_dim),
+            b=b,
+            initial_state_source=layer_cache.temporal,
+            initial_state_indices=state_indices,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=self.forward_metadata.query_start_loc,
+            disable_state_update=True,
+            intermediate_states_buffer=layer_cache.intermediate_ssm,
+            intermediate_state_indices=scratch_rows,
+            cache_steps=num_row_tokens,
+        )
 
 
 class SGLangInnerGDN(InnerAttention):

@@ -183,6 +183,31 @@ def _patch_page_major_attention_backend_allow_list() -> None:
     kv_cache_hook.handle_page_major_kv_layout = handle_page_major_kv_layout
 
 
+def _patch_draft_gdn_attention_backend() -> None:
+    """Give an MTP draft's runner TorchTitan's GDN backend instead of SGLang's.
+
+    SGLang's draft runner wraps its attention in the hybrid backend of its own model
+    config (``attn_backend_wrapper``), so a Qwen3.5 draft builds a GDN backend over the
+    target's state pool, though the draft runs no GDN layer. SGLang's GDNAttnBackend
+    asserts SGLang's conv layout; TorchTitan's pool keeps ``[W - 1, C]``.
+    """
+    from sglang.srt.layers.attention import attention_registry
+    from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+
+    from torchtitan.rl.generator.sglang.attention.gdn import TorchTitanGDNAttnBackend
+
+    original = attention_registry._create_linear_attention_backend
+
+    def _create_linear_attention_backend(runner, fallback):
+        if runner.is_draft_worker and fallback is GDNAttnBackend:
+            fallback = TorchTitanGDNAttnBackend
+        return original(runner, fallback)
+
+    attention_registry._create_linear_attention_backend = (
+        _create_linear_attention_backend
+    )
+
+
 def register_to_sglang(
     model_config: Decoder.Config,
     *,
@@ -221,6 +246,7 @@ def register_to_sglang(
         hf_assets_path: See ``ModelStateDictLoader``.
     """
     from sglang.srt.configs.model_config_parser_registry import (
+        get_model_config_parser,
         ModelConfigParserBase,
         register_model_config_parser,
     )
@@ -293,6 +319,12 @@ def register_to_sglang(
     @register_model_config_parser(TORCHTITAN_CONFIG_PARSER)
     class TorchTitanConfigParser(ModelConfigParserBase):
         def parse(self, model, trust_remote_code, revision=None, **kwargs):
+            if "_configuration_file" in kwargs:
+                # The MTP draft's parse (SGLangEngine sets decrypted_draft_config_file):
+                # the draft is SGLang's own model class, built from the checkpoint's config.
+                return get_model_config_parser("hf").parse(
+                    model, trust_remote_code, revision=revision, **kwargs
+                )
             config_dict = _model_config_to_hf_config_dict(model_config)
             if gdn_kwargs is not None:
                 return TorchTitanGDNConfig(
@@ -331,6 +363,7 @@ def register_to_sglang(
 
         _patch_hybrid_full_attention_v_head_dim()
         _patch_page_major_attention_backend_allow_list()
+        _patch_draft_gdn_attention_backend()
         # SGLang's extra_buffer mamba radix cache strategy keeps overlap scheduling
         # and snapshots each request's state at chunk boundaries mid-prompt, into the
         # track slots the backends fill (TorchTitanLinearAttnBackend).
