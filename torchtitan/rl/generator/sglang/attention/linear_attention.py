@@ -189,8 +189,9 @@ class TorchTitanLinearAttnBackend(MambaAttnBackendBase):
             ``(convolved_1TC, state_indices, cu_seqlens, has_initial_state)``.
         """
         if forward_batch.forward_mode.is_target_verify():
+            # GDN layers verify in TorchTitanGDNAttnBackend._forward_target_verify.
             raise NotImplementedError(
-                "TorchTitan linear attention does not support speculative decoding"
+                "TorchTitan's KDA layers do not support speculative decoding"
             )
         state_indices = self.forward_metadata.mamba_cache_indices.to(torch.int32)
         cu_seqlens = self.forward_metadata.query_start_loc
