@@ -552,13 +552,6 @@ class SGLangEngine(GenerationEngine):
     def kv_cache_capacity(self) -> KVCacheCapacity:
         """Return the token pool's size and what one session takes in it; it reads only
         sizes the build fixed."""
-        if self._dp_size > 1:
-            raise ValueError(
-                f"Admission needs SGLang's attention DP at 1, got {self._dp_size}: "
-                "IntraGeneratorRouter spreads a group's sessions over the DP ranks without "
-                "looking at their KV."
-            )
-
         allocator = self._scheduler.token_to_kv_pool_allocator
         if isinstance(allocator, ChainAllocator):
             # The unified pool: a state takes `state_slot_cost` tokens of the shared pool. Its

@@ -456,6 +456,15 @@ class Controller(Configurable):
                 raise ValueError(
                     f"num_generators must be at least 1, got {self.num_generators}"
                 )
+            if (
+                self.generator_router.admission is not None
+                and self.generator.parallelism.data_parallel_degree > 1
+            ):
+                raise ValueError(
+                    "generator_router.admission needs generator.parallelism.data_parallel_degree=1, "
+                    f"got {self.generator.parallelism.data_parallel_degree}: IntraGeneratorRouter "
+                    "spreads a group's sessions over the DP replicas without looking at their KV."
+                )
             # The loss scores rollouts under softmax(logits / temperature), which is NaN at
             # 0, and a greedy group repeats one rollout, so all its advantages are 0.
             training_temperature = self.generator.sampling.temperature
