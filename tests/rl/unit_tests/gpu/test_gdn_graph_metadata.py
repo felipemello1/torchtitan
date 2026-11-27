@@ -762,7 +762,6 @@ def test_draft_steps_replay_one_packed_graph() -> None:
     torch.manual_seed(0)
     device = torch.device("cuda")
     weights = _random_gdn_weights(device)
-    conv_weight, A_log, dt_bias = weights
     num_tokens = 32
     slots = [[4 * row + column for column in range(1, 5)] for row in range(4)]
     graph_builder, eager_builder = _draft_builder(), _draft_builder()
@@ -783,17 +782,9 @@ def test_draft_steps_replay_one_packed_graph() -> None:
     )
     graph_builder.dummy_run_uniform = None
     static_tokens = _random_tokens(num_tokens, device)
-    context = ForwardContext(
-        no_compile_layers={}, attn_metadata={"gdn": capture_metadata}, slot_mapping={}
+    graph, static_output = _capture_gdn_graph(
+        graph_layer, capture_metadata, static_tokens, weights
     )
-    with torch.inference_mode(), override_forward_context(context):
-        graph_layer._forward(*static_tokens, conv_weight, None, A_log, dt_bias)
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            static_output = graph_layer._forward(
-                *static_tokens, conv_weight, None, A_log, dt_bias
-            )
     for graph_pool, eager_pool in zip(graph_layer.kv_cache, eager_layer.kv_cache):
         assert torch.equal(graph_pool, eager_pool)
 
@@ -858,13 +849,12 @@ def test_draft_verify_graph_follows_the_dummy_key() -> None:
 
     warm-up and capture   draft and accepted counts 0 (stale): null slots, counts of 1
     replay                3 verify rows padded to 4 (16 tokens): bitwise vs eager, zero padding
-    eager, same padding   zero padding over reused NaN memory
+    eager, same padding   zero padding over NaN buffers
     a 4-token prefill     raises: the uniform graph has no prefill kernels
     """
     torch.manual_seed(0)
     device = torch.device("cuda")
     weights = _random_gdn_weights(device)
-    conv_weight, A_log, dt_bias = weights
     slots = [[4 * row + column for column in range(1, 5)] for row in range(4)]
     graph_builder, eager_builder = _draft_builder(), _draft_builder()
     graph_layer = _qwen3_5_gdn_layer(num_speculative_tokens=3, num_slots=17)
@@ -887,17 +877,9 @@ def test_draft_verify_graph_follows_the_dummy_key() -> None:
         assert not metadata.spec_state_indices_tensor.any()
         assert (metadata.num_accepted_tokens == 1).all()
     static_tokens = _random_tokens(16, device)
-    context = ForwardContext(
-        no_compile_layers={}, attn_metadata={"gdn": capture_metadata}, slot_mapping={}
+    graph, static_output = _capture_gdn_graph(
+        graph_layer, capture_metadata, static_tokens, weights
     )
-    with torch.inference_mode(), override_forward_context(context):
-        graph_layer._forward(*static_tokens, conv_weight, None, A_log, dt_bias)
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            static_output = graph_layer._forward(
-                *static_tokens, conv_weight, None, A_log, dt_bias
-            )
 
     graph_builder.replays_uniform_graph = True
     # vLLM pads a uniform batch with zero-token rows at the end.
@@ -921,20 +903,18 @@ def test_draft_verify_graph_follows_the_dummy_key() -> None:
     for graph_pool, eager_pool in zip(graph_layer.kv_cache, eager_layer.kv_cache):
         assert torch.equal(graph_pool, eager_pool)
 
-    # The verify kernels leave the padding unwritten. Free NaN blocks of their output's size
-    # first, so the eager run's buffers reuse them: only the zeroing makes the padding zero.
-    probe_layer = _qwen3_5_gdn_layer(num_speculative_tokens=3, num_slots=17)
+    # The verify kernels leave the padding unwritten. With new_empty returning NaN (vLLM's
+    # verify kernel allocates its output with it), only the zeroing makes the padding zero.
     probe_metadata = _draft_step(eager_builder, **padded, num_tokens=16)
     assert probe_metadata.execution_path is LinearAttentionExecutionPath.VERIFY
+    probe_layer = _qwen3_5_gdn_layer(num_speculative_tokens=3, num_slots=17)
     probe_tokens = _random_tokens(16, device)
-    poison = [
-        torch.full(
-            (16, _HEADS, _HEAD_DIM), torch.nan, device=device, dtype=torch.bfloat16
-        )
-        for _ in range(32)
-    ]
-    del poison
-    padded_output = _run(probe_layer, probe_metadata, probe_tokens, weights)
+    with patch.object(
+        torch.Tensor,
+        "new_empty",
+        lambda self, *size, **kwargs: self.new_full(size, torch.nan, **kwargs),
+    ):
+        padded_output = _run(probe_layer, probe_metadata, probe_tokens, weights)
     assert not padded_output[12:].any()
 
     with pytest.raises(RuntimeError, match="uniform verify graph met row 3"):
@@ -1067,6 +1047,23 @@ def _run(layer, metadata, tokens, weights) -> torch.Tensor:
             mixed_qkv.clone(), a, b, conv_weight, None, A_log, dt_bias
         )
     return output.float()
+
+
+def _capture_gdn_graph(
+    layer, metadata, static_tokens, weights
+) -> tuple[torch.cuda.CUDAGraph, torch.Tensor]:
+    """Warm `layer` up on `metadata`, then capture its forward; return the graph and its output."""
+    conv_weight, A_log, dt_bias = weights
+    context = ForwardContext(
+        no_compile_layers={}, attn_metadata={"gdn": metadata}, slot_mapping={}
+    )
+    with torch.inference_mode(), override_forward_context(context):
+        layer._forward(*static_tokens, conv_weight, None, A_log, dt_bias)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = layer._forward(*static_tokens, conv_weight, None, A_log, dt_bias)
+    return graph, output
 
 
 def _assert_close(got: torch.Tensor, want: torch.Tensor) -> None:

@@ -364,11 +364,33 @@ class TorchTitanLinearAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             runs_verify_kernels = (num_decode_draft_tokens >= 0) | (
                 (query_lens == 1) & (context_lens > 0)
             )
+
+            # A uniform graph runs only the verify kernels, so it must not meet another row.
             if self.replays_uniform_graph:
-                self._check_uniform_rows(query_lens, num_decode_draft_tokens)
-            self._check_verify_kernel_rows_fit(
-                query_start_loc_cpu, runs_verify_kernels, num_verify_tokens
+                other_rows = np.flatnonzero(
+                    (query_lens > 0) & (num_decode_draft_tokens != self.num_spec)
+                )
+                if other_rows.size:
+                    row = int(other_rows[0])
+                    raise RuntimeError(
+                        f"A uniform verify graph met row {row} with {int(query_lens[row])} tokens and "
+                        f"{int(num_decode_draft_tokens[row])} drafts; it runs only rows with "
+                        f"{self.num_spec} drafts (see "
+                        "TorchTitanGPUModelRunner._determine_batch_execution_and_padding)"
+                    )
+
+            # The verify kernels see only the first num_verify_tokens tokens.
+            late_rows = np.flatnonzero(
+                runs_verify_kernels & (query_start_loc_cpu[1:] > num_verify_tokens)
             )
+            if late_rows.size:
+                row = int(late_rows[0])
+                raise RuntimeError(
+                    f"Row {row} runs GDN's verify kernels (it has drafts, or 1 token after context) "
+                    f"but ends at token {int(query_start_loc_cpu[row + 1])}, past the "
+                    f"{num_verify_tokens} tokens those kernels see. Rows with context and at most "
+                    "1 + k tokens should lead the batch (reorder threshold 1 + k)"
+                )
         runs_prefill_kernels = ~runs_verify_kernels & (query_lens > 0)
 
         # A replayed graph decides first (an idle DP rank's dummy batch can replay the packed graph;
@@ -468,41 +490,6 @@ class TorchTitanLinearAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             spec_token_mask=self.spec_token_mask[:num_verify_tokens],
             state_block_column=state_block_column,
         )
-
-    def _check_uniform_rows(
-        self, query_lens: np.ndarray, num_decode_draft_tokens: np.ndarray
-    ) -> None:
-        """Raise if a uniform graph, which runs only the verify kernels, meets another row."""
-        other_rows = np.flatnonzero(
-            (query_lens > 0) & (num_decode_draft_tokens != self.num_spec)
-        )
-        if other_rows.size:
-            row = int(other_rows[0])
-            raise RuntimeError(
-                f"A uniform verify graph met row {row} with {int(query_lens[row])} tokens and "
-                f"{int(num_decode_draft_tokens[row])} drafts; it runs only rows with "
-                f"{self.num_spec} drafts (see "
-                "TorchTitanGPUModelRunner._determine_batch_execution_and_padding)"
-            )
-
-    def _check_verify_kernel_rows_fit(
-        self,
-        query_start_loc_cpu: np.ndarray,
-        runs_verify_kernels: np.ndarray,
-        num_verify_tokens: int,
-    ) -> None:
-        """Raise if a row that runs the verify kernels ends past the tokens those kernels see."""
-        late_rows = np.flatnonzero(
-            runs_verify_kernels & (query_start_loc_cpu[1:] > num_verify_tokens)
-        )
-        if late_rows.size:
-            row = int(late_rows[0])
-            raise RuntimeError(
-                f"Row {row} runs GDN's verify kernels (it has drafts, or 1 token after context) "
-                f"but ends at token {int(query_start_loc_cpu[row + 1])}, past the "
-                f"{num_verify_tokens} tokens those kernels see. Rows with context and at most "
-                "1 + k tokens should lead the batch (reorder threshold 1 + k)"
-            )
 
     def _stage_decode_split(
         self, num_decodes: int, capacity: int

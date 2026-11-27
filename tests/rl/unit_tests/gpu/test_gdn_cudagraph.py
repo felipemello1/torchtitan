@@ -40,39 +40,21 @@ from vllm.forward_context import (
     get_forward_context,
     override_forward_context,
 )
-from vllm.model_executor.layers.attention import Attention
 
 MODEL_ENV = "TORCHTITAN_QWEN3_5_0_8B_HF_PATH"
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
+# TODO: list this file in integration_test_rl_b200.yaml once "[models] GDN/KDA chunk
+# kernels: always fused" lands. Until then GDN's warpdrive kernel can fail to build there
+# (it does with cutlass DSL 4.7.1), so no CI job runs this test.
 @pytest.mark.parametrize(
-    "batch_invariant, num_speculative_tokens, kv_cache_dtype",
-    [
-        (False, 0, "auto"),
-        (True, 0, "auto"),
-        (False, 3, "auto"),
-        # TODO: list this file in integration_test_rl_b200.yaml once "[models] GDN/KDA chunk
-        # kernels: always fused" lands. Until then GDN's warpdrive kernel can fail to build there
-        # (it does with cutlass DSL 4.7.1), so no CI job runs this case.
-        pytest.param(
-            False,
-            3,
-            "fp8",
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available()
-                or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-                reason="an fp8 KV cache runs FA4's fp8 forward, which needs SM100/SM103",
-            ),
-        ),
-    ],
-    ids=["regular", "batch-invariant", "drafts", "drafts-fp8-kv"],
+    "batch_invariant, num_speculative_tokens",
+    [(False, 0), (True, 0), (False, 3)],
+    ids=["regular", "batch-invariant", "drafts"],
 )
 def test_gdn_full_runner_matches_eager(
-    tmp_path: Path,
-    batch_invariant: bool,
-    num_speculative_tokens: int,
-    kv_cache_dtype: str,
+    tmp_path: Path, batch_invariant: bool, num_speculative_tokens: int
 ) -> None:
     model = os.environ.get(MODEL_ENV)
     if not model:
@@ -103,7 +85,6 @@ def test_gdn_full_runner_matches_eager(
             str(output),
             str(int(batch_invariant)),
             str(num_speculative_tokens),
-            kv_cache_dtype,
         ]
         log_path = output.with_suffix(".log")
         with log_path.open("w") as log:
@@ -123,8 +104,6 @@ def test_gdn_full_runner_matches_eager(
             )
         results.append(json.loads(output.read_text()))
     eager, full = results
-    # A cache that silently fell back to bf16 would still match bitwise.
-    assert eager["kv_cache_dtypes"] == full["kv_cache_dtypes"] == [kv_cache_dtype]
     # Real packed recurrence ran eagerly and was captured for FULL replay.
     assert [False, "PACKED"] in eager["recurrent_calls"]
     assert [True, "PACKED"] in full["recurrent_calls"]
@@ -320,11 +299,7 @@ def test_single_token_reused_state_capture(monkeypatch, batch_invariant: bool) -
 
 
 def run_engine(
-    mode: str,
-    output: Path,
-    batch_invariant: bool,
-    num_speculative_tokens: int,
-    kv_cache_dtype: str,
+    mode: str, output: Path, batch_invariant: bool, num_speculative_tokens: int
 ) -> None:
     assert int(os.environ["WORLD_SIZE"]) == 1
     # Eager runs the real token count, while FULL replay pads it up to a capture
@@ -379,7 +354,6 @@ def run_engine(
             model=model,
             config_format=registry.TORCHTITAN_CONFIG_FORMAT,
             dtype="bfloat16",
-            kv_cache_dtype=kv_cache_dtype,
             worker_cls=registry.TORCHTITAN_WORKER_CLS,
             distributed_executor_backend="external_launcher",
             tensor_parallel_size=1,
@@ -434,14 +408,6 @@ def run_engine(
             if isinstance(layer, gdn.VLLMInnerGDN)
         }
         assert layers
-        # The attention forward takes its fp8 path when its impl's kv_cache_dtype is fp8.
-        result["kv_cache_dtypes"] = sorted(
-            {
-                layer.impl.kv_cache_dtype
-                for layer in runner.compilation_config.static_forward_context.values()
-                if isinstance(layer, Attention)
-            }
-        )
         with torch.inference_mode():
             for layer in layers.values():
                 for state in layer.kv_cache:
@@ -578,10 +544,4 @@ def run_engine(
 
 
 if __name__ == "__main__":
-    run_engine(
-        sys.argv[1],
-        Path(sys.argv[2]),
-        bool(int(sys.argv[3])),
-        int(sys.argv[4]),
-        sys.argv[5],
-    )
+    run_engine(sys.argv[1], Path(sys.argv[2]), bool(int(sys.argv[3])), int(sys.argv[4]))

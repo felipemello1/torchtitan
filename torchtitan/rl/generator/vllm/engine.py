@@ -120,12 +120,10 @@ def _validate_platform(
     """Reject what TorchTitan's vLLM path supports only on CUDA (and ROCm)."""
     if device_type == "cuda":
         return
-
     if config.cuda_graph.mode != "NONE":
         raise ValueError(
             f"vLLM CUDA graphs need CUDA; set cuda_graph.mode='NONE' on {device_type}."
         )
-
     # Off CUDA only flex attention runs: TorchTitan's CUSTOM backend and the
     # compressed-MLA prefill call varlen_attn -> aten::_flash_attention_forward,
     # which is CUDA-only (e.g. not implemented on XPU).
@@ -135,7 +133,6 @@ def _validate_platform(
             f"Only flex attention (FlexInnerAttention) is supported on {device_type}; "
             "varlen attention and MLA with a compressed cache need CUDA."
         )
-
     if batch_invariant:
         raise ValueError(
             f"debug.batch_invariant is only verified on CUDA, got {device_type}."
@@ -384,9 +381,7 @@ class VLLMEngine(GenerationEngine):
             )
         if config.kv_cache_dtype == "fp8":
             if parallelism.tensor_parallel_degree > 1:
-                # TODO: allow TP > 1 once tested: each rank expands the layer's fp8 scales over its
-                # local KV heads (`descales` in `TorchTitanVarlenInnerAttentionImpl.forward`); check
-                # that TP2 logprobs match TP1 with fp8.
+                # TODO: allow TP > 1 once a TP2 run's fp8 logprobs match TP1's; no run has checked it.
                 raise ValueError(
                     "kv_cache_dtype='fp8' is untested with tensor parallelism, but "
                     f"tensor_parallel_degree={parallelism.tensor_parallel_degree}; set "
@@ -991,9 +986,6 @@ def _extract_request_metrics_inputs(
     For an `add_request` call, vLLM returns a RequestOutput carrying a single
     `RequestStateStats`.
     """
-    # TODO: with num_speculative_tokens > 0, add acceptance to the generator/* metrics
-    # (vLLM's ObservabilityConfig.per_request_spec_decode_metrics), so a run without
-    # stat_logger can spot a draft that accepts nothing. Needs new RequestMetricsInputs fields.
     stats = request_output.metrics
     if stats is None:
         return RequestMetricsInputs(

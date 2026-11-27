@@ -362,10 +362,7 @@ class VLLMInnerGDN(InnerAttention, MambaBase):
         conv_state = self.kv_cache[0].transpose(-1, -2)
         spec_slots = metadata.spec_state_indices_tensor
         spec_token_mask = metadata.spec_token_mask
-        if spec_slots is None or spec_token_mask is None:
-            raise RuntimeError(
-                "GDN with drafts needs TorchTitanLinearAttentionMetadataBuilder's draft metadata"
-            )
+        assert spec_slots is not None and spec_token_mask is not None
 
         if metadata.execution_path is LinearAttentionExecutionPath.VERIFY:
             # vLLM's conv update writes its output over its input.

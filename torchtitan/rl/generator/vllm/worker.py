@@ -162,8 +162,9 @@ class TorchTitanGPUModelRunner(GPUModelRunner):
         self, kv_cache_config, kernel_block_sizes: list[int]
     ) -> None:
         super().initialize_metadata_builders(kv_cache_config, kernel_block_sizes)
-        # vLLM passes accepted counts to builders only on steps with drafts, but keeps this buffer
-        # current on every step. GDN with drafts reads it on steps whose drafts were all trimmed.
+        # vLLM passes accepted counts to builders only on steps with drafts, but refreshes this buffer in
+        # batch order on every step (GPUModelRunner._prepare_inputs, before its drafts branch). GDN with
+        # drafts reads it on steps whose drafts were all trimmed.
         for builder in self._linear_attention_builders():
             builder.runner_num_accepted_tokens = self.num_accepted_tokens.gpu
 
@@ -288,9 +289,10 @@ class TorchTitanGPUModelRunner(GPUModelRunner):
 
         # vLLM calls a step uniform when every row has 1 + k tokens. The uniform graph runs only
         # GDN's verify kernels, so a 1 + k token prefill row must not replay it
-        # (TorchTitanLinearAttentionMetadataBuilder._check_uniform_rows raises otherwise).
-        # TODO: drop with the move to vLLM's V2 model runner, which keeps steps with a prefill row
-        # off decode graphs (decode_graph_eligible on vLLM main, vllm/v1/worker/gpu/model_runner.py).
+        # (TorchTitanLinearAttentionMetadataBuilder._build_with_drafts raises otherwise).
+        # TODO: drop with this override and the _prepare_inputs reset on the move to vLLM's V2 model runner
+        # (pytorch/torchtitan#5956), which keeps steps with a prefill row off decode graphs
+        # (decode_graph_eligible on vLLM main, vllm/v1/worker/gpu/model_runner.py).
         if force_uniform_decode is None and self.uniform_decode_query_len > 1:
             num_decode_draft_tokens = self.num_decode_draft_tokens.np[:num_reqs]
             force_uniform_decode = bool(
