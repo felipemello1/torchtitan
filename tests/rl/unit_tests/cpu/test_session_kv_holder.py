@@ -31,11 +31,6 @@ BLOCK = 16
 
 @pytest.fixture
 def manager() -> KVCacheManager:
-    return _make_manager()
-
-
-def _make_manager(num_speculative_blocks: int = 0) -> KVCacheManager:
-    """`num_speculative_blocks`: extra GDN state blocks per request, one per draft token."""
     init_none_hash(sha256)
     attention = FullAttentionSpec(
         block_size=BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16
@@ -46,7 +41,6 @@ def _make_manager(num_speculative_blocks: int = 0) -> KVCacheManager:
         dtypes=(torch.float16,),
         page_size_padded=attention.page_size_bytes,
         mamba_cache_mode="align",
-        num_speculative_blocks=num_speculative_blocks,
     )
     groups = [KVCacheGroupSpec(["attn"], attention)] + [
         KVCacheGroupSpec([f"gdn{i}"], gdn) for i in range(3)
@@ -111,14 +105,11 @@ def _churn(manager, tag: str) -> None:
         manager.free(request)
 
 
-def _scheduler(
-    manager, max_num_scheduled_tokens=0, speculative_config=None, **attrs
-) -> SimpleNamespace:
+def _scheduler(manager, max_num_scheduled_tokens=0, **attrs) -> SimpleNamespace:
     """The vLLM scheduler attributes the holder reads."""
     return SimpleNamespace(
         kv_cache_manager=manager,
-        vllm_config=SimpleNamespace(speculative_config=speculative_config),
-        use_eagle_block_drop=False,
+        vllm_config=SimpleNamespace(speculative_config=None),
         max_num_scheduled_tokens=max_num_scheduled_tokens,
         **attrs,
     )
@@ -130,17 +121,15 @@ def _holder(
     floor=0,
     running=(),
     waiting=(),
-    skipped_waiting=(),
-    speculative_config=None,
+    kv_holding_waiting=(),
     offload_connector=None,
 ) -> VLLMSessionKVHolder:
     scheduler = _scheduler(
         manager,
-        speculative_config=speculative_config,
         requests=requests,
         running=running,
         waiting=waiting,
-        skipped_waiting=skipped_waiting,
+        kv_holding_waiting=kv_holding_waiting,
     )
     holder = VLLMSessionKVHolder.Config().build(
         scheduler=scheduler, offload_connector=offload_connector
@@ -149,17 +138,9 @@ def _holder(
     return holder
 
 
-@pytest.mark.parametrize(
-    "num_draft_tokens", [0, 3], ids=["no_drafts", "mtp3_without_block_drop"]
-)
-def test_held_prefix_survives_churn_and_the_next_turn_hits_it(num_draft_tokens):
-    # Drafts with the block drop off, as the engine sets them for the holder: vLLM's scheduler
-    # then builds this manager with use_eagle=False, and each request gets k more GDN state blocks.
-    manager = _make_manager(num_speculative_blocks=num_draft_tokens)
+def test_held_prefix_survives_churn_and_the_next_turn_hits_it(manager):
     requests = {}
-    holder = _holder(
-        manager, requests, speculative_config=object() if num_draft_tokens else None
-    )
+    holder = _holder(manager, requests)
     turn1 = _request("t1", list(range(50)))
     requests["t1"] = turn1
     holder.track("t1", session_id="s", group_id=0)
@@ -404,18 +385,18 @@ def test_free_floor_is_the_watermark_plus_one_prefill_chunk(manager):
     assert holder.free_floor_blocks == 8 + 4 * 7
 
 
-def test_holder_rejects_partial_block_hits_and_the_eagle_block_drop(manager):
+def test_holder_rejects_partial_block_hits_and_speculative_decoding(manager):
     manager.coordinator.enable_partial_hash_hits = True
     with pytest.raises(ValueError, match="does not support partial-block prefix hits"):
         VLLMSessionKVHolder.Config().build(scheduler=_scheduler(manager))
     manager.coordinator.enable_partial_hash_hits = False
-    scheduler = _scheduler(manager, speculative_config=object())
-    scheduler.use_eagle_block_drop = True
-    with pytest.raises(ValueError, match="EAGLE block drop off"):
+    scheduler = _scheduler(manager)
+    scheduler.vllm_config.speculative_config = object()
+    with pytest.raises(ValueError, match="does not support speculative decoding"):
         VLLMSessionKVHolder.Config().build(scheduler=scheduler)
 
 
-@pytest.mark.parametrize("queue", ["waiting", "skipped_waiting"])
+@pytest.mark.parametrize("queue", ["waiting", "kv_holding_waiting"])
 def test_waiting_for_kv_load_keeps_gpu_holds_unless_memory_is_low(manager, queue):
     requests, waiting = {}, []
     holder = _holder(manager, requests, **{queue: waiting})
@@ -436,10 +417,10 @@ def test_waiting_for_kv_load_keeps_gpu_holds_unless_memory_is_low(manager, queue
     assert holder.num_sessions == 0 and holder.num_evicted == 1
 
 
-@pytest.mark.parametrize("queue", ["waiting", "skipped_waiting"])
+@pytest.mark.parametrize("queue", ["waiting", "kv_holding_waiting"])
 def test_a_waiting_turn_gets_room_when_held_sessions_fill_the_pool(manager, queue):
     """Nothing runs, free >= floor, and the waiting turn needs more blocks than are free.
-    vLLM serves `skipped_waiting` first and leaves a refused request there."""
+    vLLM serves `kv_holding_waiting` first."""
     requests, waiting = {}, []
     holder = _holder(manager, requests, **{queue: waiting})
     for i in range(12):  # 6 held blocks each: 7 of 80 stay free
