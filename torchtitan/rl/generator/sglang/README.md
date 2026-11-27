@@ -210,12 +210,15 @@ releases the session or its group. Eviction takes unreferenced KV first and
 referenced KV only when nothing else is left, so the next turn usually reuses
 the whole history; no request ever waits for a held session.
 
-Linear attention models keep at most 2 GDN or KDA states of each session cached
-(`mamba_max_states_per_path`): its newest prompt's checkpoint and its reply's
-end. A turn that extends the history hits all of it; a turn that rewrites
-older replies (for example, stripped thinking) prefills them again. A sibling
-that starts after another sibling finished a later turn prefills the shared
-prompt again.
+Linear attention models keep every GDN or KDA state SGLang caches, unless
+`extra_server_args` sets `mamba_max_states_per_path`, SGLang's soft cap on the
+states cached per prefix-tree path (it never evicts a path's tail, a fork or a
+locked state). KV room admission (`InterGeneratorRouter.Config.admission`)
+needs that cap to count an idle session's states. At 2, a session keeps about
+2 of its own: its newest prompt's checkpoint and its reply's end. A turn that
+extends the history hits all of it; a turn that rewrites older replies (for
+example, stripped thinking) prefills them again. A sibling that starts after
+another sibling finished a later turn prefills the shared prompt again.
 
 ## Rollout groups
 

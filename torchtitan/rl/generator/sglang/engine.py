@@ -79,10 +79,6 @@ from torchtitan.rl.generator.types import (
 
 logger = logging.getLogger(__name__)
 
-# Linear attention models: SGLang's soft cap on the cached states per prefix-tree path. At 2, an
-# idle session keeps 2 of its own (see `_build_server_args`).
-_MAMBA_MAX_STATES_PER_PATH = 2
-
 # ServerArgs fields that SGLangEngine sets itself or does not support, so
 # extra_server_args cannot set them. Every key that names CUDA graphs is also
 # reserved for the engine (see Config.__post_init__).
@@ -93,7 +89,6 @@ _TORCHTITAN_SERVER_ARGS = frozenset(
         "skip_tokenizer_init",
         "dtype",
         "mamba_track_interval",
-        "mamba_max_states_per_path",
         "tp_size",
         "attn_dp_size",
         "mem_fraction_static",
@@ -485,9 +480,6 @@ class SGLangEngine(GenerationEngine):
             # KV and GDN / KDA states share one pool, so memory one does not use can
             # hold the other (see the README). SGLang builds it for hybrid models only.
             server_kwargs["enable_unified_memory"] = True
-            # Bound the states an idle session keeps, so admission can count them. The cap never
-            # evicts a path's tail, a fork or a locked state: a session keeps 2 of its own.
-            server_kwargs["mamba_max_states_per_path"] = _MAMBA_MAX_STATES_PER_PATH
         if self.config.cuda_graph == "full":
             # Full graphs also capture attention, whose eager CPU cost otherwise
             # dominates small prefills. SGLang runs a prefill batch eagerly if it
@@ -554,6 +546,16 @@ class SGLangEngine(GenerationEngine):
         sizes the build fixed."""
         allocator = self._scheduler.token_to_kv_pool_allocator
         if isinstance(allocator, ChainAllocator):
+            # SGLang's soft cap on the states cached per prefix-tree path bounds what an idle
+            # session keeps; -1, its default, keeps every state.
+            num_idle_states = self._scheduler.server_args.mamba_max_states_per_path
+            if num_idle_states == -1:
+                raise ValueError(
+                    "Admission counts the linear attention (GDN, KDA) states an idle session "
+                    "keeps, but SGLang keeps every state: set extra_server_args="
+                    '{"mamba_max_states_per_path": 2}, its soft cap per prefix-tree path'
+                )
+
             # The unified pool: a state takes `state_slot_cost` tokens of the shared pool. Its
             # state slots split the same bytes, so counting tokens also bounds them.
             kv_cache_configurator = (
@@ -563,7 +565,7 @@ class SGLangEngine(GenerationEngine):
                 num_blocks=self._num_kv_cache_tokens,
                 attention_block_sizes=(1,),
                 blocks_per_state=allocator.admission_rules().state_slot_cost,
-                num_idle_states=_MAMBA_MAX_STATES_PER_PATH,
+                num_idle_states=num_idle_states,
                 # TODO: SGLang has no public field with the states per running request it sized
                 #   its state pool with, so this calls its private sizing method, which reads
                 #   only the build's settings.
