@@ -16,8 +16,6 @@ from typing import Any, TYPE_CHECKING
 from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from torchtitan.rl.generator.engine import NUM_RELEASED_GROUP_IDS_KEPT
-
 if TYPE_CHECKING:
     from vllm.v1.request import Request
 
@@ -59,8 +57,10 @@ class VLLMSessionKVEvictor:
       `after_step` after it is free, unless a request counts its hash again.
     - Every TP rank makes the same calls in the same order and evicts in block id order, so
       the ranks' schedulers stay identical.
-    - With CPU offload, the evicted hashes also go to the connector, once the saves pending
-      at their eviction finish, so their CPU blocks are evicted first too.
+    - With CPU offload, the hashes of ended sessions and replaced requests also go to the
+      connector, once the saves pending at their eviction finish, so their CPU blocks are
+      evicted first too. Superseded GDN states and extra copies get no hint: their CPU blocks
+      follow the CPU pool's LRU.
     - GDN (align-mode Mamba) groups cache a state at each block boundary. A live session keeps
       one state per group, the one a next turn that extends the history hits; its other states
       are evicted unless another request counts their hash (a group's shared prompt):
@@ -124,8 +124,6 @@ class VLLMSessionKVEvictor:
         # Each live session's newest request.
         self._sessions: dict[str, _TrackedRequest] = {}
         self._group_sessions: dict[int, set[str]] = {}
-        # Recently released groups, oldest first (dict order).
-        self._released_group_ids: dict[int, None] = {}
         # Replaced or released requests still in vLLM, by internal request id.
         self._ended_requests: dict[str, _TrackedRequest] = {}
         self._num_requests_by_hash: dict[BlockHash, int] = {}
@@ -153,13 +151,13 @@ class VLLMSessionKVEvictor:
         """Whether a CPU release hint still waits for engine steps (its saves to finish)."""
         return bool(self._cpu_hashes_to_release or self._cpu_releasing_hashes)
 
-    def track(self, internal_request_id: str, session_id: str, group_id: int) -> None:
+    def track(
+        self, internal_request_id: str, session_id: str | None, group_id: int
+    ) -> None:
         """Make this request its session's history; evict what its prompt dropped from the
         previous request's (e.g. a chat template that strips old reasoning)."""
-        # A late request of a released group (an abandoned attempt still in transit) would
-        # re-create a session that nothing releases. vLLM's LRU reuses its blocks instead.
-        # Group ids are used once, so a released id only comes back with a late request.
-        if group_id in self._released_group_ids:
+        # None for a late request of a released group: vLLM's LRU reuses its blocks.
+        if session_id is None:
             return
 
         vllm_request = self._scheduler.requests[internal_request_id]
@@ -245,15 +243,17 @@ class VLLMSessionKVEvictor:
                     request, left_vllm=left_vllm
                 )
             if left_vllm:
-                self._evict_duplicate_copies(request)
+                self._evict_duplicate_copies(request, live_session=True)
                 # Swept again at the next step while a superseded state is in use.
                 if not has_state_in_use:
                     del self._sessions_to_sweep[session_id]
 
         # Ended requests share their blocks with their session's next request or a sibling:
-        # de-duplicate before uncounting them.
+        # de-duplicate before uncounting them. A released session's copies count as ended blocks.
         for request in finished:
-            self._evict_duplicate_copies(request)
+            self._evict_duplicate_copies(
+                request, live_session=request.session_id in self._sessions
+            )
             del self._ended_requests[request.internal_request_id]
         if finished:
             self._forget(finished)
@@ -266,9 +266,6 @@ class VLLMSessionKVEvictor:
         released = set(session_ids)
         for group_id in group_ids:
             released |= self._group_sessions.pop(group_id, set())
-            self._released_group_ids[group_id] = None
-        while len(self._released_group_ids) > NUM_RELEASED_GROUP_IDS_KEPT:
-            del self._released_group_ids[next(iter(self._released_group_ids))]
         # Sorted, not set order: string hashes differ per process, and every TP rank must
         # evict in the same order.
         released_session_ids = [
@@ -432,7 +429,9 @@ class VLLMSessionKVEvictor:
             has_state_in_use = has_state_in_use or bool(held_indices)
         return has_state_in_use
 
-    def _evict_duplicate_copies(self, request: _TrackedRequest) -> None:
+    def _evict_duplicate_copies(
+        self, request: _TrackedRequest, *, live_session: bool
+    ) -> None:
         """For each block of `request`, keep one cached copy per KV cache group and evict its
         other free copies:
 
@@ -449,7 +448,7 @@ class VLLMSessionKVEvictor:
             request.block_hashes,
             kv_cache_group_ids=self._kv_cache_group_ids,
             keep_one_copy=True,
-            live_session=True,
+            live_session=live_session,
         )
 
     def _release_cpu_cache(self) -> None:

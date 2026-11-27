@@ -134,7 +134,9 @@ def _prefill(manager, request, sample: int = 7, *, use_eagle: bool = False) -> i
     return first_hit
 
 
-def _admit(scheduler, evictor, request_id: str, session_id: str, group_id: int, tokens):
+def _admit(
+    scheduler, evictor, request_id: str, session_id: str | None, group_id: int, tokens
+):
     """Add a request to vLLM and to the evictor; the fake keeps vLLM's id equal to ours."""
     request = _request(request_id, tokens)
     scheduler.requests[request_id] = request
@@ -316,9 +318,8 @@ def test_a_rollout_released_while_its_request_runs_is_evicted_when_it_finishes(
 def test_a_late_request_of_a_released_group_starts_no_session(
     manager, scheduler, evictor
 ):
-    # The group ends while an abandoned attempt is still on its way; the attempt arrives after.
-    evictor.release(session_ids=[], group_ids=[0])
-    request = _admit(scheduler, evictor, "s/turn=1", "s", 0, list(range(50)))
+    # The engine loop sends a late request of a released group without a session.
+    request = _admit(scheduler, evictor, "s/turn=1", None, 0, list(range(50)))
     _prefill(manager, request)
     _finish(manager, scheduler, evictor, request)
 
