@@ -52,6 +52,7 @@ from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.sglang.attention.attention import SGLangInnerAttention
 from torchtitan.rl.generator.sglang.attention.gdn import SGLangInnerGDN
 from torchtitan.rl.generator.sglang.attention.kda import SGLangInnerKDA
+from torchtitan.rl.generator.sglang.registry import CONTEXT_LENGTH_MARGIN
 from torchtitan.tools.utils import round_up
 
 logger = logging.getLogger(__name__)
@@ -64,7 +65,7 @@ def _replace_sglang_layer_configs(model_config: Decoder.Config) -> Decoder.Confi
     Only GDN, KDA and softmax attention with the varlen backend, full or sliding-window,
     are supported; other layers raise ``ValueError``. MLA layers keep their projection of
     the latent to per-head K/V, which SGLang caches. The inner attention keeps the
-    trainer attention's sharding config.
+    trainer attention's sharding config. RoPE caches grow to SGLang's context length.
     """
     from torchtitan.models.gpt_oss.model import GptOssAttention
 
@@ -165,11 +166,20 @@ def _replace_sglang_layer_configs(model_config: Decoder.Config) -> Decoder.Confi
             ),
             sharding_config=inner_cfg.sharding_config,
         )
+        # SGLang's context is CONTEXT_LENGTH_MARGIN tokens longer than the model's, and
+        # MTP verify steps run positions up to it.
+        rope_cfg = attention_cfg.rope
+        if rope_cfg is not None:
+            rope_cfg = dataclasses.replace(
+                rope_cfg,
+                max_context_length=rope_cfg.max_context_length + CONTEXT_LENGTH_MARGIN,
+            )
         new_layers.append(
             dataclasses.replace(
                 layer_cfg,
                 attention=dataclasses.replace(
                     attention_cfg,
+                    rope=rope_cfg,
                     inner_attention=(
                         sglang_inner_cfg
                         if mla_cfg is None
