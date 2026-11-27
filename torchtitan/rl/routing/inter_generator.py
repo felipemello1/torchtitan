@@ -117,7 +117,12 @@ class InterGeneratorRouter(Configurable):
         """When set, a new rollout group waits in ``acquire_group`` until a generator's KV
         cache has room for its sessions, and every call of the group goes to that generator.
         The router counts the room (``KVRoomAdmission``); calls of a started group never
-        wait. ``strategy`` must keep its default, since admission routes every call."""
+        wait. ``strategy`` must keep its default, since admission routes every call.
+
+        Example: ``InterGeneratorRouter.Config(admission=KVRoomAdmission.Config())``. It needs
+        generator data parallelism 1 and engines that report ``kv_cache_capacity()`` (SGLang:
+        the unified pool, and ``mamba_max_states_per_path`` for linear attention; see its
+        README). Metrics: ``admission/groups_waiting``, ``admission/charged_kv_fraction``."""
 
         def __post_init__(self) -> None:
             if (

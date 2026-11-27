@@ -42,6 +42,10 @@ class KVRoomAdmission(Configurable):
         idle between calls     its last prompt + that call's reply, idle
         has not called yet     the mean first prompt + the mean reply, running
 
+    It assumes one session per rollout, as the stock rollouter opens: a group of 8 has 8
+    sessions. A rollout that opens more (Verifiers' sub-agents, retried attempts) makes the
+    group look further along, so its siblings that have not called are under-charged.
+
     The means are over the last 64 first prompts and replies, 0 before any. A group fits a
     generator that has no placed group, or, once a first prompt was seen, one where
 
@@ -187,6 +191,9 @@ class KVRoomAdmission(Configurable):
                 )
 
             # Sessions that have not called yet; retried attempts can open more than the group.
+            # TODO: count started rollouts, not sessions, so a rollout's extra sessions don't
+            #   shrink its siblings' charge. Needs the rollout with each call; Verifiers' generation
+            #   server doesn't get it yet (the TODO at its rollouter's session release).
             num_not_called = max(0, group.num_sessions - group.num_started)
             charge.num_blocks += num_not_called * capacity.session_blocks(
                 num_new_session_tokens, running=True
