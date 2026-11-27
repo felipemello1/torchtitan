@@ -591,6 +591,9 @@ class SGLangEngine(GenerationEngine):
             # one has no ReplaySSM rings at the pinned SGLang.
             server_kwargs["enable_unified_memory"] = True
         if num_speculative_tokens > 0:
+            # TODO: build the draft from a TorchTitan Qwen3.5 MTP module, which drops the
+            # draft's config parse and GDN backend patches (registry.py). TorchTitan has
+            # no Qwen3.5 MTP module yet.
             server_kwargs.update(
                 # NEXTN builds the checkpoint's MTP head as the draft (an EAGLE chain).
                 speculative_algorithm="NEXTN",
