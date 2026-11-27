@@ -702,13 +702,6 @@ class VLLMEngine(GenerationEngine):
                                                        request, plus that one
             other (sliding window, chunked local)      raises
         """
-        if self.data_parallel_size > 1:
-            raise ValueError(
-                f"Admission needs vLLM's data_parallel_size at 1, got "
-                f"{self.data_parallel_size}: IntraGeneratorRouter spreads a group's sessions "
-                "over the DP replicas without looking at their KV."
-            )
-
         # Private: see the vllm#69786 TODO in `_has_unfinished_local_requests`.
         kv_cache_config = self._engine.engine_core.engine_core.scheduler.kv_cache_config
         attention_block_sizes, blocks_per_state, num_running_states = [], 0, 0
@@ -716,6 +709,8 @@ class VLLMEngine(GenerationEngine):
             spec = kv_cache_group.kv_cache_spec
             if isinstance(spec, FullAttentionSpec):
                 attention_block_sizes.append(spec.block_size)
+            # The groups whose idle states VLLMSessionKVEvictor sweeps down to 1: keep this test
+            # the same as its `_gdn_kv_cache_group_ids`.
             elif isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align":
                 blocks_per_state += 1
                 # As `MambaSpec.max_memory_usage_bytes` counts them.
