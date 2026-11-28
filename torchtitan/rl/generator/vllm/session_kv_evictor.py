@@ -434,7 +434,7 @@ class VLLMSessionKVEvictor:
         return has_state_in_use
 
     # TODO: drop this pass, and its read of vLLM's private `BlockHashToBlockMap._cache`, once vLLM
-    #   keeps one free cached copy per key. No vLLM issue filed yet.
+    #   keeps one free cached copy per key (felipemello1/vllm#6).
     def _evict_duplicate_copies(
         self, request: _TrackedRequest, *, live_session: bool
     ) -> None:
