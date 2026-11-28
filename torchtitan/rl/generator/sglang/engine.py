@@ -824,49 +824,54 @@ class SGLangEngine(GenerationEngine):
         return self._dp_size
 
     def kv_cache_capacity(self) -> KVCacheCapacity:
-        """Return the token pool's size and what one session takes in it; it reads only
-        sizes the build fixed."""
+        """Return the KV token pool's size, the GDN state pool's slots if it has its own, and
+        what one session takes in them; it reads only sizes the build fixed."""
         allocator = self._scheduler.token_to_kv_pool_allocator
-        if isinstance(allocator, ChainAllocator):
-            # SGLang's soft cap on the states cached per prefix-tree path bounds what an idle
-            # session keeps; -1, its default, keeps every state.
-            num_idle_states = self._scheduler.server_args.mamba_max_states_per_path
-            if num_idle_states == -1:
-                raise ValueError(
-                    "Admission counts the linear attention (GDN, KDA) states an idle session "
-                    "keeps, but SGLang keeps every state: set extra_server_args="
-                    '{"mamba_max_states_per_path": 2}, its soft cap per prefix-tree path'
-                )
+        if allocator.state_slots is None:
+            return KVCacheCapacity(
+                num_blocks=self._num_kv_cache_tokens,
+                attention_block_sizes=(1,),
+                blocks_per_state=0,
+                num_idle_states=0,
+                num_running_states=0,
+            )
 
+        # SGLang's soft cap on the states cached per prefix-tree path bounds what an idle
+        # session keeps; -1, its default, keeps every state.
+        num_idle_states = self._scheduler.server_args.mamba_max_states_per_path
+        if num_idle_states == -1:
+            raise ValueError(
+                "Admission counts the linear attention (GDN, KDA) states an idle session "
+                "keeps, but SGLang keeps every state: set extra_server_args="
+                '{"mamba_max_states_per_path": 2}, its soft cap per prefix-tree path'
+            )
+
+        # TODO: SGLang has no public field with the states per running request it sized its
+        #   state pool with, so this calls its private sizing method, which reads only the
+        #   build's settings.
+        kv_cache_configurator = (
+            self._scheduler.tp_worker.model_runner.kv_cache_configurator
+        )
+        num_running_states = kv_cache_configurator._calculate_mamba_ratio()
+        if isinstance(allocator, ChainAllocator):
             # The unified pool: a state takes `state_slot_cost` tokens of the shared pool. Its
             # state slots split the same bytes, so counting tokens also bounds them.
-            kv_cache_configurator = (
-                self._scheduler.tp_worker.model_runner.kv_cache_configurator
-            )
             return KVCacheCapacity(
                 num_blocks=self._num_kv_cache_tokens,
                 attention_block_sizes=(1,),
                 blocks_per_state=allocator.admission_rules().state_slot_cost,
                 num_idle_states=num_idle_states,
-                # TODO: SGLang has no public field with the states per running request it sized
-                #   its state pool with, so this calls its private sizing method, which reads
-                #   only the build's settings.
-                num_running_states=kv_cache_configurator._calculate_mamba_ratio(),
+                num_running_states=num_running_states,
             )
 
-        if allocator.state_slots is not None:
-            raise ValueError(
-                "Admission counts linear attention (GDN, KDA) states only on SGLang's unified "
-                f"pool. This engine keeps them in SGLang's classic pool: "
-                f"{allocator.state_slots.size} state slots apart from its "
-                f"{self._num_kv_cache_tokens} tokens."
-            )
+        # Unified memory off: states take slots of a pool of their own.
         return KVCacheCapacity(
             num_blocks=self._num_kv_cache_tokens,
             attention_block_sizes=(1,),
             blocks_per_state=0,
-            num_idle_states=0,
-            num_running_states=0,
+            num_idle_states=num_idle_states,
+            num_running_states=num_running_states,
+            num_state_slots=allocator.state_slots.size,
         )
 
     @property
