@@ -846,13 +846,14 @@ class SGLangEngine(GenerationEngine):
                 '{"mamba_max_states_per_path": 2}, its soft cap per prefix-tree path'
             )
 
-        # TODO: SGLang has no public field with the states per running request it sized its
-        #   state pool with, so this calls its private sizing method, which reads only the
-        #   build's settings.
-        kv_cache_configurator = (
-            self._scheduler.tp_worker.model_runner.kv_cache_configurator
+        # A running request takes a live slot and its tracking slots, and its session's cached
+        # states stay.
+        num_running_states = (
+            num_idle_states
+            + 1
+            + self._scheduler.req_to_token_pool.mamba_ping_pong_track_buffer_size
         )
-        num_running_states = kv_cache_configurator._calculate_mamba_ratio()
+
         if isinstance(allocator, ChainAllocator):
             # The unified pool: a state takes `state_slot_cost` tokens of the shared pool. Its
             # state slots split the same bytes, so counting tokens also bounds them.

@@ -162,7 +162,7 @@ class KVCacheCapacity:
         capacity.session_blocks(40, running=True)   # ceil(40 / 16) + 3 x 3 = 12
         capacity.session_blocks(50, running=False)  # ceil(50 / 16) + 3 x 1 = 7
 
-    Or, with SGLang's unified memory off, slots of a state pool of their own:
+    Or, when the engine keeps the states in a pool of their own, slots of that pool:
 
         capacity = KVCacheCapacity(
             num_blocks=1000, attention_block_sizes=(1,), blocks_per_state=0,

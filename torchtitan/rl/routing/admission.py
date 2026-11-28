@@ -16,7 +16,8 @@ from torchtitan.config import Configurable
 from torchtitan.rl.generator.engine import KVCacheCapacity
 
 # A group is placed while its generator's charged KV, the group's included, stays under this
-# share of the generator's blocks. The rest absorbs placed sessions' growth.
+# share of the generator's blocks, and of its state slots. The rest absorbs placed sessions'
+# growth and what the charge leaves out.
 _ADMIT_FRACTION = 0.95
 # A session that has not called, or whose call runs, is charged the mean first prompt and the
 # mean reply over this many recent ones.
@@ -90,7 +91,7 @@ class KVRoomAdmission(Configurable):
                     charge.num_states + num_group_states
                 ) / capacity.num_state_slots
                 fraction = max(fraction, state_fraction)
-            # Before any first prompt, the charge of a group that has not called is 0.
+            # Before any first prompt, a group that has not called charges 0 blocks.
             fits = charge.num_groups == 0 or (
                 bool(self._first_prompts) and fraction <= _ADMIT_FRACTION
             )
