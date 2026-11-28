@@ -692,7 +692,9 @@ class TestSGLangBitwiseParityVarlen(SGLangBitwiseParityTestBase):
                     request_id=f"{session_id}/turn={turn}",
                     prompt=Prompt(token_ids=self.prompt_ids[0]),
                     sampling=SamplingConfig(
-                        temperature=1.0, max_tokens=self.MAX_GEN_TOKENS, stop_token_ids=[]
+                        temperature=1.0,
+                        max_tokens=self.MAX_GEN_TOKENS,
+                        stop_token_ids=[],
                     ),
                     group_id=0,
                     routing_session_id=session_id,

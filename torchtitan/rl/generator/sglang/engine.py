@@ -44,12 +44,7 @@ from sglang.srt.managers.scheduler import (
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.runner.eager_runner import EagerRunner
-from sglang.srt.runtime_context import (
-    get_parallel,
-    get_schedule,
-    publish,
-    SpawnRanks,
-)
+from sglang.srt.runtime_context import get_parallel, get_schedule, publish, SpawnRanks
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils.common import next_power_of_2

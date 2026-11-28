@@ -1533,6 +1533,8 @@ def test_validation_acquires_each_group_and_releases_them_when_cancelled() -> No
 
     assert acquired == [(-1, 2, True), (-2, 2, True)]
     assert released == [[-1, -2]]
+
+
 def test_fixed_buffer_ignores_the_adaptive_hooks() -> None:
     """The default buffer takes and meters the same with the adaptive buffer's hooks called."""
     config = AsyncLoopConfig(
@@ -2219,6 +2221,7 @@ def test_rollout_loop_ends_the_run_when_acquire_group_fails() -> None:
         await buffer.close()
 
     asyncio.run(run())
+
 
 def test_rollout_loop_propagates_a_cancel_the_buffer_did_not_make() -> None:
     async def run() -> None:
