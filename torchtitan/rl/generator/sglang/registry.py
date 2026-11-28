@@ -360,9 +360,18 @@ def register_to_sglang(
                 # decrypted_draft_config_file): the draft is SGLang's own model class.
                 # TODO: drop this branch once SGLang can give a draft its own config
                 # parser; the pinned SGLang uses the target's parser for both.
-                return get_model_config_parser("hf").parse(
+                draft_config = get_model_config_parser("hf").parse(
                     model, trust_remote_code, revision=revision, **kwargs
                 )
+                # SGLang rejects a draft whose max_position_embeddings is below the
+                # target's context, which is CONTEXT_LENGTH_MARGIN tokens longer than
+                # max_context_length: a checkpoint's own limit (e.g. 262,144) is too short.
+                draft_text_config = draft_config.get_text_config()
+                draft_text_config.max_position_embeddings = max(
+                    draft_text_config.max_position_embeddings,
+                    model_config.max_context_length + CONTEXT_LENGTH_MARGIN,
+                )
+                return draft_config
             config_dict = _model_config_to_hf_config_dict(model_config)
             if gdn_kwargs is not None:
                 return TorchTitanGDNConfig(
