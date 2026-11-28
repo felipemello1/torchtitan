@@ -96,6 +96,9 @@ logger = logging.getLogger(__name__)
 # "abort, no tokens" result into torchtitan/rl/generator/, shared by both engines.
 _LOGPROB_FLOOR = torch.finfo(torch.bfloat16).min
 
+# Seconds between `SGLangEngine.step`'s stats lines.
+_STATS_LINE_INTERVAL_S = 10.0
+
 # Dense checkpoint architectures SGLang's ModelConfig builds a Qwen3.5 MTP draft for
 # (Qwen3_5ForCausalLMMTP) with speculative decoding on.
 _MTP_DRAFT_ARCHITECTURES = frozenset(
@@ -585,6 +588,9 @@ class SGLangEngine(GenerationEngine):
         # Requests that finished outside `step()` (e.g. retracted during a model state
         # dict load), returned by the next `step()`.
         self._finished: list[FinishedRequest] = []
+        # One rank per attention-DP rank logs `step`'s stats line, as SGLang's logging rank.
+        self._logs_stats_line = get_parallel().attn_tp_rank == 0
+        self._last_stats_line_time = time.monotonic()
         # The sessions of each rollout group with a request admitted, for
         # `release_sessions`.
         self._group_sessions: dict[int, set[str]] = {}
@@ -1115,7 +1121,39 @@ class SGLangEngine(GenerationEngine):
                 metrics_inputs.num_engine_unpadded_tokens,
                 metrics_inputs.num_engine_padded_tokens,
             ) = self._forward_token_counts.pop()
+
+        now = time.monotonic()
+        if (
+            self._logs_stats_line
+            and now - self._last_stats_line_time >= _STATS_LINE_INTERVAL_S
+        ):
+            self._last_stats_line_time = now
+            self._log_stats_line()
         return finished
+
+    def _log_stats_line(self) -> None:
+        """Log the numbers of SGLang's "Decode batch" line (hidden: the engine runs SGLang at
+        log level "warning"), plus the requests held for a shared prompt and the cached tokens:
+
+            SGLang engine: #running-req: 34, #queue-req: 2, #held-req: 5, #full token:
+            2652000, full token usage: 0.81, mamba num: 244, mamba usage: 0.40, #cached
+            token: 310000, gen throughput (token/s): 1234.50
+        """
+        scheduler = self._scheduler
+        pool_stats = scheduler.pool_stats_observer.get_pool_stats()
+        num_held_requests = sum(
+            len(followers) for _, followers in self._awaiting_prefill.values()
+        )
+        logger.info(
+            "SGLang engine: #running-req: %d, #queue-req: %d, #held-req: %d, %s, "
+            "#cached token: %d, gen throughput (token/s): %.2f",
+            len(scheduler.running_batch.reqs),
+            len(scheduler.waiting_queue),
+            num_held_requests,
+            ", ".join(pool_stats.get_decode_usage_msg_parts()),
+            pool_stats.full_evictable_size,
+            scheduler.metrics_reporter.last_gen_throughput,
+        )
 
     def load_model_state_dict(
         self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]
