@@ -131,6 +131,11 @@ class TorchTitanVarlenAttnBackend(FlashAttentionBackend):
             )
 
         if is_fp8:
+            # TODO(https://github.com/Dao-AILab/flash-attention/pull/3217): run FA4's SwapAB decode
+            #   kernel with that PR's fp8 support and token mode (MTP verify rows). On vLLM (Qwen3.8-27B,
+            #   one GB300, 32 sessions) it took fp8 from 1.16x to 1.30x bf16's output tok/s. Blocked: the
+            #   PR is open, and SwapAB needs pages of a multiple of 128 tokens; SGLang's hold 1.
+
             # FA4's fp8 forward takes q in the cache's dtype. SGLang casts q for decode
             # batches only; its FA4 prefill leaves q in bf16. Scale 1: SGLang stores K
             # and V unscaled without a quantization config, and TorchTitan's attention
