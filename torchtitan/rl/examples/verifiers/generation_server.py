@@ -111,6 +111,9 @@ class GenerationServer(Configurable):
         self.bound_port: int | None = None
         self.request_counts: dict[str, int] = {}
         self.generation_metadata: dict[str, VerifiersGenerationMetadata] = {}
+        # Generate calls per session that the generator aborted (finish reason "abort"). No
+        # Verifiers trace keeps a failed call, so the rollouter reads them here.
+        self.num_aborted_calls: dict[str, int] = {}
         # The sessions of each open group, so `close_group` can drop the ones no trace popped:
         # a retried attempt, or a run that raised.
         self.session_ids_by_group: dict[int, set[str]] = {}
@@ -164,6 +167,7 @@ class GenerationServer(Configurable):
         self.bound_port = None
         self.request_counts.clear()
         self.generation_metadata.clear()
+        self.num_aborted_calls.clear()
         self.session_ids_by_group.clear()
 
     def pop_generation_metadata(
@@ -178,14 +182,15 @@ class GenerationServer(Configurable):
         self.session_ids_by_group[group_id] = set()
 
     def close_group(self, group_id: int) -> None:
-        """Stop serving the group, and drop the metadata, with any top-k rows, of its
-        sessions no trace popped.
+        """Stop serving the group, and drop the metadata, with any top-k rows, and the
+        aborted-call counts of its sessions no trace popped.
 
         A closed group's later requests answer 409: once a rollout raises, the env server
         may keep running its cancelled siblings, and their metadata would never be popped.
         """
         for session_id in self.session_ids_by_group.pop(group_id):
             self.pop_generation_metadata(session_id)
+            self.num_aborted_calls.pop(session_id, None)
 
     async def _handle_health_request(self, request: web.Request) -> web.Response:
         del request
@@ -309,6 +314,10 @@ class GenerationServer(Configurable):
                 status=500,
             )
         if completion.finish_reason not in ("stop", "length"):
+            if completion.finish_reason == "abort":
+                self.num_aborted_calls[session_id] = (
+                    self.num_aborted_calls.get(session_id, 0) + 1
+                )
             return web.json_response(
                 {
                     "error": "generation finished without a usable completion: "
