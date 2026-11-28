@@ -71,11 +71,11 @@ class VLLMSessionKVEvictor:
         B's next prompt rewrites block 4      -> resumes from the shared prompt's state
         B's last sibling ends, B is idle      -> the shared prompt's state goes too
 
-    - vLLM doesn't de-duplicate: siblings that prefill one prompt in the same step each cache
-      their own copy of its blocks, and a turn that computes cached blocks again caches second
-      copies (MTP's block drop, a prompt that ends on a block boundary, a GDN turn that resumes
-      from an older state). Once a request leaves vLLM, each of its blocks keeps one cached
-      copy; the other free copies are evicted.
+    - vLLM doesn't de-duplicate: a request that computes a cached block again caches a second
+      copy. That happens for the last block of a prompt that ends on a block boundary (vLLM
+      never hits a prompt's last token, so each sibling computes it), after MTP's block drop,
+      and in a GDN turn that resumes from an older state. Once a request leaves vLLM, each of
+      its blocks keeps one cached copy; the other free copies are evicted.
 
     Example:
 
@@ -371,6 +371,8 @@ class VLLMSessionKVEvictor:
         if self._offload_connector is not None:
             self._cpu_hashes_to_release.update(released)
 
+    # TODO: vLLM main bounds GDN states itself (vllm-project/vllm#67053, #69626, #70068). Once the pin
+    #   includes them, try prefix_cache_retention_interval=0 and drop this sweep if hit rates hold.
     def _evict_superseded_gdn_states(
         self, request: _TrackedRequest, *, left_vllm: bool
     ) -> bool:
@@ -431,16 +433,18 @@ class VLLMSessionKVEvictor:
             has_state_in_use = has_state_in_use or bool(held_indices)
         return has_state_in_use
 
+    # TODO: drop this pass, and its read of vLLM's private `BlockHashToBlockMap._cache`, once vLLM
+    #   keeps one free cached copy per key. No vLLM issue filed yet.
     def _evict_duplicate_copies(
         self, request: _TrackedRequest, *, live_session: bool
     ) -> None:
         """For each block of `request`, keep one cached copy per KV cache group and evict its
         other free copies:
 
-            siblings A, B prefill prompt P in one step     -> P's blocks cached twice: A's, B's
-            A leaves vLLM, B still runs                    -> A's goes; B's stays (in use)
-            B leaves vLLM, a KV connector's save holds it  -> B's stays, the one copy
-            a turn computes a cached block again           -> the copy lookups return stays
+            siblings A, B; prompt P ends on a block boundary -> P's last block cached twice: A's, B's
+            A leaves vLLM, B still runs                      -> A's goes; B's stays (in use)
+            B leaves vLLM, a KV connector's save holds it    -> B's stays, the one copy
+            a turn computes a cached block again             -> the copy lookups return stays
 
         If two copies are still in use (two KV connector saves) when the last request holding the
         block leaves, both stay until a later turn holding the block leaves vLLM or the group is

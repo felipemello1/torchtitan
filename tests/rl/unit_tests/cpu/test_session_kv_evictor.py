@@ -446,7 +446,7 @@ def test_a_duplicate_copy_goes_when_its_request_finishes_and_the_last_once_relea
     prompt = list(range(40))  # 2 full blocks
     running = _admit(scheduler, evictor, "b/turn=0", "b", 2, prompt)
     _prefill(manager, running)
-    # Scheduled without a prefix lookup, as in one step with b: a caches a second copy.
+    # Scheduled without a prefix lookup, so a computes the prompt again and caches a second copy.
     copy = _admit(scheduler, evictor, "a/turn=0", "a", 1, prompt)
     _schedule(manager, copy, len(prompt), sample=7)
     key = make_block_hash_with_group_id(
@@ -468,12 +468,30 @@ def test_a_duplicate_copy_goes_when_its_request_finishes_and_the_last_once_relea
     assert evictor._num_requests_by_hash == {} and evictor._ended_requests == {}
 
 
-@pytest.mark.parametrize("manager", [0, 3], ids=["dense", "hybrid"], indirect=True)
-def test_siblings_prefilled_in_one_step_keep_one_copy_of_their_shared_prompt(
+def test_a_released_sessions_extra_copies_count_as_ended_blocks(
     manager, scheduler, evictor
 ):
-    # vLLM schedules a group's first calls in one step, before either's prompt is cached:
-    # each sibling computes and caches its own copy of the 40-token prompt (2 full blocks).
+    prompt = list(range(40))  # 2 full blocks
+    running = _admit(scheduler, evictor, "b/turn=0", "b", 2, prompt)
+    _prefill(manager, running)
+    # Scheduled without a prefix lookup, so a computes the prompt again and caches a second copy.
+    copy = _admit(scheduler, evictor, "a/turn=0", "a", 1, prompt)
+    _schedule(manager, copy, len(prompt), sample=7)
+
+    # a is released while its request runs; its copies go when the request finishes.
+    evictor.release(session_ids=["a"], group_ids=[])
+    _finish(manager, scheduler, evictor, copy)
+
+    assert evictor.num_evicted_live_session_blocks == 0
+    assert evictor.num_evicted_blocks > 0
+
+
+@pytest.mark.parametrize("manager", [0, 3], ids=["dense", "hybrid"], indirect=True)
+def test_siblings_that_each_computed_their_prompt_keep_one_copy_of_it(
+    manager, scheduler, evictor
+):
+    # Scheduled without a prefix lookup, so each sibling computes and caches its own copy of
+    # the 40-token prompt (2 full blocks).
     prompt = list(range(40))
     siblings = [
         _admit(scheduler, evictor, f"g/{i}/turn=0", f"g/{i}", 0, prompt)
@@ -516,7 +534,8 @@ def test_siblings_prefilled_in_one_step_keep_one_copy_of_their_shared_prompt(
 def test_a_copy_in_use_when_its_sibling_leaves_is_the_copy_that_stays(
     manager, scheduler, evictor
 ):
-    # Siblings a and b prefill one 40-token prompt in one step: 2 copies of its 2 full blocks.
+    # Siblings a and b each compute one 40-token prompt (no prefix lookup): 2 copies of its 2 full
+    # blocks.
     prompt = list(range(40))
     a, b = (
         _admit(scheduler, evictor, f"g/{i}/turn=0", f"g/{i}", 0, prompt)
