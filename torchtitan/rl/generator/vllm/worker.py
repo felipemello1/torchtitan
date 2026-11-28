@@ -262,7 +262,8 @@ class TorchTitanGPUModelRunner(GPUModelRunner):
         if self._accepted_counts_by_request is not None:
             # Put back the accepted-token counts kept in _update_states: preprocess_mamba and GDN's verify rows
             # start from the state at offset count - 1. A row that didn't sample in the last step (new, re-added,
-            # a prefill in progress) has count 1.
+            # a prefill in progress) has count 1. In align mode, execute_model copies these CPU counts to the GPU
+            # after preprocess_mamba and before the builders read them.
             counts = self.input_batch.num_accepted_tokens_cpu
             last_step_rows = self.input_batch.prev_req_id_to_index or {}
             for row, req_id in enumerate(self.input_batch.req_ids):
