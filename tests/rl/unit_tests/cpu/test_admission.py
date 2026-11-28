@@ -64,6 +64,31 @@ def test_places_a_group_where_its_blocks_fit():
     assert admission.charged_fractions() == [pytest.approx(0.62), pytest.approx(0.47)]
 
 
+def test_a_group_that_fits_the_blocks_but_not_the_state_slots_waits():
+    # SGLang with unified memory off: 10 slots for the states, 1 per idle session, 3 per running one.
+    capacity = KVCacheCapacity(
+        num_blocks=1000,
+        attention_block_sizes=(10,),
+        blocks_per_state=0,
+        num_idle_states=1,
+        num_running_states=3,
+        num_state_slots=10,
+    )
+    admission = _admission(capacity)
+    admission.place(0, num_sessions=2)
+    admission.start_call("r0", session_id="0/0", group_id=0, num_prompt_tokens=100)
+    # Running, and not called yet: 3 states each, 6 of 10 slots, but 20 of 1,000 blocks.
+    assert admission.charged_fractions() == [pytest.approx(0.6)]
+
+    # 2 more sessions: 40 more blocks fit, 6 more states don't: 12 > 95% x 10.
+    assert admission.place(1, num_sessions=2) is None
+    # Idle, 0/0 keeps 1 state: 1 + 3 + 6 = 10 is still over.
+    admission.end_call("r0", num_reply_tokens=50)
+    assert admission.place(1, num_sessions=2) is None
+    # One session fits: 1 + 3 + 3 = 7.
+    assert admission.place(1, num_sessions=1) == 0
+
+
 def test_charges_prompt_and_reply_and_counts_overlapping_calls():
     admission = _admission(_capacity())
     admission.place(0, num_sessions=2)

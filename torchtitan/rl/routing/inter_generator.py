@@ -121,8 +121,8 @@ class InterGeneratorRouter(Configurable):
 
         Example: ``InterGeneratorRouter.Config(admission=KVRoomAdmission.Config())``. It needs
         generator data parallelism 1 and engines that report ``kv_cache_capacity()`` (SGLang:
-        the unified pool, and ``mamba_max_states_per_path`` for linear attention; see its
-        README). Metrics: ``admission/groups_waiting``, ``admission/charged_kv_fraction``."""
+        ``mamba_max_states_per_path`` for linear attention; see its README). Metrics:
+        ``admission/groups_waiting``, ``admission/charged_kv_fraction``."""
 
         def __post_init__(self) -> None:
             if (
@@ -249,7 +249,7 @@ class InterGeneratorRouter(Configurable):
 
     def admission_metrics(self) -> list[m.Metric]:
         """Groups waiting for KV room, and the fullest generator's charged fraction of its KV
-        blocks; empty without ``admission``."""
+        blocks or GDN state slots; empty without ``admission``."""
         if self._admission is None:
             return []
         return [
