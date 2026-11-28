@@ -41,6 +41,7 @@ from sglang.srt.managers.scheduler import (
     is_war_barrier_enabled,
     Scheduler,
 )
+from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.runner.eager_runner import EagerRunner
 from sglang.srt.runtime_context import get_parallel, publish, SpawnRanks
@@ -57,7 +58,11 @@ from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.attention.linear_attention import LinearAttention
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRuntime
-from torchtitan.rl.generator.engine import GenerationEngine, ModelStateDictLoadMode
+from torchtitan.rl.generator.engine import (
+    GenerationEngine,
+    KVCacheCapacity,
+    ModelStateDictLoadMode,
+)
 from torchtitan.rl.generator.model import validate_ep_token_dispatchers
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.sglang.attention.attention import (
@@ -598,6 +603,9 @@ class SGLangEngine(GenerationEngine):
         ] = {}
         if not self._scheduler.enable_overlap:
             raise ValueError("SGLangEngine needs SGLang's overlap scheduler")
+        # Read while no request holds memory: the unified pool's size drops while states are
+        # allocated. A page is one token (`page_size=1`), so a block is a token.
+        self._num_kv_cache_tokens = self._scheduler.token_to_kv_pool_allocator.size
         self._init_event_loop()
         # Exclude the ~1.5M objects SGLang's modules and the build created from garbage
         # collection, as SGLang's freeze_gc does: each full collection (e.g. the engine
@@ -815,6 +823,52 @@ class SGLangEngine(GenerationEngine):
     def data_parallel_size(self) -> int:
         return self._dp_size
 
+    def kv_cache_capacity(self) -> KVCacheCapacity:
+        """Return the token pool's size and what one session takes in it; it reads only
+        sizes the build fixed."""
+        allocator = self._scheduler.token_to_kv_pool_allocator
+        if isinstance(allocator, ChainAllocator):
+            # SGLang's soft cap on the states cached per prefix-tree path bounds what an idle
+            # session keeps; -1, its default, keeps every state.
+            num_idle_states = self._scheduler.server_args.mamba_max_states_per_path
+            if num_idle_states == -1:
+                raise ValueError(
+                    "Admission counts the linear attention (GDN, KDA) states an idle session "
+                    "keeps, but SGLang keeps every state: set extra_server_args="
+                    '{"mamba_max_states_per_path": 2}, its soft cap per prefix-tree path'
+                )
+
+            # The unified pool: a state takes `state_slot_cost` tokens of the shared pool. Its
+            # state slots split the same bytes, so counting tokens also bounds them.
+            kv_cache_configurator = (
+                self._scheduler.tp_worker.model_runner.kv_cache_configurator
+            )
+            return KVCacheCapacity(
+                num_blocks=self._num_kv_cache_tokens,
+                attention_block_sizes=(1,),
+                blocks_per_state=allocator.admission_rules().state_slot_cost,
+                num_idle_states=num_idle_states,
+                # TODO: SGLang has no public field with the states per running request it sized
+                #   its state pool with, so this calls its private sizing method, which reads
+                #   only the build's settings.
+                num_running_states=kv_cache_configurator._calculate_mamba_ratio(),
+            )
+
+        if allocator.state_slots is not None:
+            raise ValueError(
+                "Admission counts linear attention (GDN, KDA) states only on SGLang's unified "
+                f"pool. This engine keeps them in SGLang's classic pool: "
+                f"{allocator.state_slots.size} state slots apart from its "
+                f"{self._num_kv_cache_tokens} tokens."
+            )
+        return KVCacheCapacity(
+            num_blocks=self._num_kv_cache_tokens,
+            attention_block_sizes=(1,),
+            blocks_per_state=0,
+            num_idle_states=0,
+            num_running_states=0,
+        )
+
     @property
     def data_parallel_rank(self) -> int:
         return self._dp_rank
@@ -894,9 +948,11 @@ class SGLangEngine(GenerationEngine):
                 session_id=request.routing_session_id,
             )
             sglang_requests.append(sglang_request)
-            self._group_sessions.setdefault(request.group_id, set()).add(
-                request.routing_session_id
-            )
+            # None for a late request of a released group: it starts no session.
+            if request.routing_session_id is not None:
+                self._group_sessions.setdefault(request.group_id, set()).add(
+                    request.routing_session_id
+                )
         with self._scheduler.device_module.StreamContext(
             self._scheduler.schedule_stream
         ):
@@ -1068,10 +1124,6 @@ class SGLangEngine(GenerationEngine):
                 scheduler.continue_generation(
                     ContinueGenerationReqInput(torch_empty_cache=False)
                 )
-
-    @property
-    def holds_session_kv(self) -> bool:
-        return True
 
     def release_sessions(self, session_ids: list[str], group_ids: list[int]) -> None:
         released = set(session_ids)

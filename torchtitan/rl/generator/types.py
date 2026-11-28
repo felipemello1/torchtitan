@@ -73,7 +73,9 @@ class EngineRequest:
         vLLM admits:                val -1      val -2      g4 turn 2   g7 turn 1   g9 turn 1
                                                             ^ g4 started before g7
     """
-    routing_session_id: str
+    routing_session_id: str | None
+    """The rollout's session: the key for in-mesh DP routing and for the engine's session KV.
+    The engine loop sets None for a late request of a released group: it starts no session."""
     arrival_time: float
     """Rank 0's `time.time()` in `generate`; vLLM breaks priority ties by it and measures TTFT from it.
     All TP ranks pass this one value, so they order ties the same way even if their clocks differ."""

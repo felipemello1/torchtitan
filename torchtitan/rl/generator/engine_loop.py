@@ -23,13 +23,17 @@ import torch.distributed as dist
 
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.generator.dispatcher import RequestDispatcher
-from torchtitan.rl.generator.engine import GenerationEngine
+from torchtitan.rl.generator.engine import GenerationEngine, KVCacheCapacity
 from torchtitan.rl.generator.types import EngineRequest
 from torchtitan.rl.rollout.types import Completion
 
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+
+# Released groups the engine loop remembers, so that a late request of one starts no session. A
+# late request arrives seconds after its group's release; 4,096 groups span far longer.
+NUM_RELEASED_GROUP_IDS_KEPT = 4096
 
 
 class EngineLoopThread:
@@ -103,9 +107,7 @@ class EngineLoop:
     Threading: the engine and everything the loop touches (queue, replies, dispatcher) live on
     the engine loop thread, whose event loop is `event_loop`. `generate` and `load_model_state_dict`
     run on the caller's event loop and reach the loop only through the thread-safe queue and the
-    `concurrent.futures.Future`s it resolves. `release_groups` is an exception: it pops cache-salt
-    pins directly; each pop, like the loop's `setdefault`, is a single dict operation, atomic
-    under the GIL.
+    `concurrent.futures.Future`s it resolves.
 
     A model state dict load rides the same loop: `load_model_state_dict` puts a
     `ModelStateDictLoadMessage` on the queue, which rank 0 turns into a
@@ -158,9 +160,6 @@ class EngineLoop:
         self._reset_kv_cache_on_model_state_dict_load = (
             reset_kv_cache_on_model_state_dict_load
         )
-        # Read once: the engine is released on exit, and only the engine loop thread uses it.
-        self._holds_session_kv = engine.holds_session_kv
-
         self.policy_version = 0
         # RANK 0: group id -> min policy version the group is pinned to, set at the
         # group's first admission and used as its prefix cache salt. Unused with
@@ -170,6 +169,8 @@ class EngineLoop:
         # a group makes no more generation calls, so entries live until it calls
         # `release_groups`.
         self._group_min_policy_versions: dict[int, int] = {}
+        # RANK 0: recently released groups, oldest first (dict order).
+        self._released_group_ids: dict[int, None] = {}
 
         # Rank 0: messages `generate` and `load_model_state_dict` put; the loop takes them off to decide.
         self._queue = EngineLoopQueue(event_loop)
@@ -217,20 +218,26 @@ class EngineLoop:
         await asyncio.wrap_future(reply)
 
     def release_groups(self, group_ids: list[int]) -> None:
-        """RANK 0: drop the pinned cache salts of finished rollout groups."""
-        # A pop can land partway through `_decide_next_action`'s stamping loop, so requests of a
-        # released group in one batch can get different versions. If every batch must see one
-        # consistent snapshot of the pins, send releases through the queue instead.
-        for group_id in group_ids:
-            self._group_min_policy_versions.pop(group_id, None)
-        if self._holds_session_kv and self._rank == 0:
-            self._queue.put(SessionReleaseMessage(group_ids=group_ids))
+        """RANK 0: drop the pinned cache salts and release the cached KV of finished rollout groups."""
+        # The loop drops the pins and marks later requests of these groups late, in queue order.
+        # Once the queue closes (shutdown or a crash), nothing is left to release.
+        if self._rank == 0:
+            self._queue.put(
+                SessionReleaseMessage(group_ids=group_ids), drop_if_closed=True
+            )
 
     def release_sessions(self, session_ids: list[str]) -> None:
-        """RANK 0: release the held KV of sessions whose rollout ended (a no-op unless the
-        engine holds session KV)."""
-        if self._holds_session_kv and self._rank == 0:
-            self._queue.put(SessionReleaseMessage(session_ids=session_ids))
+        """RANK 0: release the cached KV of sessions whose rollout ended."""
+        if self._rank == 0:
+            self._queue.put(
+                SessionReleaseMessage(session_ids=session_ids), drop_if_closed=True
+            )
+
+    def kv_cache_capacity(self) -> KVCacheCapacity:
+        """RANK 0: the engine's KV cache capacity (``GenerationEngine.kv_cache_capacity``)."""
+        if self._engine is None:
+            raise RuntimeError("the engine loop has released its engine")
+        return self._engine.kv_cache_capacity()
 
     def log_engine_stats(self, step: int) -> None:
         """Log the engine's per-step stats, if it has any (rank 0)."""
@@ -479,6 +486,11 @@ class EngineLoop:
             if isinstance(message, SessionReleaseMessage):
                 released_session_ids.extend(message.session_ids)
                 released_group_ids.extend(message.group_ids)
+                for group_id in message.group_ids:
+                    self._group_min_policy_versions.pop(group_id, None)
+                    self._released_group_ids[group_id] = None
+                while len(self._released_group_ids) > NUM_RELEASED_GROUP_IDS_KEPT:
+                    del self._released_group_ids[next(iter(self._released_group_ids))]
                 continue
             # Skip a call its caller already cancelled; once running, the reply ignores cancellation, so only
             # the loop resolves it.
@@ -521,7 +533,13 @@ class EngineLoop:
         else:
             # `LoopAction.STEP`: admit whatever is pending (may be empty -> just keep stepping in-flight work).
             for request in pending_engine_requests:
-                if self._reset_kv_cache_on_model_state_dict_load:
+                if request.group_id in self._released_group_ids:
+                    # A late request of a released group (an abandoned attempt still in transit):
+                    # no session and no pin, which nothing would release. Group ids are used once,
+                    # so a released id only comes back with a late request.
+                    request.routing_session_id = None
+                    request.min_policy_version = self.policy_version
+                elif self._reset_kv_cache_on_model_state_dict_load:
                     # Each load resets all KV, so requests need no pin or salt.
                     request.min_policy_version = self.policy_version
                 else:
@@ -625,7 +643,7 @@ class CloseMessage:
 
 @dataclass(kw_only=True, slots=True)
 class SessionReleaseMessage:
-    """Sessions (and every session of groups) whose held KV the engine loop releases; no reply."""
+    """Sessions (and every session of groups) whose cached KV the engine loop releases; no reply."""
 
     session_ids: list[str] = field(default_factory=list)
     group_ids: list[int] = field(default_factory=list)
@@ -669,10 +687,13 @@ class EngineLoopQueue:
         """Whether `close` has been called."""
         return self._closed_reason is not None
 
-    def put(self, message: EngineLoopMessage) -> None:
-        """Enqueue `message`; it lands on the next iteration of `event_loop`. Raises once closed."""
+    def put(self, message: EngineLoopMessage, *, drop_if_closed: bool = False) -> None:
+        """Enqueue `message`; it lands on the next iteration of `event_loop`. Once closed, raises,
+        or drops `message` if `drop_if_closed`."""
         with self._lock:
             if self._closed_reason is not None:
+                if drop_if_closed:
+                    return
                 raise RuntimeError(self._closed_reason)
             # asyncio.Queue is not thread-safe, so hand the put to the loop that owns it.
             self._event_loop.call_soon_threadsafe(self._queue.put_nowait, message)
@@ -729,4 +750,4 @@ class LoopDecision:
 
     released_session_ids: list[str] = field(default_factory=list)
     released_group_ids: list[int] = field(default_factory=list)
-    # sessions (and groups) whose held KV every rank releases before acting (session_kv_holder)
+    # sessions (and groups) whose cached KV every rank releases before acting
