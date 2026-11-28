@@ -511,7 +511,7 @@ def test_a_kv_cache_group_with_blocks_larger_than_the_hash_block_is_evicted_too(
 def test_a_copy_a_kv_connector_holds_keeps_its_hash_until_the_connector_frees_it(
     manager, scheduler, evictor, counted_again
 ):
-    # Rollouts a and b prefilled one prompt in the same step, so vLLM cached 2 copies of it.
+    # Rollouts a and b each computed one prompt (no prefix lookup), so vLLM cached 2 copies of it.
     # vLLM's CPU offload holds a block while it copies it, and asserts the block still has
     # its hash when the copy completes.
     prompt = list(range(40))  # 2 full blocks

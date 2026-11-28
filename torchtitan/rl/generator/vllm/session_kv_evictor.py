@@ -40,6 +40,8 @@ class VLLMSessionKVEvictor:
         session B waits on a tool    -> B's blocks: count 1     -> stay cached
         a system prompt A and B share -> count 1 (B)            -> stays cached
 
+    - Evicted blocks lose their hash, not only their place in the queue: SimpleCPU's lazy
+      offload copies the hashed blocks at the free queue's front to CPU, so it would copy them.
     - Blocks in use (a running request, a KV connector's save) keep their hash and stay in
       the prefix cache. A block in use when its hash is evicted goes in the first
       `after_step` after it is free, unless a request counts its hash again.
@@ -266,9 +268,9 @@ class VLLMSessionKVEvictor:
         for block_hash in block_hashes:
             for kv_cache_group_id in self._kv_cache_group_ids:
                 key = make_block_hash_with_group_id(block_hash, kv_cache_group_id)
-                # vLLM may cache one hash in several blocks (siblings that prefilled one
-                # prompt in the same step). Each lookup returns one, so set each aside to
-                # reach the next, then put them back in order.
+                # vLLM may cache one hash in several blocks (siblings whose prompt ends on a
+                # block boundary each compute its last block). Each lookup returns one, so
+                # set each aside to reach the next, then put them back in order.
                 copies = []
                 while (block := cached_blocks.get_one_block(key)) is not None:
                     cached_blocks.pop(key, block.block_id)
