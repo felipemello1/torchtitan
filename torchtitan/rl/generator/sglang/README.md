@@ -93,7 +93,7 @@ Unsupported configurations raise at engine build.
 
 `SGLangEngine.Config.cuda_graph` picks what SGLang captures. SGLang runs decode
 and prefill in separate batches; `"decode"` captures full graphs for decode
-batches. The default, `"full"`, also captures prefill batches as SGLang's full
+batches of up to `max_num_seqs` requests. The default, `"full"`, also captures prefill batches as SGLang's full
 prefill CUDA graphs, one per token-count bucket, with a request slot per running
 request. Without them, prefill is bound by the eager model's CPU overhead (about
 7x the GPU time of a 16K-token prefill chunk of Qwen3-0.6B at TP 2). SGLang's
