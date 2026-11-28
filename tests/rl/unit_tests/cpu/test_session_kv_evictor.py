@@ -468,6 +468,35 @@ def test_a_duplicate_copy_goes_when_its_request_finishes_and_the_last_once_relea
     assert evictor._num_requests_by_hash == {} and evictor._ended_requests == {}
 
 
+@pytest.mark.parametrize("manager", [0, 3], ids=["dense", "hybrid"], indirect=True)
+def test_of_two_free_copies_the_one_cached_last_stays(manager, scheduler, evictor):
+    # a's turn ends; b, scheduled without a prefix lookup, computes a's 40-token prompt again.
+    prompt = list(range(40))  # 2 full blocks
+    a = _admit(scheduler, evictor, "a/turn=0", "a", 1, prompt)
+    _schedule(manager, a, 32)
+    _schedule(manager, a, 8, sample=7)
+    _finish(manager, scheduler, evictor, a)
+    b = _admit(scheduler, evictor, "b/turn=0", "b", 2, prompt)
+    _schedule(manager, b, 32)
+    _schedule(manager, b, 8, sample=7)
+    attention = manager.coordinator.single_type_managers[ATTENTION_KV_CACHE_GROUP_ID]
+    b_blocks = attention.req_to_blocks[b.request_id][:2]
+
+    # b ends with both copies free: b's stay, and the next request still hits them.
+    _finish(manager, scheduler, evictor, b)
+    get = manager.block_pool.cached_block_hash_to_block.get_one_block
+    keys = [
+        make_block_hash_with_group_id(block_hash, ATTENTION_KV_CACHE_GROUP_ID)
+        for block_hash in b.block_hashes[:2]
+    ]
+    assert [_num_copies(manager, key) for key in keys] == [1, 1]
+    assert all(get(key) is block for key, block in zip(keys, b_blocks))
+    _, num_hit_tokens, _ = manager.get_computed_blocks(
+        _request("c/turn=0", prompt + [1])
+    )
+    assert num_hit_tokens == 32
+
+
 def test_a_released_sessions_extra_copies_count_as_ended_blocks(
     manager, scheduler, evictor
 ):

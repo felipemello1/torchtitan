@@ -444,7 +444,7 @@ class VLLMSessionKVEvictor:
             siblings A, B; prompt P ends on a block boundary -> P's last block cached twice: A's, B's
             A leaves vLLM, B still runs                      -> A's goes; B's stays (in use)
             B leaves vLLM, a KV connector's save holds it    -> B's stays, the one copy
-            a turn computes a cached block again             -> the copy lookups return stays
+            a turn computes a cached block again             -> the copy cached last stays
 
         If two copies are still in use (two KV connector saves) when the last request holding the
         block leaves, both stay until a later turn holding the block leaves vLLM or the group is
@@ -503,7 +503,8 @@ class VLLMSessionKVEvictor:
         """Move the free blocks of `block_hashes` in `kv_cache_group_ids` to the free queue's
         front, without their hash; return the hashes that kept a copy in use. With
         `keep_one_copy`, a hash with several copies keeps one cached: a copy in use if there is
-        one, else the copy prefix lookups return first. `live_session` counts them in
+        one, else the copy cached last: when the leaving request made it, it sits in the free
+        queue next to the blocks after it. `live_session` counts them in
         `num_evicted_live_session_blocks`, not `num_evicted_blocks`."""
         cached_blocks = self._block_pool.cached_block_hash_to_block
         # vLLM stores one cached copy as the block itself, several as a dict by block id.
@@ -517,8 +518,8 @@ class VLLMSessionKVEvictor:
                 if keep_one_copy and not isinstance(cached_copies.get(key), dict):
                     continue
                 # vLLM may cache one hash in several blocks (siblings whose prompt ends on a
-                # block boundary each compute its last block). Each lookup returns one, so
-                # set each aside to reach the next, then put them back in order.
+                # block boundary each compute its last block). Each lookup returns the oldest,
+                # so set each aside to reach the next, then put them back in order.
                 copies = []
                 while (block := cached_blocks.get_one_block(key)) is not None:
                     cached_blocks.pop(key, block.block_id)
@@ -532,7 +533,9 @@ class VLLMSessionKVEvictor:
                 if len(free_copies) < len(copies):
                     held_block_hashes.add(block_hash)
                 elif keep_one_copy:
-                    free_copies = free_copies[1:]
+                    # An older copy sits ahead in the free queue: LRU would evict it before the
+                    # blocks after it, which a lookup then can't reach.
+                    free_copies = free_copies[:-1]
                 for block in free_copies:
                     free_block_queue.remove(block)
                     # Drops the block's hashes, as vLLM does when it reuses a cached block.
