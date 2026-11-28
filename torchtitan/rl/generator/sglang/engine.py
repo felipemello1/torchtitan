@@ -44,7 +44,12 @@ from sglang.srt.managers.scheduler import (
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.runner.eager_runner import EagerRunner
-from sglang.srt.runtime_context import get_parallel, publish, SpawnRanks
+from sglang.srt.runtime_context import (
+    get_parallel,
+    get_schedule,
+    publish,
+    SpawnRanks,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils.common import next_power_of_2
@@ -790,6 +795,21 @@ class SGLangEngine(GenerationEngine):
                 "(enable_linear_replayssm_spec); see _patch_replayssm_gate"
             )
 
+        # Logged at every start: the cap moves with free GPU memory, so a recipe picks
+        # max_num_seqs below it.
+        num_state_slots = get_schedule().max_mamba_cache_size
+        state_slots_per_request = (
+            model_runner.kv_cache_configurator._calculate_mamba_ratio()
+        )
+        logger.info(
+            "SGLang's GDN state cache: %d state slots, %d per running request, so at most %d "
+            "running requests; max_num_seqs=%d",
+            num_state_slots,
+            state_slots_per_request,
+            num_state_slots // state_slots_per_request,
+            max_num_seqs,
+        )
+
         num_running_requests = self._scheduler.max_running_requests
         if num_running_requests < max_num_seqs:
             raise ValueError(
@@ -797,8 +817,9 @@ class SGLangEngine(GenerationEngine):
                 f"max_num_seqs={max_num_seqs}: its GDN state cache holds a "
                 "few state slots per running request (see its 'capped by the mamba "
                 "state cache' warning), with or without drafts. Ask for fewer, with "
-                "headroom, since the cap moves with free GPU memory: fewer rollouts in "
-                "flight per generator, or a higher gpu_memory_limit"
+                "headroom, since the cap moves with free GPU memory: set "
+                "generator.max_num_seqs, fewer rollouts in flight per generator, or a "
+                "higher gpu_memory_limit"
             )
 
     def _init_event_loop(self) -> None:

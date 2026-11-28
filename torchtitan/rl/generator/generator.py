@@ -147,6 +147,11 @@ class Generator(Configurable):
         (prefill + decode, summed over the batch). ``None`` (default) leaves the
         engine's own default in place."""
 
+        max_num_seqs: int | None = None
+        """Most sequences the engine schedules at once, per DP rank. ``None`` (default) derives it
+        from the rollouts in flight (``Controller.Config.max_num_seqs_per_generator_dp_rank``). Set
+        it when the engine keeps fewer, e.g. SGLang's GDN state cache with MTP drafts."""
+
         checkpointer: CheckpointManager.Config | None = None
         """Optional initial-weight loader for the engine's model.
 
