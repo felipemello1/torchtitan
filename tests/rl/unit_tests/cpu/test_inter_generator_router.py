@@ -584,3 +584,29 @@ def test_admission_routes_calls_to_the_placed_generator():
     assert keys["admission/groups_waiting"] == 0
     # gen0's group has not called: 1 x ceil((100 + 50) / 10) = 15 of 100 blocks.
     assert keys["admission/charged_kv_fraction/max"] == pytest.approx(0.15)
+    # No GDN state pool of its own (no states at all here), so no state gauge.
+    assert "admission/charged_state_fraction/max" not in keys
+
+
+def test_admission_reports_the_state_pool_of_the_generators_that_have_one():
+    actors = [_Actor("gen0"), _Actor("gen1")]
+    # gen1 keeps its GDN states in a pool of their own: 10 slots, 3 per running session.
+    actors[1].kv_cache_capacity = _Endpoint(
+        value=KVCacheCapacity(
+            num_blocks=100,
+            attention_block_sizes=(10,),
+            blocks_per_state=0,
+            num_idle_states=1,
+            num_running_states=3,
+            num_state_slots=10,
+        )
+    )
+    router = _admission_router(actors)
+    asyncio.run(router.acquire_group(0, num_sessions=1, validation=False))
+    asyncio.run(router.acquire_group(1, num_sessions=1, validation=False))
+
+    keys = m.MetricsProcessor._aggregate_metrics(router.admission_metrics())
+    # Group 1 is on gen1 and has not called: 3 of its 10 state slots. gen0 has no state pool.
+    assert keys["admission/charged_state_fraction/max"] == pytest.approx(0.3)
+    # No call has a prompt yet, so neither group charges blocks.
+    assert keys["admission/charged_kv_fraction/max"] == 0.0

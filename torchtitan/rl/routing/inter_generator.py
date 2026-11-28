@@ -121,8 +121,10 @@ class InterGeneratorRouter(Configurable):
 
         Example: ``InterGeneratorRouter.Config(admission=KVRoomAdmission.Config())``. It needs
         generator data parallelism 1 and engines that report ``kv_cache_capacity()`` (SGLang:
-        the unified pool, and ``mamba_max_states_per_path`` for linear attention; see its
-        README). Metrics: ``admission/groups_waiting``, ``admission/charged_kv_fraction``."""
+        ``mamba_max_states_per_path`` for linear attention; see its README). Metrics:
+        ``admission/groups_waiting``, ``admission/charged_kv_fraction``, and
+        ``admission/charged_state_fraction`` when GDN states have a pool of their own (SGLang
+        with unified memory off)."""
 
         def __post_init__(self) -> None:
             if (
@@ -248,17 +250,26 @@ class InterGeneratorRouter(Configurable):
             self._waiting_groups.pop(group_id, None)
 
     def admission_metrics(self) -> list[m.Metric]:
-        """Groups waiting for KV room, and the fullest generator's charged fraction of its KV
-        blocks; empty without ``admission``."""
+        """Groups waiting for KV room, the fullest generator's charged fraction of its KV
+        blocks, and of its GDN state slots if they have a pool of their own; empty without
+        ``admission``."""
         if self._admission is None:
             return []
-        return [
+        metrics = [
             m.Metric("admission/groups_waiting", m.NoReduce(len(self._waiting_groups))),
             m.Metric(
                 "admission/charged_kv_fraction",
-                m.Max.from_list(self._admission.charged_fractions()),
+                m.Max.from_list(self._admission.charged_kv_fractions()),
             ),
         ]
+        state_fractions = self._admission.charged_state_fractions()
+        if state_fractions:
+            metrics.append(
+                m.Metric(
+                    "admission/charged_state_fraction", m.Max.from_list(state_fractions)
+                )
+            )
+        return metrics
 
     async def _fanout(
         self,
