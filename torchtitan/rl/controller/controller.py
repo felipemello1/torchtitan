@@ -1491,17 +1491,21 @@ class Controller(Configurable):
         async def acquire_and_run_group(work: RolloutGroupWork) -> RolloutGroup:
             # With admission, wait for KV room before the group's envs start. Inside the group's task, so
             # the buffer's cancel also stops a waiting group.
-            try:
-                await self.generator_router.acquire_group.call_one(
-                    work.group_id,
-                    num_sessions=self.config.async_loop.num_samples_per_prompt,
-                    validation=False,
-                )
-            except Exception as error:
-                raise _AcquireGroupError(
-                    f"acquire_group failed for group {work.group_id}"
-                ) from error
-            return await self._rollouter.run_group_rollouts(
+            acquire_start = time.perf_counter()
+            with sl.log_trace_span("acquire_group"):
+                try:
+                    await self.generator_router.acquire_group.call_one(
+                        work.group_id,
+                        num_sessions=self.config.async_loop.num_samples_per_prompt,
+                        validation=False,
+                    )
+                except Exception as error:
+                    raise _AcquireGroupError(
+                        f"acquire_group failed for group {work.group_id}"
+                    ) from error
+            admission_wait_s = time.perf_counter() - acquire_start
+
+            group = await self._rollouter.run_group_rollouts(
                 generate_fn=generate_fn,
                 release_session_fn=release_session_fn,
                 sample=work.sample,
@@ -1509,6 +1513,10 @@ class Controller(Configurable):
                 group_size=self.config.async_loop.num_samples_per_prompt,
                 sampling=self._sampling,
             )
+            group.metrics.append(
+                m.Metric("rollout/admission_wait_s", m.Mean(admission_wait_s))
+            )
+            return group
 
         while True:
             work = await group_buffer.claim_next()
