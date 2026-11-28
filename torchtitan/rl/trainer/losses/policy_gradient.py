@@ -242,6 +242,18 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
                     global_loss_token_counts,
                 ),
                 "bit_wise/logprob_diff/max": diff_for_metrics.abs().max(),
+                # Share of loss tokens whose trainer-generator logprob gap is above 4 nats: one
+                # model gives the token over 50x (e^4) the probability the other gives.
+                "bit_wise/logprob_diff/frac_above_4_nats/mean": _normalize(
+                    (diff_for_metrics.abs() > 4.0).float().sum(),
+                    global_loss_token_counts,
+                ),
+                # Mean of exp(r) - 1 - r with r = log(p / q), clamped: the k3 estimate of
+                # KL(q || p). Never negative, so gaps of opposite sign don't cancel.
+                "loss/mismatch_kl/mean": _normalize(
+                    (torch.expm1(log_ratio) - log_ratio).float().sum(),
+                    global_loss_token_counts,
+                ),
                 # Mean entropy of softmax(logits / temperature) over tokens used by the loss.
                 "trainer/entropy/mean": _normalize(
                     (token_entropy * effective_loss_mask).sum(),

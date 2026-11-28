@@ -60,6 +60,32 @@ def test_dapo_loss_matches_vllm_tempered_logprobs_bitwise() -> None:
     assert metrics["bit_wise/logprob_diff/max"] == 0
 
 
+def test_mismatch_metrics_count_only_loss_tokens() -> None:
+    """3 loss tokens with log(p / q) = [0, 5, -0.5]; a 4th, off the mask, is 7 nats off."""
+    logits = torch.randn(4, 16)
+    labels = torch.tensor([1, 2, 3, 4])
+    trainer_logprobs = logits.log_softmax(-1).gather(-1, labels[:, None]).squeeze(-1)
+    log_ratio = torch.tensor([0.0, 5.0, -0.5, 7.0])
+
+    _, metrics = IcePopLoss.Config().build()(
+        logits=logits,
+        labels=labels,
+        global_loss_token_counts=torch.tensor(3),
+        generator_logprobs=trainer_logprobs - log_ratio,
+        temperature=torch.ones(4),
+        advantages=torch.ones(4),
+        loss_mask=torch.tensor([True, True, True, False]),
+    )
+
+    in_mask = log_ratio[:3]
+    torch.testing.assert_close(
+        metrics["bit_wise/logprob_diff/frac_above_4_nats/mean"], torch.tensor(1 / 3)
+    )
+    torch.testing.assert_close(
+        metrics["loss/mismatch_kl/mean"], (torch.expm1(in_mask) - in_mask).mean()
+    )
+
+
 def _weight_on_score(loss, *, trainer_logprobs, generator_logprobs, advantages):
     """The weight ``w`` in ``d token_loss / d log p = -A * w``, per token."""
     trainer_logprobs = trainer_logprobs.clone().requires_grad_(True)
