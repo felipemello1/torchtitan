@@ -877,8 +877,8 @@ class TestSGLangBitwiseParityGDN(SGLangBitwiseParityTestBase):
         charge, over 3 turns. Session 0's third prompt rewrites its last reply (as stripped
         thinking would); session 1's extends its history:
 
-            idle     on each session's path: <= num_idle_states of its own, + 1 both share
-            running  state slots in use <= num_running_states per session, + 1 both share
+            idle     states on each session's path <= num_idle_states, a shared one counted on each
+            running  state slots in use <= num_running_states per session
             turn 1+  each turn resumes from the deepest state on its prompt's path
         """
         from sglang.srt.mem_cache.base_prefix_cache import EvictParams
@@ -964,7 +964,7 @@ class TestSGLangBitwiseParityGDN(SGLangBitwiseParityTestBase):
                 num_slots = state_slots.size - state_slots.available_size()
                 self.assertLessEqual(
                     num_slots - num_slots_before - num_off_path,
-                    len(prompts) * capacity.num_running_states + 1,
+                    len(prompts) * capacity.num_running_states,
                 )
             results = [finished[request.request_id] for request in requests]
 
@@ -982,19 +982,11 @@ class TestSGLangBitwiseParityGDN(SGLangBitwiseParityTestBase):
             ]
             wait_for_host_backups()
             paths = state_paths()
-            shared = [
-                path
-                for path in paths
-                if all(is_on(path, history) for history in histories)
-            ]
-            self.assertLessEqual(len(shared), 1)
             for history in histories:
-                own = [
-                    path
-                    for path in paths
-                    if is_on(path, history) and path not in shared
-                ]
-                self.assertLessEqual(len(own), capacity.num_idle_states)
+                self.assertLessEqual(
+                    sum(is_on(path, history) for path in paths),
+                    capacity.num_idle_states,
+                )
 
             # Session 0's third prompt keeps half of its last reply.
             if turn == 1:

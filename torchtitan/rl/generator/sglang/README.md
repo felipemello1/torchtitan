@@ -203,11 +203,12 @@ replay count.
 For GDN and KDA models, the engine turns on SGLang's unified memory (not with
 MTP drafts, see below): the full
 attention layers' KV cache and the GDN / KDA states share one pool, so memory
-that no state uses can hold KV, and the other way around. A running request
-takes 5 state slots (3, plus the 2 track slots of `extra_buffer`), so SGLang runs
-at most `state slots // 5` requests (about 428 for Qwen3.5-9B at TP 1,
-`gpu_memory_limit=0.86`, on GB300); for more, raise `max_mamba_cache_size` in
-`extra_server_args`. Unified memory costs about 1 ms of a ~25 ms decode step.
+that no state uses can hold KV, and the other way around. SGLang sets aside 5
+state slots per running request (the request takes 3: a live slot and the 2 track
+slots of `extra_buffer`), so it runs at most `state slots // 5` requests (about 428
+for Qwen3.5-9B at TP 1, `gpu_memory_limit=0.86`, on GB300); for more, raise
+`max_mamba_cache_size` in `extra_server_args`. Unified memory costs about 1 ms of
+a ~25 ms decode step.
 
 ## Multi-turn sessions
 
