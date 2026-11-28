@@ -63,7 +63,8 @@ The [session KV evictor](session_kv_evictor.py) always runs. When it evicts a
 session's GPU blocks, it also forwards their hashes through
 `connector.release_session_cache(released_hashes, active_hashes)`: at a
 session or group release, and when a turn's prompt drops part of the previous
-one (e.g. stripped reasoning).
+one (e.g. stripped reasoning). The superseded GDN states and extra block copies
+it evicts get no hint: their CPU blocks follow the CPU pool's LRU.
 
 ```text
 Session/group ends -> notify generators -> wait for requests and saves

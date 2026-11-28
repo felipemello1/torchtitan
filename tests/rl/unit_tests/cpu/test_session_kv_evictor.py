@@ -40,7 +40,14 @@ MAMBA_KV_CACHE_GROUP_IDS = (1, 2, 3)
 @pytest.fixture
 def manager(request) -> KVCacheManager:
     """Indirect param: the number of Mamba groups (default 3; 0 is a dense model)."""
-    num_mamba_groups = getattr(request, "param", len(MAMBA_KV_CACHE_GROUP_IDS))
+    return _hybrid_manager(
+        getattr(request, "param", len(MAMBA_KV_CACHE_GROUP_IDS)), use_eagle=False
+    )
+
+
+def _hybrid_manager(num_mamba_groups: int, *, use_eagle: bool) -> KVCacheManager:
+    """1 attention group and `num_mamba_groups` align-mode Mamba groups, 16-token blocks;
+    `use_eagle` drops the last block of each attention hit, as vLLM does with MTP drafts."""
     init_none_hash(sha256)
     attention = FullAttentionSpec(
         block_size=BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16
@@ -67,6 +74,7 @@ def manager(request) -> KVCacheManager:
         scheduler_block_size=BLOCK,
         hash_block_size=BLOCK,
         enable_caching=True,
+        use_eagle=use_eagle,
     )
 
 
@@ -102,12 +110,15 @@ def _schedule(manager, request, num_tokens, blocks=None, hit=0, sample=None) -> 
         request.append_output_token_ids(sample)
 
 
-def _prefill(manager, request, sample: int = 7) -> int:
-    """Block-aligned chunk, then the tail (like vLLM's Mamba-aligned split); returns the hit."""
+def _prefill(manager, request, sample: int = 7, *, use_eagle: bool = False) -> int:
+    """Block-aligned chunk, then the tail (like vLLM's Mamba-aligned split, one block earlier
+    with MTP drafts); returns the hit."""
     manager.new_step_starts()
     blocks, hit, _ = manager.get_computed_blocks(request)
     num_prompt = request.num_prompt_tokens
     aligned = num_prompt - num_prompt % BLOCK
+    if use_eagle:
+        aligned = max(aligned - BLOCK, 0)
     first_hit = hit
     if aligned > hit:
         _schedule(manager, request, aligned - hit, blocks, hit)
@@ -177,6 +188,11 @@ def _num_cached_blocks(manager, request) -> int:
             *MAMBA_KV_CACHE_GROUP_IDS,
         )
     )
+
+
+def _num_copies(manager, key) -> int:
+    """Blocks cached under ``key``, a block hash with its KV cache group id."""
+    return sum(block.block_hash == key for block in manager.block_pool.blocks)
 
 
 def _num_free_uncached_blocks(manager) -> int:
@@ -424,32 +440,119 @@ def test_an_edited_history_releases_the_dropped_reply(manager, scheduler, evicto
     assert _cached_indices(manager, sibling, ATTENTION_KV_CACHE_GROUP_ID) == [0, 1, 2]
 
 
-def test_both_copies_go_once_the_released_running_request_finishes(
+def test_a_duplicate_copy_goes_when_its_request_finishes_and_the_last_once_released(
     manager, scheduler, evictor
 ):
     prompt = list(range(40))  # 2 full blocks
     running = _admit(scheduler, evictor, "b/turn=0", "b", 2, prompt)
     _prefill(manager, running)
+    # Scheduled without a prefix lookup, as in one step with b: a caches a second copy.
     copy = _admit(scheduler, evictor, "a/turn=0", "a", 1, prompt)
     _schedule(manager, copy, len(prompt), sample=7)
-    _finish(manager, scheduler, evictor, copy)
     key = make_block_hash_with_group_id(
         running.block_hashes[0], ATTENTION_KV_CACHE_GROUP_ID
     )
+    assert _num_copies(manager, key) == 2
 
-    def num_copies() -> int:
-        return sum(block.block_hash == key for block in manager.block_pool.blocks)
-
-    assert num_copies() == 2
+    # a's copy goes when a's request finishes: b's request uses the other one.
+    _finish(manager, scheduler, evictor, copy)
+    assert _num_copies(manager, key) == 1
     evictor.release(session_ids=["a", "b"], group_ids=[])
-    # b's request still runs and counts the shared prompt, so both copies stay for now.
-    assert num_copies() == 2
+    # b's request still runs and counts the shared prompt, so its copy stays for now.
+    assert _num_copies(manager, key) == 1
     for token in range(100, 120):
         _schedule(manager, running, 1, sample=token)
     _finish(manager, scheduler, evictor, running)
-    assert num_copies() == 0
+    assert _num_copies(manager, key) == 0
     assert all(block.block_hash is None for block in manager.block_pool.blocks)
     assert evictor._num_requests_by_hash == {} and evictor._ended_requests == {}
+
+
+@pytest.mark.parametrize("manager", [0, 3], ids=["dense", "hybrid"], indirect=True)
+def test_siblings_prefilled_in_one_step_keep_one_copy_of_their_shared_prompt(
+    manager, scheduler, evictor
+):
+    # vLLM schedules a group's first calls in one step, before either's prompt is cached:
+    # each sibling computes and caches its own copy of the 40-token prompt (2 full blocks).
+    prompt = list(range(40))
+    siblings = [
+        _admit(scheduler, evictor, f"g/{i}/turn=0", f"g/{i}", 0, prompt)
+        for i in range(2)
+    ]
+    for request in siblings:
+        _schedule(manager, request, 32)
+    for i, request in enumerate(siblings):
+        _schedule(manager, request, 8, sample=100 * (i + 1))
+    cached_keys = [
+        key
+        for block_hash in siblings[0].block_hashes[:2]
+        for kv_cache_group_id in range(manager.num_kv_cache_groups)
+        if _num_copies(
+            manager,
+            key := make_block_hash_with_group_id(block_hash, kv_cache_group_id),
+        )
+    ]
+    assert [_num_copies(manager, key) for key in cached_keys] == [2] * len(cached_keys)
+
+    # Sibling 0 ends its turn while sibling 1 still decodes; replies of 20 and 30 tokens.
+    for token in range(101, 120):
+        _schedule(manager, siblings[0], 1, sample=token)
+    _finish(manager, scheduler, evictor, siblings[0])
+    for token in range(201, 230):
+        _schedule(manager, siblings[1], 1, sample=token)
+    _finish(manager, scheduler, evictor, siblings[1])
+
+    # One copy of each shared block stays, and both next turns resume after their full blocks.
+    assert [_num_copies(manager, key) for key in cached_keys] == [1] * len(cached_keys)
+    hits = []
+    for i, request in enumerate(siblings):
+        next_turn = _request(f"g/{i}/turn=1", list(request.all_token_ids) + [5, 6, 7])
+        _, num_hit_tokens, _ = manager.get_computed_blocks(next_turn)
+        hits.append(num_hit_tokens)
+    assert hits == [48, 64]
+
+
+@pytest.mark.parametrize("manager", [0, 3], ids=["dense", "hybrid"], indirect=True)
+def test_a_copy_in_use_when_its_sibling_leaves_is_the_copy_that_stays(
+    manager, scheduler, evictor
+):
+    # Siblings a and b prefill one 40-token prompt in one step: 2 copies of its 2 full blocks.
+    prompt = list(range(40))
+    a, b = (
+        _admit(scheduler, evictor, f"g/{i}/turn=0", f"g/{i}", 0, prompt)
+        for i in range(2)
+    )
+    for request in (a, b):
+        _schedule(manager, request, 32)
+    for request, sample in ((a, 100), (b, 200)):
+        _schedule(manager, request, 8, sample=sample)
+    cached_keys = {
+        key
+        for block_hash in a.block_hashes[:2]
+        for kv_cache_group_id in range(manager.num_kv_cache_groups)
+        if _num_copies(
+            manager,
+            key := make_block_hash_with_group_id(block_hash, kv_cache_group_id),
+        )
+    }
+
+    # a leaves while b decodes on its own copy: a's free copy goes, though lookups return it first.
+    for token in range(101, 110):
+        _schedule(manager, a, 1, sample=token)
+    _finish(manager, scheduler, evictor, a)
+    assert {_num_copies(manager, key) for key in cached_keys} == {1}
+
+    # b leaves while a KV connector's save still holds its copy; the save then frees it.
+    for token in range(201, 210):
+        _schedule(manager, b, 1, sample=token)
+    held = [
+        block for block in manager.block_pool.blocks if block.block_hash in cached_keys
+    ]
+    manager.block_pool.touch(held)
+    _finish(manager, scheduler, evictor, b)
+    manager.block_pool.free_blocks(held)
+    evictor.after_step()
+    assert {_num_copies(manager, key) for key in cached_keys} == {1}
 
 
 def test_a_kv_cache_group_with_blocks_larger_than_the_hash_block_is_evicted_too():
@@ -519,8 +622,6 @@ def test_a_copy_a_kv_connector_holds_keeps_its_hash_until_the_connector_frees_it
     b = _admit(scheduler, evictor, "b/turn=0", "b", 2, prompt)
     _schedule(manager, a, len(prompt), sample=7)
     _schedule(manager, b, len(prompt), sample=7)
-    _finish(manager, scheduler, evictor, a)
-    _finish(manager, scheduler, evictor, b)
     key = make_block_hash_with_group_id(a.block_hashes[0], ATTENTION_KV_CACHE_GROUP_ID)
     get = manager.block_pool.cached_block_hash_to_block.get_one_block
     held = get(key)  # the copy vLLM's lookup returns first
@@ -530,6 +631,8 @@ def test_a_copy_a_kv_connector_holds_keeps_its_hash_until_the_connector_frees_it
         if block.block_hash == key and block is not held
     ]
     manager.block_pool.touch([held])
+    _finish(manager, scheduler, evictor, a)
+    _finish(manager, scheduler, evictor, b)
 
     evictor.release(session_ids=["a", "b"], group_ids=[])
 
@@ -620,3 +723,268 @@ def test_a_hash_a_later_prompt_drops_gets_its_cpu_release_hint(manager, schedule
 
     evictor.after_step()
     connector.release_session_cache.assert_called_once_with(dropped_hashes, kept_hashes)
+
+
+def test_an_idle_sessions_history_outlasts_another_sessions_superseded_gdn_states(
+    manager, scheduler, evictor
+):
+    # vLLM caches a GDN state at each block boundary of d's decode, behind a's needed
+    # blocks in the free queue; without the sweep, a's hit is 0 once d holds 466 tokens.
+    a = _turn(
+        manager,
+        scheduler,
+        evictor,
+        "a/turn=0",
+        session_id="a",
+        group_id=0,
+        tokens=list(range(1000, 1040)),
+        output_tokens=list(range(5000, 5010)),
+    )
+    a_next_turn = list(a.all_token_ids) + [9, 9, 9, 9]
+    d = _admit(scheduler, evictor, "d/turn=0", "d", 1, list(range(4000, 4040)))
+    _prefill(manager, d)
+    evictor.after_step()
+
+    for token in range(6000, 6700):
+        _schedule(manager, d, 1, sample=token)
+        evictor.after_step()
+
+    assert d.num_tokens == 741
+    _, num_hit_tokens, _ = manager.get_computed_blocks(
+        _request("a/turn=1", a_next_turn)
+    )
+    assert num_hit_tokens == 48
+
+
+def test_a_session_keeps_one_gdn_state_of_its_own_and_its_groups_shared_prompt(
+    manager, scheduler, evictor
+):
+    # Rollouts a and b of one group share a 40-token prompt; its state is at block 1.
+    prompt = list(range(40))
+    a = _admit(scheduler, evictor, "a/turn=0", "a", 0, prompt)
+    _prefill(manager, a, sample=100)
+    evictor.after_step()
+    b = _admit(scheduler, evictor, "b/turn=0", "b", 0, prompt)
+    assert _prefill(manager, b, sample=200) == 32
+    evictor.after_step()
+    for request, first_token in ((a, 101), (b, 201)):
+        for token in range(first_token, first_token + 39):
+            _schedule(manager, request, 1, sample=token)
+            evictor.after_step()
+        _finish(manager, scheduler, evictor, request)
+
+    # Idle: every attention block, the shared prompt's state, and the deepest own state.
+    assert _cached_indices(manager, a, ATTENTION_KV_CACHE_GROUP_ID) == [0, 1, 2, 3]
+    for kv_cache_group_id in MAMBA_KV_CACHE_GROUP_IDS:
+        assert _cached_indices(manager, a, kv_cache_group_id) == [1, 3]
+
+    # A turn that extends the history hits all of it, even after a step spent waiting.
+    turn_1 = _admit(
+        scheduler,
+        evictor,
+        "a/turn=1",
+        "a",
+        0,
+        list(a.all_token_ids) + list(range(300, 310)),
+    )
+    evictor.after_step()
+    assert _prefill(manager, turn_1, sample=400) == 64
+    evictor.after_step()
+    for token in range(401, 420):
+        _schedule(manager, turn_1, 1, sample=token)
+        evictor.after_step()
+    _finish(manager, scheduler, evictor, turn_1)
+    for kv_cache_group_id in MAMBA_KV_CACHE_GROUP_IDS:
+        assert _cached_indices(manager, turn_1, kv_cache_group_id) == [1, 5]
+
+    # A turn that rewrites the last reply resumes from the shared prompt (all states: 80).
+    turn_2 = _admit(
+        scheduler,
+        evictor,
+        "a/turn=2",
+        "a",
+        0,
+        turn_1.prompt_token_ids + list(range(500, 530)),
+    )
+    assert _prefill(manager, turn_2, sample=600) == 32
+
+
+@pytest.mark.parametrize("b_group_id", [0, 1], ids=["sibling", "other_group"])
+def test_an_idle_session_drops_its_prompt_state_once_no_other_session_counts_it(
+    manager, scheduler, evictor, b_group_id
+):
+    # Rollouts a and b share a 40-token prompt (b: a's sibling, or another group's rollout with
+    # the same system prompt); its state is at block 1.
+    prompt = list(range(40))
+    a = _admit(scheduler, evictor, "a/turn=0", "a", 0, prompt)
+    _prefill(manager, a, sample=100)
+    evictor.after_step()
+    b = _admit(scheduler, evictor, "b/turn=0", "b", b_group_id, prompt)
+    _prefill(manager, b, sample=200)
+    evictor.after_step()
+    for request, first_token in ((a, 101), (b, 201)):
+        for token in range(first_token, first_token + 39):
+            _schedule(manager, request, 1, sample=token)
+            evictor.after_step()
+        _finish(manager, scheduler, evictor, request)
+    for kv_cache_group_id in MAMBA_KV_CACHE_GROUP_IDS:
+        assert _cached_indices(manager, a, kv_cache_group_id) == [1, 3]
+
+    # b ends while a waits on a tool: only a counts the prompt's state now, so it goes, even
+    # before the engine steps again.
+    evictor.release(session_ids=["b"], group_ids=[])
+    for kv_cache_group_id in MAMBA_KV_CACHE_GROUP_IDS:
+        assert _cached_indices(manager, a, kv_cache_group_id) == [3]
+    assert _cached_indices(manager, a, ATTENTION_KV_CACHE_GROUP_ID) == [0, 1, 2, 3]
+
+
+def test_an_idle_session_drops_a_state_its_late_sibling_cached_again(
+    manager, scheduler, evictor
+):
+    # a's sweep drops the 70-token group prompt's state (block 3) while only a counts it. b starts
+    # later, prefills the prompt again and caches that state again, below the blocks a's sweeps
+    # look at.
+    prompt = list(range(70))
+    a = _admit(scheduler, evictor, "a/turn=0", "a", 0, prompt)
+    _prefill(manager, a, sample=100)
+    evictor.after_step()
+    for token in range(101, 113):
+        _schedule(manager, a, 1, sample=token)
+        evictor.after_step()
+    b = _admit(scheduler, evictor, "b/turn=0", "b", 0, prompt)
+    assert _prefill(manager, b, sample=200) == 0
+    evictor.after_step()
+    for request, first_token in ((a, 113), (b, 201)):
+        for token in range(first_token, first_token + 20):
+            _schedule(manager, request, 1, sample=token)
+            evictor.after_step()
+        _finish(manager, scheduler, evictor, request)
+    for kv_cache_group_id in MAMBA_KV_CACHE_GROUP_IDS:
+        assert _cached_indices(manager, a, kv_cache_group_id) == [3, 5]
+
+    # b's release leaves a as the one session counting block 3's state, so it goes.
+    evictor.release(session_ids=["b"], group_ids=[])
+    for kv_cache_group_id in MAMBA_KV_CACHE_GROUP_IDS:
+        assert _cached_indices(manager, a, kv_cache_group_id) == [5]
+
+
+def test_a_gdn_block_spanning_several_hashes_keeps_its_deepest_state():
+    # 32-token blocks, hashed every 16 tokens: each GDN state sits under every other hash.
+    init_none_hash(sha256)
+    attention = FullAttentionSpec(
+        block_size=2 * BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16
+    )
+    mamba = MambaSpec(
+        block_size=2 * BLOCK,
+        shapes=((4, 8),),
+        dtypes=(torch.float16,),
+        page_size_padded=attention.page_size_bytes,
+        mamba_cache_mode="align",
+    )
+    config = KVCacheConfig(
+        num_blocks=120,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["attn"], attention),
+            KVCacheGroupSpec(["mamba"], mamba),
+        ],
+        prefix_cache_retention_interval=None,
+    )
+    manager = KVCacheManager(
+        config,
+        max_model_len=4096,
+        scheduler_block_size=2 * BLOCK,
+        hash_block_size=BLOCK,
+        enable_caching=True,
+    )
+    scheduler = SimpleNamespace(kv_cache_manager=manager, requests={})
+    evictor = VLLMSessionKVEvictor(scheduler=scheduler)
+    request = _admit(scheduler, evictor, "s/turn=0", "s", 0, list(range(100)))
+    blocks, hit, _ = manager.get_computed_blocks(request)
+    _schedule(manager, request, 96, blocks, hit)
+    evictor.after_step()
+    _schedule(manager, request, 4, sample=7)
+    evictor.after_step()
+    for token in range(500, 580):
+        _schedule(manager, request, 1, sample=token)
+        evictor.after_step()
+    _finish(manager, scheduler, evictor, request)
+
+    # All states: hash indices 5 (the prompt's), 7 and 9.
+    assert _cached_indices(manager, request, 0) == [1, 3, 5, 7, 9]
+    assert _cached_indices(manager, request, 1) == [9]
+    next_turn = _request("s/turn=1", list(request.all_token_ids) + [1, 2, 3])
+    _, num_hit_tokens, _ = manager.get_computed_blocks(next_turn)
+    assert num_hit_tokens == 160
+
+
+def test_with_mtp_drafts_a_session_keeps_the_state_its_next_turn_hits():
+    # vLLM drops the last attention block of a hit when it drafts with MTP, so a turn resumes
+    # one block before the deepest state. Keeping the deepest would hit 0 tokens here. The turn
+    # also computes that block again and caches a second copy of it, which goes at its end.
+    manager = _hybrid_manager(len(MAMBA_KV_CACHE_GROUP_IDS), use_eagle=True)
+    scheduler = SimpleNamespace(kv_cache_manager=manager, requests={})
+    evictor = VLLMSessionKVEvictor(scheduler=scheduler)
+    prompt = list(range(1000, 1040))
+    num_hit_tokens = []
+    for turn in range(3):
+        request = _admit(scheduler, evictor, f"s/turn={turn}", "s", 0, prompt)
+        num_hit_tokens.append(
+            _prefill(manager, request, sample=5000 + 100 * turn, use_eagle=True)
+        )
+        evictor.after_step()
+        for token in range(5001 + 100 * turn, 5030 + 100 * turn):
+            _schedule(manager, request, 1, sample=token)
+            evictor.after_step()
+        _finish(manager, scheduler, evictor, request)
+        computed_block_hashes = request.block_hashes[
+            : (request.num_tokens - 1) // BLOCK
+        ]
+        num_copies = {
+            _num_copies(
+                manager,
+                make_block_hash_with_group_id(block_hash, ATTENTION_KV_CACHE_GROUP_ID),
+            )
+            for block_hash in computed_block_hashes
+        }
+        assert num_copies == {1}, turn
+        if turn == 0:
+            # 70 tokens; all states: blocks 0, 2 and 3.
+            for kv_cache_group_id in MAMBA_KV_CACHE_GROUP_IDS:
+                assert _cached_indices(manager, request, kv_cache_group_id) == [2]
+        prompt = list(request.all_token_ids) + list(
+            range(1100 + 100 * turn, 1120 + 100 * turn)
+        )
+
+    assert num_hit_tokens == [0, 48, 96]
+
+
+def test_with_mtp_drafts_a_state_in_use_at_the_turns_last_sweep_goes_once_free():
+    # The deepest state is still in use when the request leaves vLLM (a CPU offload save, or a
+    # free that async scheduling defers): the next after_step once it is free evicts it.
+    manager = _hybrid_manager(len(MAMBA_KV_CACHE_GROUP_IDS), use_eagle=True)
+    scheduler = SimpleNamespace(kv_cache_manager=manager, requests={})
+    evictor = VLLMSessionKVEvictor(scheduler=scheduler)
+    request = _admit(scheduler, evictor, "s/turn=0", "s", 0, list(range(1000, 1040)))
+    _prefill(manager, request, sample=5000, use_eagle=True)
+    evictor.after_step()
+    for token in range(5001, 5030):
+        _schedule(manager, request, 1, sample=token)
+        evictor.after_step()
+    get = manager.block_pool.cached_block_hash_to_block.get_one_block
+    deepest_states = [
+        get(make_block_hash_with_group_id(request.block_hashes[3], kv_cache_group_id))
+        for kv_cache_group_id in MAMBA_KV_CACHE_GROUP_IDS
+    ]
+    manager.block_pool.touch(deepest_states)
+
+    # 70 tokens: the next turn resumes from block 2's state; block 3's is in use.
+    _finish(manager, scheduler, evictor, request)
+    for kv_cache_group_id in MAMBA_KV_CACHE_GROUP_IDS:
+        assert _cached_indices(manager, request, kv_cache_group_id) == [2, 3]
+
+    manager.block_pool.free_blocks(deepest_states)
+    evictor.after_step()
+    for kv_cache_group_id in MAMBA_KV_CACHE_GROUP_IDS:
+        assert _cached_indices(manager, request, kv_cache_group_id) == [2]
+    assert evictor._sessions_to_sweep == {}
