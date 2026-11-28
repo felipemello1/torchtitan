@@ -82,6 +82,7 @@ scripts/install_rl_env.sh --sglang
 | GDN linear attention (Qwen3.5) | Supported; see below |
 | KDA linear attention (Kimi K3) | Supported; see below |
 | MLA (DeepSeek V3) | Supported with per-head K/V in the KV cache, as the vLLM engine runs MLA in batch-invariant mode; SGLang's compressed-latent MLA cache is not used |
+| fp8 KV cache (`SGLangEngine.Config.kv_cache_dtype="fp8"`) | Supported on SM100-family GPUs at TP 1 and DP 1, outside batch-invariant mode, with or without HiCache; tested on GDN models (Qwen3.5). Raises for sliding-window layers, MLA layers (DeepSeek V3, Kimi K3) and the Mooncake HiCache storage backend (untested). Attention runs FA4's fp8 forward |
 | Flex attention, attention sinks (GPT-OSS) | Not supported |
 | MoE with expert parallelism over the DP and TP ranks, Dist-MoE | Supported; see below |
 | Sequence parallelism | Not supported |
@@ -99,8 +100,13 @@ request. Without them, prefill is bound by the eager model's CPU overhead (about
 linear attention backend fails to capture full prefill graphs, so linear
 attention models (GDN, KDA) raise with `"full"` and need `"breakable"`: SGLang's
 breakable prefill graphs, where the model runs in graph segments, with attention
-eager in between, at a CPU cost per layer in every prefill step. Capture adds
-about 30 s to startup; `"decode"` skips it.
+eager in between, at a CPU cost per layer in every prefill step. GDN and KDA layers
+run inside the segments, on tables refilled before each replay
+(`PrefillGraphMetadata`), except under attention DP
+(`TorchTitanLinearAttnBackend.supports_prefill_graph_extend`). The tables have a row
+per request, so for these models the engine caps a prefill batch at 256 requests.
+Capture takes about 37 s (Qwen3.5-0.8B) to 74 s (Qwen3.5-27B) at startup, on one
+GB300; `"decode"` skips it.
 
 Attention kernels compile on first use for each kernel variant, so the first
 prefill batches of a run can take a few seconds.
