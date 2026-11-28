@@ -52,16 +52,45 @@ def test_places_a_group_where_its_blocks_fit():
     admission.start_call("r0", session_id="0/0", group_id=0, num_prompt_tokens=400)
     admission.start_call("r1", session_id="1/0", group_id=1, num_prompt_tokens=100)
 
-    # A new session: the mean first prompt, 250 tokens, = 31 blocks. Room left after it:
-    # 95 - 46 - 31 = 18 on 0, 95 - 16 - 31 = 48 on 1. The most room wins.
+    # A new session: the mean first prompt, 250 tokens, = 31 blocks. Charged after it:
+    # 46 + 31 = 77 of 100 blocks on 0, 16 + 31 = 47 on 1. The smaller fraction wins.
     assert admission.place(2, num_sessions=1) == 1
-    # 2 sessions fit neither: 95 - 46 - 62 < 0, and 95 - 16 - 31 - 62 < 0.
+    # 2 sessions fit neither: 46 + 62 = 108 and 16 + 31 + 62 = 109 blocks are over 95.
     assert admission.place(3, num_sessions=2) is None
     # A release frees room.
     admission.release_groups([0])
     assert admission.place(3, num_sessions=2) == 0
     # The gauge: charged blocks over blocks, 2 x 31 on 0 and 16 + 31 on 1.
-    assert admission.charged_fractions() == [pytest.approx(0.62), pytest.approx(0.47)]
+    assert admission.charged_kv_fractions() == [
+        pytest.approx(0.62),
+        pytest.approx(0.47),
+    ]
+
+
+def test_a_group_that_fits_the_blocks_but_not_the_state_slots_waits():
+    # SGLang with unified memory off: 10 slots for the states, 1 per idle session, 3 per running one.
+    capacity = KVCacheCapacity(
+        num_blocks=1000,
+        attention_block_sizes=(10,),
+        blocks_per_state=0,
+        num_idle_states=1,
+        num_running_states=3,
+        num_state_slots=10,
+    )
+    admission = _admission(capacity)
+    admission.place(0, num_sessions=2)
+    admission.start_call("r0", session_id="0/0", group_id=0, num_prompt_tokens=100)
+    # Running, and not called yet: 3 states each, 6 of 10 slots, but 20 of 1,000 blocks.
+    assert admission.charged_state_fractions() == [pytest.approx(0.6)]
+    assert admission.charged_kv_fractions() == [pytest.approx(0.02)]
+
+    # 2 more sessions: 20 more blocks fit, 6 more states don't: 12 > 95% x 10.
+    assert admission.place(1, num_sessions=2) is None
+    # Idle, 0/0 keeps 1 state: 1 + 3 + 6 = 10 is still over.
+    admission.end_call("r0", num_reply_tokens=50)
+    assert admission.place(1, num_sessions=2) is None
+    # One session fits: 1 + 3 + 3 = 7.
+    assert admission.place(1, num_sessions=1) == 0
 
 
 def test_charges_prompt_and_reply_and_counts_overlapping_calls():
@@ -112,7 +141,7 @@ def test_late_releases_are_no_ops_and_late_calls_raise():
     assert admission.release_session("s0") is None
     admission.end_call("unknown", num_reply_tokens=1)
     admission.release_groups([0, 5])
-    assert admission.charged_fractions() == [0.0]
+    assert admission.charged_kv_fractions() == [0.0]
     # A call of a released group raises to its caller.
     with pytest.raises(ValueError, match="group 0"):
         admission.start_call("r1", session_id="s0", group_id=0, num_prompt_tokens=40)
