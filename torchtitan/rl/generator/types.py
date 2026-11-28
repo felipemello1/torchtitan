@@ -106,6 +106,8 @@ class RequestMetricsInputs:
     # request per step, else 0.
     num_engine_unpadded_tokens: int = 0
     num_engine_padded_tokens: int = 0
+    # Decode steps that verified MTP drafts; 0 without drafts.
+    num_verify_steps: int = 0
 
 
 @dataclass(kw_only=True, slots=True)

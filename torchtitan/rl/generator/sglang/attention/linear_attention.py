@@ -158,7 +158,8 @@ class TorchTitanLinearAttnBackend(MambaAttnBackendBase):
     (``mamba_cache_indices``) and its query offsets, CUDA-graph buffers included; the
     subclasses run the trainer's Attention Gym convolution and recurrence on those
     slots, in place, as the vLLM engine's adapters do. Slot 0 is SGLang's padding slot,
-    which the kernels skip. Speculative decoding is not supported.
+    which the kernels skip. Only GDN verifies speculative drafts
+    (``TorchTitanGDNAttnBackend._forward_target_verify``).
 
     Where ``supports_prefill_graph_extend`` holds, the extend runs inside SGLang's
     breakable prefill CUDA graphs, on each bucket's ``PrefillGraphMetadata``, and each
@@ -372,10 +373,6 @@ class TorchTitanLinearAttnBackend(MambaAttnBackendBase):
         Returns:
             ``(convolved_1TC, state_indices, cu_seqlens, has_initial_state)``.
         """
-        if forward_batch.forward_mode.is_target_verify():
-            raise NotImplementedError(
-                "TorchTitan linear attention does not support speculative decoding"
-            )
         graph_metadata = self.prefill_graph_metadata
         if graph_metadata is None:
             state_indices = self.forward_metadata.mamba_cache_indices.to(torch.int32)
