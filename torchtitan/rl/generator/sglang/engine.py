@@ -558,18 +558,18 @@ class SGLangEngine(GenerationEngine):
 
             # The unified pool: a state takes `state_slot_cost` tokens of the shared pool. Its
             # state slots split the same bytes, so counting tokens also bounds them.
-            kv_cache_configurator = (
-                self._scheduler.tp_worker.model_runner.kv_cache_configurator
-            )
             return KVCacheCapacity(
                 num_blocks=self._num_kv_cache_tokens,
                 attention_block_sizes=(1,),
                 blocks_per_state=allocator.admission_rules().state_slot_cost,
                 num_idle_states=num_idle_states,
-                # TODO: SGLang has no public field with the states per running request it sized
-                #   its state pool with, so this calls its private sizing method, which reads
-                #   only the build's settings.
-                num_running_states=kv_cache_configurator._calculate_mamba_ratio(),
+                # A running request takes a live slot and its tracking slots, and its session's
+                # cached states stay.
+                num_running_states=(
+                    num_idle_states
+                    + 1
+                    + self._scheduler.req_to_token_pool.mamba_ping_pong_track_buffer_size
+                ),
             )
 
         # TODO: count the separate state pool's slots next to the tokens, so admission runs with
