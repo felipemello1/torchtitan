@@ -802,6 +802,9 @@ class SGLangEngine(GenerationEngine):
         # Logged at every start: the cap moves with free GPU memory, so a recipe picks
         # max_num_seqs below it.
         num_state_slots = get_schedule().max_mamba_cache_size
+        # TODO: SGLang has no public field for the slots it sets aside per running request
+        #   (its base 3 plus tracking slots), so this calls its private sizing method.
+        #   kv_cache_capacity's running count equals it only at mamba_max_states_per_path 2.
         state_slots_per_request = (
             model_runner.kv_cache_configurator._calculate_mamba_ratio()
         )
