@@ -572,6 +572,9 @@ class SGLangEngine(GenerationEngine):
                 num_running_states=kv_cache_configurator._calculate_mamba_ratio(),
             )
 
+        # TODO: count the separate state pool's slots next to the tokens, so admission runs with
+        #   SGLang MTP drafts, which turn unified memory off. Its GPU test needs those drafts
+        #   (pytorch/torchtitan#6414).
         if allocator.state_slots is not None:
             raise ValueError(
                 "Admission counts linear attention (GDN, KDA) states only on SGLang's unified "
