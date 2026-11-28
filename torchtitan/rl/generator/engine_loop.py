@@ -160,9 +160,6 @@ class EngineLoop:
         self._reset_kv_cache_on_model_state_dict_load = (
             reset_kv_cache_on_model_state_dict_load
         )
-        # Read once: the engine is released on exit, and only the engine loop thread uses it.
-        self._holds_session_kv = engine.holds_session_kv
-
         self.policy_version = 0
         # RANK 0: group id -> min policy version the group is pinned to, set at the
         # group's first admission and used as its prefix cache salt. Unused with
@@ -221,7 +218,7 @@ class EngineLoop:
         await asyncio.wrap_future(reply)
 
     def release_groups(self, group_ids: list[int]) -> None:
-        """RANK 0: drop the pinned cache salts of finished rollout groups."""
+        """RANK 0: drop the pinned cache salts and release the cached KV of finished rollout groups."""
         # The loop drops the pins and marks later requests of these groups late, in queue order.
         # Once the queue closes (shutdown or a crash), nothing is left to release.
         if self._rank == 0:
@@ -230,10 +227,11 @@ class EngineLoop:
             )
 
     def release_sessions(self, session_ids: list[str]) -> None:
-        """RANK 0: release the held KV of sessions whose rollout ended (a no-op unless the
-        engine holds session KV)."""
-        if self._holds_session_kv and self._rank == 0:
-            self._queue.put(SessionReleaseMessage(session_ids=session_ids))
+        """RANK 0: release the cached KV of sessions whose rollout ended."""
+        if self._rank == 0:
+            self._queue.put(
+                SessionReleaseMessage(session_ids=session_ids), drop_if_closed=True
+            )
 
     def log_engine_stats(self, step: int) -> None:
         """Log the engine's per-step stats, if it has any (rank 0)."""
@@ -639,7 +637,7 @@ class CloseMessage:
 
 @dataclass(kw_only=True, slots=True)
 class SessionReleaseMessage:
-    """Sessions (and every session of groups) whose held KV the engine loop releases; no reply."""
+    """Sessions (and every session of groups) whose cached KV the engine loop releases; no reply."""
 
     session_ids: list[str] = field(default_factory=list)
     group_ids: list[int] = field(default_factory=list)
@@ -746,4 +744,4 @@ class LoopDecision:
 
     released_session_ids: list[str] = field(default_factory=list)
     released_group_ids: list[int] = field(default_factory=list)
-    # sessions (and groups) whose held KV every rank releases before acting (session_kv_holder)
+    # sessions (and groups) whose cached KV every rank releases before acting
