@@ -27,6 +27,7 @@ from torchtitan.rl.controller.adaptive_demand import (
     StallDrivenDemand,
 )
 from torchtitan.rl.controller.controller import (
+    _AcquireGroupError,
     AsyncLoopConfig,
     Controller,
     ValidationConfig,
@@ -1465,7 +1466,11 @@ def test_rollout_loop_acquires_before_the_group_and_releases_it_on_a_shutdown_ca
         )
         loop = asyncio.create_task(
             controller._rollout_loop(
-                group_buffer=SimpleNamespace(claim_next=claim_next),
+                group_buffer=SimpleNamespace(
+                    claim_next=claim_next,
+                    track_generation=lambda work, task: None,
+                    release_cancelled=AsyncMock(),
+                ),
                 generate_fn=None,
                 release_session_fn=None,
             )
@@ -2049,7 +2054,7 @@ def test_adaptive_buffer_cancel_racing_the_last_rollout_releases_the_slot_once()
 
 
 def _controller_for_rollout_loops(
-    *, run_group_rollouts, cancel_group, events: list
+    *, run_group_rollouts, cancel_group, events: list, acquire_group=None
 ) -> Controller:
     async def release_groups(group_ids: list[int]) -> None:
         events.append(("release_groups", group_ids))
@@ -2060,7 +2065,8 @@ def _controller_for_rollout_loops(
     )
     controller._sampling = None
     controller.generator_router = SimpleNamespace(
-        release_groups=SimpleNamespace(call_one=release_groups)
+        acquire_group=SimpleNamespace(call_one=acquire_group or AsyncMock()),
+        release_groups=SimpleNamespace(call_one=release_groups),
     )
     controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
     controller._rollouter = SimpleNamespace(
@@ -2131,6 +2137,89 @@ def test_rollout_loop_stops_a_group_the_buffer_cancels_on_its_worker() -> None:
     asyncio.run(run())
 
 
+def test_rollout_loop_acquires_first_and_releases_a_group_cancelled_while_waiting() -> None:
+    async def run() -> None:
+        buffer = _adaptive_buffer(
+            num_prompts=1, max_offpolicy_steps=1, generation_capacity=4
+        )
+        events = []
+
+        async def acquire_group(group_id: int, **kwargs) -> None:
+            events.append(("acquire_group", group_id))
+            if group_id == 0:
+                await asyncio.sleep(3600)  # no generator has KV room for g0
+
+        async def run_group_rollouts(*, group_id: int, **kwargs) -> RolloutGroup:
+            events.append(("run_group_rollouts", group_id))
+            return RolloutGroup(group_id=group_id, rollouts=[])
+
+        controller = _controller_for_rollout_loops(
+            run_group_rollouts=run_group_rollouts,
+            cancel_group=AsyncMock(),
+            events=events,
+            acquire_group=acquire_group,
+        )
+        loops = [
+            asyncio.create_task(
+                controller._rollout_loop(
+                    group_buffer=buffer, generate_fn=None, release_session_fn=None
+                )
+            )
+            for _ in range(2)
+        ]
+        await _admit(buffer, 0)
+        await _admit(buffer, 1)
+        # g1 is placed, runs and trains at version 0; g0 still waits for room, so it never ran.
+        assert (await buffer.take_finalized(consuming_policy_version=0)).group_id == 1
+        await buffer.release_active_groups(1, reason="trained")
+        assert ("run_group_rollouts", 0) not in events
+
+        # The batch for version 2 cancels g0 while it waits: it is released, and never runs.
+        taker = asyncio.create_task(buffer.take_finalized(consuming_policy_version=2))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert ("release_groups", [0]) in events
+        assert ("run_group_rollouts", 0) not in events
+
+        await _admit(buffer, 2)
+        assert (await taker).group_id == 2
+        await buffer.close()
+        await asyncio.gather(*loops)
+
+    asyncio.run(run())
+
+
+def test_rollout_loop_ends_the_run_when_acquire_group_fails() -> None:
+    """A failed `acquire_group` (e.g. the router's admission tick stopped) ends the loop, which ends the
+    run: no later group could be placed either. It is not dropped as one failed group."""
+
+    async def run() -> None:
+        buffer = _adaptive_buffer(
+            num_prompts=1, max_offpolicy_steps=1, generation_capacity=4
+        )
+        run_group_rollouts = AsyncMock()
+        controller = _controller_for_rollout_loops(
+            run_group_rollouts=run_group_rollouts,
+            cancel_group=AsyncMock(),
+            events=[],
+            acquire_group=AsyncMock(
+                side_effect=RuntimeError("the admission tick task stopped")
+            ),
+        )
+        loop = asyncio.create_task(
+            controller._rollout_loop(
+                group_buffer=buffer, generate_fn=None, release_session_fn=None
+            )
+        )
+        await _admit(buffer, 0)
+
+        with pytest.raises(_AcquireGroupError):
+            await asyncio.wait_for(loop, timeout=5)
+        run_group_rollouts.assert_not_awaited()
+        await buffer.close()
+
+    asyncio.run(run())
+
 def test_rollout_loop_propagates_a_cancel_the_buffer_did_not_make() -> None:
     async def run() -> None:
         buffer = _adaptive_buffer(
@@ -2195,10 +2284,11 @@ def test_rollout_loop_exits_when_shutdown_lands_with_a_buffer_cancel() -> None:
         assert events == []
         loop.cancel()
 
-        # The loop exits without cancelling g0 on its worker: `Rollouter.close` waits for that call
+        # The loop exits without cancelling g0 on its worker (`Rollouter.close` waits for that call), and
+        # releases g0, so admission frees its KV room for the validation after training.
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(loop, timeout=5)
-        assert events == [("generation_cancelled", 0)]
+        assert events == [("generation_cancelled", 0), ("release_groups", [0])]
         controller._rollouter.cancel_group.assert_not_awaited()
 
         await buffer.close()

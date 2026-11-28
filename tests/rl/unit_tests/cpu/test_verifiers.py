@@ -449,6 +449,7 @@ def _two_turn_trace():
                 nodes=[first_node, second_node],
                 token_ids=[10, 11, 12, 13, 14],
                 logprobs=[0.0, -0.1, 0.0, -0.2, -0.3],
+                trainable=True,
             )
         ],
     )
@@ -1033,6 +1034,8 @@ def test_generation_server_lets_only_validation_requests_filter() -> None:
 
         server = GenerationServer.Config(max_rollout_tokens=40960).build()
         server.set_generate_fn(generate_fn)
+        server.open_group(-1)
+        server.open_group(1)
         await server.start()
         statuses = []
         try:
