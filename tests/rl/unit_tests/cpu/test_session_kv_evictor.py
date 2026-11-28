@@ -1080,8 +1080,8 @@ def test_vllm_kv_cache_capacity_bounds_what_vllm_keeps(manager, scheduler, evict
         for step in range(32):
             for index, request in enumerate(requests):
                 if turn == 0 and step == 0:
-                    # vLLM schedules a group's first calls together, before either's prompt
-                    # is cached: each computes and caches its own copy.
+                    # Scheduled without a prefix lookup: each computes and caches its own
+                    # copy, the most blocks two siblings can hold.
                     _schedule(manager, request, 2 * BLOCK)
                 elif turn == 0 and step == 1:
                     # the prompt's last 8 tokens
