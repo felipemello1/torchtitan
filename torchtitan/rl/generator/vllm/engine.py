@@ -569,7 +569,11 @@ class VLLMEngine(GenerationEngine):
                     arrival_time=request.arrival_time,
                     priority=max(request.group_id, -1),
                 )
-                if self._session_kv_holder is not None:
+                # None for a late request of a released group: nothing holds its KV.
+                if (
+                    self._session_kv_holder is not None
+                    and request.routing_session_id is not None
+                ):
                     self._session_kv_holder.track(
                         internal_request_id,
                         request.routing_session_id,

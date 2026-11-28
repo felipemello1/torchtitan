@@ -612,9 +612,11 @@ class SGLangEngine(GenerationEngine):
                 session_id=request.routing_session_id,
             )
             sglang_requests.append(sglang_request)
-            self._group_sessions.setdefault(request.group_id, set()).add(
-                request.routing_session_id
-            )
+            # None for a late request of a released group: it starts no session.
+            if request.routing_session_id is not None:
+                self._group_sessions.setdefault(request.group_id, set()).add(
+                    request.routing_session_id
+                )
         with self._scheduler.device_module.StreamContext(
             self._scheduler.schedule_stream
         ):

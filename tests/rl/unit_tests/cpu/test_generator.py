@@ -420,7 +420,10 @@ def test_session_kv_holder_tracks_admitted_requests_and_releases_sessions():
     engine._engine.step = lambda: []
 
     assert engine.holds_session_kv
-    engine.add_requests([_engine_request("r0", min_policy_version=6)])
+    # A late request of a released group has no session: the holder doesn't track it.
+    late = _engine_request("r1", min_policy_version=6)
+    late.routing_session_id = None
+    engine.add_requests([_engine_request("r0", min_policy_version=6), late])
     engine.step()
     engine.release_sessions(["group=3/rollout=0"], [3])
 
