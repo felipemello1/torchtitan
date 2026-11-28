@@ -588,6 +588,9 @@ class SGLangEngine(GenerationEngine):
         # Requests that finished outside `step()` (e.g. retracted during a model state
         # dict load), returned by the next `step()`.
         self._finished: list[FinishedRequest] = []
+        # Sessions with a turn aborted for a non-finite logprob, and how many: their later
+        # requests take a new cache salt (see add_requests).
+        self._num_non_finite_aborts: dict[str, int] = {}
         # One rank per attention-DP rank logs `step`'s stats line, as SGLang's logging rank.
         self._logs_stats_line = get_parallel().attn_tp_rank == 0
         self._last_stats_line_time = time.monotonic()
@@ -961,6 +964,13 @@ class SGLangEngine(GenerationEngine):
                 if self._reset_kv_cache_on_model_state_dict_load
                 else str(request.min_policy_version)
             )
+            # A session whose turn was aborted for a non-finite logprob starts over under a
+            # new salt: the cached KV that turn read may be what broke it, and the retry would
+            # read it again. GRPO siblings keep the old salt; one that also reads bad KV in the
+            # shared prompt aborts once, then starts over too.
+            num_aborts = self._num_non_finite_aborts.get(request.routing_session_id, 0)
+            if num_aborts > 0:
+                cache_salt = f"{cache_salt or ''}/non-finite-abort-{num_aborts}"
             sglang_request = TokenizedGenerateReqInput(
                 rid=request.request_id,
                 input_text=None,
@@ -1085,7 +1095,8 @@ class SGLangEngine(GenerationEngine):
         ranks, and return the requests whose results it processed.
 
         A request whose generated tokens include a NaN or -inf logprob is aborted and
-        returned with finish reason "abort" and no tokens (see ``_OutputCollector``).
+        returned with finish reason "abort" and no tokens (see ``_OutputCollector``); its
+        session's later requests read no KV cached before the abort.
         """
         scheduler = self._scheduler
         # As SGLang's own event loops; the model's TP all-reduces take their fast
@@ -1112,6 +1123,14 @@ class SGLangEngine(GenerationEngine):
             scheduler.waiting_queue.join(released)
         finished, self._finished = self._finished, []
         finished.extend(request for request, _ in self._output_collector.take())
+        # Re-salt each session that had a non-finite abort (see add_requests). Releasing its
+        # radix references makes the KV under its old salt evictable now; SGLang reopens the
+        # session at its next request.
+        for session_id in self._output_collector.take_non_finite_session_ids():
+            self._num_non_finite_aborts[session_id] = (
+                self._num_non_finite_aborts.get(session_id, 0) + 1
+            )
+            self._scheduler.tree_cache.release_radix_session(session_id)
 
         if finished:
             # One request carries the forward token counts since the previous carrier,
@@ -1197,6 +1216,7 @@ class SGLangEngine(GenerationEngine):
         # Sorted, not set order: string hashes differ per process, and every TP rank
         # must release in the same order.
         for session_id in sorted(released):
+            self._num_non_finite_aborts.pop(session_id, None)
             self._scheduler.tree_cache.release_radix_session(session_id)
 
     def shutdown(self) -> None:
@@ -1245,6 +1265,8 @@ class _OutputCollector:
         # Requests with a NaN or -inf logprob, and those of them still to abort.
         self._non_finite: set[str] = set()
         self._requests_to_abort: list[str] = []
+        # The sessions of the requests that finished aborted for a non-finite logprob.
+        self._non_finite_session_ids: list[str] = []
         # SGLang's request object, the arrival time and the first wait queue entry
         # time of each admitted request. SGLang restamps its wait queue entry time
         # when it retracts the request.
@@ -1264,10 +1286,11 @@ class _OutputCollector:
             self._receive_tokens(output)
         elif isinstance(output, AbortReq):
             partial = self._partial.pop(output.rid, _PartialRequest())
+            admitted = self._admitted.pop(output.rid, None)
             if output.rid in self._non_finite:
                 self._non_finite.remove(output.rid)
                 partial = _PartialRequest()
-            self._admitted.pop(output.rid, None)
+                self._record_non_finite_session(admitted)
             reason = output.finished_reason or {}
             self._finished.append(
                 (
@@ -1289,6 +1312,19 @@ class _OutputCollector:
         message (None unless SGLang aborted it)."""
         finished, self._finished = self._finished, []
         return finished
+
+    def take_non_finite_session_ids(self) -> list[str]:
+        """Return the sessions of the requests that finished aborted for a non-finite
+        logprob since the last call, in finish order."""
+        session_ids, self._non_finite_session_ids = self._non_finite_session_ids, []
+        return session_ids
+
+    def _record_non_finite_session(
+        self, admitted: tuple[Req, float, float] | None
+    ) -> None:
+        # None: SGLang aborted the request while admitting it. A late request has no session.
+        if admitted is not None and admitted[0].session_id is not None:
+            self._non_finite_session_ids.append(admitted[0].session_id)
 
     def take_requests_to_abort(self) -> list[str]:
         """Return the running requests that got a NaN or -inf logprob since the last call.
@@ -1350,7 +1386,7 @@ class _OutputCollector:
             del self._partial[request_id]
             if request_id in self._non_finite:
                 self._non_finite.remove(request_id)
-                self._admitted.pop(request_id, None)
+                self._record_non_finite_session(self._admitted.pop(request_id, None))
                 self._finished.append(
                     (
                         FinishedRequest(

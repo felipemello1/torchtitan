@@ -35,7 +35,10 @@ Test bitwise parity between the SGLang generator and the TorchTitan trainer.
   8. test_aborts_request_with_non_finite_logprob (TestSGLangBitwiseParityVarlen only):
       A running request whose logprobs turn NaN, or the clamped -inf, is aborted
       early and returns no tokens; the other request of its batch finishes.
-  9. test_a_request_without_a_session_opens_none (TestSGLangBitwiseParityVarlen only):
+  9. test_a_session_retries_a_non_finite_turn_without_its_cached_kv
+      (TestSGLangBitwiseParityVarlen only): after a non-finite abort, the session's retry
+      reads no cached KV, and a sibling of the same prompt keeps reading it.
+  10. test_a_request_without_a_session_opens_none (TestSGLangBitwiseParityVarlen only):
       A request without a session id (a late request of a released group) opens
       no SGLang session.
 
@@ -670,6 +673,67 @@ class TestSGLangBitwiseParityVarlen(SGLangBitwiseParityTestBase):
             self.assertLess(num_tokens_sent[poisoned_id], max_tokens // 2)
         self.assertNotEqual(healthy.finish_reason, "abort")
         self.assertGreater(len(healthy.token_ids), 0)
+
+    def test_a_session_retries_a_non_finite_turn_without_its_cached_kv(self):
+        """Two GRPO siblings send the same prompt; the first one's first output turns NaN.
+        Then each sends the prompt again in its session (a retry):
+
+            turn 0   poisoned: "abort"           clean: finishes
+            turn 1   poisoned: 0 cached tokens   clean: the prompt's KV cached
+        """
+        ns = time.monotonic_ns()
+        session_ids = (f"{ns}/poisoned", f"{ns}/clean")
+        poisoned_id = f"{session_ids[0]}/turn=0"
+
+        def run_turn(turn: int) -> dict[str, FinishedRequest]:
+            requests = []
+            for session_id in session_ids:
+                request = EngineRequest(
+                    request_id=f"{session_id}/turn={turn}",
+                    prompt=Prompt(token_ids=self.prompt_ids[0]),
+                    sampling=SamplingConfig(
+                        temperature=1.0, max_tokens=self.MAX_GEN_TOKENS, stop_token_ids=[]
+                    ),
+                    group_id=0,
+                    routing_session_id=session_id,
+                    arrival_time=time.time(),
+                )
+                request.min_policy_version = self.policy_version
+                requests.append(request)
+            self.assertEqual(self.engine.add_requests(requests), [])
+            finished = {}
+            while self.engine.has_unfinished_requests():
+                for result in self.engine.step():
+                    finished[result.request_id.rsplit("/", 1)[0]] = result
+            return finished
+
+        collector = self.engine._output_collector
+        receive_tokens = collector._receive_tokens
+
+        def poisoning_receive_tokens(output):
+            for i, request_id in enumerate(output.rids):
+                if request_id == poisoned_id:
+                    increment = list(output.output_token_logprobs_val[i])
+                    increment[-1] = float("nan")
+                    output.output_token_logprobs_val[i] = increment
+            receive_tokens(output)
+
+        collector._receive_tokens = poisoning_receive_tokens
+        try:
+            first = run_turn(0)
+        finally:
+            collector._receive_tokens = receive_tokens
+        self.assertEqual(first[session_ids[0]].finish_reason, "abort")
+        self.assertNotEqual(first[session_ids[1]].finish_reason, "abort")
+
+        retry = run_turn(1)
+        poisoned, clean = (retry[session_id] for session_id in session_ids)
+        self.assertNotEqual(poisoned.finish_reason, "abort")
+        self.assertEqual(poisoned.metrics_inputs.num_cached_tokens, 0)
+        self.assertGreater(
+            clean.metrics_inputs.num_cached_tokens, len(self.prompt_ids[0]) // 2
+        )
+        self.engine.release_sessions(list(session_ids), [])
 
     def test_a_request_without_a_session_opens_none(self):
         """The engine loop sends a late request of a released group without a session id.
