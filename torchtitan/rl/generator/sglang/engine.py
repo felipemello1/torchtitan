@@ -444,9 +444,6 @@ class SGLangEngine(GenerationEngine):
                     f"data_parallel_degree={parallelism.data_parallel_degree}"
                 )
 
-            if config.extra_server_args.get("enable_hierarchical_cache"):
-                untested.append("SGLang's hierarchical cache (HiCache, Mooncake)")
-
             if model.first_moe is not None:
                 # Also: SGLangModelWrapper's max_num_tokens_per_step counts one decode
                 # token per running request; a verify step runs k + 1.

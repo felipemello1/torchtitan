@@ -100,6 +100,7 @@ from torchtitan.rl.rollout.types import Prompt
 from torchtitan.tools.utils import activate_cuda_flash_attention_impl
 from torchtitan_recipes.rl.alphabet_sort import (
     rl_grpo_qwen3_0_6b_varlen_batch_invariant,
+    rl_grpo_qwen3_5_9b_varlen,
 )
 from torchtitan_recipes.rl.model_configs import build_rl_model_configs
 from torchtitan_recipes.tests.rl.alphabet_sort import (
@@ -137,6 +138,8 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
     extra_server_args = {}
     # SGLangEngine.Config.kv_cache_dtype.
     kv_cache_dtype = "auto"
+    # SGLangEngine.Config.num_speculative_tokens: MTP drafts per decode step.
+    num_speculative_tokens = 0
     BATCH_SIZE = 5
     PROMPT_LENGTH = 150
     MAX_GEN_TOKENS = 50
@@ -182,6 +185,7 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
             cuda_graph=cls.cuda_graph,
             extra_server_args=cls.extra_server_args,
             kv_cache_dtype=cls.kv_cache_dtype,
+            num_speculative_tokens=cls.num_speculative_tokens,
         ).build(
             model=config.generator.model,
             parallelism=config.generator.parallelism,
@@ -1096,6 +1100,97 @@ class TestSGLangFp8KVCacheGDNHiCache(TestSGLangBitwiseParityGDNHiCache):
             f"max {abs_diff.max().item():.2e}"
         )
         self.assertLess(abs_diff.mean().item(), self.MAX_MEAN_ABS_DIFF, name)
+
+
+MTP_MODEL_ENV = "TORCHTITAN_QWEN3_5_0_8B_HF_PATH"
+
+
+def _qwen3_5_0_8b_tp1_config() -> Controller.Config:
+    """Qwen3.5-0.8B's checkpoint (``TORCHTITAN_QWEN3_5_0_8B_HF_PATH``), whose mtp.* weights
+    the drafts use, at TP 1 on both sides, outside batch-invariant mode."""
+    config = rl_grpo_qwen3_5_9b_varlen()
+    trainer_parallelism = ParallelismConfig(data_parallel_shard_degree=1)
+    generator_parallelism = InferenceParallelismConfig()
+    trainer_model, generator_model = build_rl_model_configs(
+        build_qwen3_5_model_config,
+        "0.8B",
+        seq_len=4096,
+        attn_backend="varlen",
+        trainer_parallelism=trainer_parallelism,
+        generator_parallelism=generator_parallelism,
+    )
+    config.hf_assets_path = os.environ[MTP_MODEL_ENV]
+    config.trainer = dataclasses.replace(
+        config.trainer, model=trainer_model, parallelism=trainer_parallelism
+    )
+    config.generator = dataclasses.replace(
+        config.generator, model=generator_model, parallelism=generator_parallelism
+    )
+    return config
+
+
+@unittest.skipUnless(MTP_MODEL_ENV in os.environ, f"set {MTP_MODEL_ENV}")
+class TestSGLangMTPFp8KVCacheGDNHiCache(TestSGLangFp8KVCacheGDNHiCache):
+    """``TestSGLangFp8KVCacheGDNHiCache`` with 3 MTP drafts per decode step, on
+    Qwen3.5-0.8B's checkpoint: HiCache backs up the drafter's KV with the model's
+    (SGLang's packed MTP host pool), and a host load-back resumes the drafts.
+
+    Drafts change the decode kernels (SGLang's verify kernels), so logprobs match the
+    trainer's within a tolerance, as in test_sglang_mtp.py.
+    """
+
+    config_fn = staticmethod(_qwen3_5_0_8b_tp1_config)
+    num_speculative_tokens = 3
+    # The checkpoint's weights on both sides.
+    sync_weights_from_trainer = False
+    # SGLang splits hicache_size between the host KV and state pools by their GPU pools'
+    # bytes, and a node whose state finds no host slot is not backed up at all. Both GPU
+    # pools are cut, so 8 GB gives ~370 host state slots (2 with SGLang's own sizes).
+    extra_server_args = {
+        **TestSGLangFp8KVCacheGDNHiCache.extra_server_args,
+        "max_mamba_cache_size": 32,
+        "max_total_tokens": 8192,
+    }
+    # fp8 KV on this checkpoint: most sequences give ~5e-4, one of 5 up to 0.077, with
+    # drafts on or off.
+    MAX_MEAN_ABS_DIFF = 0.15
+    # Measured 0.145 with drafts, 0.143 without: the low-probability entries round apart.
+    MAX_MEAN_ABS_TOPK_DIFF = 0.3
+
+    def test_runs_on_unified_memory(self):
+        self.skipTest("with drafts, the engine runs SGLang's separate state pool")
+
+    def test_trainer_vs_sglang_topk_logprobs(self):
+        """One top-k row per generated token; the top-k logprobs match the trainer's
+        within MAX_MEAN_ABS_TOPK_DIFF."""
+        results = self._generate(
+            self.prompt_ids, num_topk_logprobs=self.NUM_TOPK_LOGPROBS
+        )
+        sequences = [
+            prompt + result.token_ids
+            for prompt, result in zip(self.prompt_ids, results, strict=True)
+        ]
+        trainer_topk = self._trainer_topk_logprobs(
+            sequences,
+            prompt_lengths=[len(prompt) for prompt in self.prompt_ids],
+            topk_token_ids=[result.topk_token_ids for result in results],
+        )
+        if dist.get_rank() == 0:
+            for i, (result, expected) in enumerate(zip(results, trainer_topk)):
+                self.assertEqual(
+                    result.topk_token_ids.shape,
+                    (len(result.token_ids), self.NUM_TOPK_LOGPROBS),
+                )
+                abs_diff = (
+                    expected.float().cpu() - torch.from_numpy(result.topk_logprobs)
+                ).abs()
+                print(
+                    f"  seq {i}: trainer prefill vs SGLang decode top-k: mean |diff| "
+                    f"{abs_diff.mean().item():.2e}, max {abs_diff.max().item():.2e}"
+                )
+                self.assertLess(
+                    abs_diff.mean().item(), self.MAX_MEAN_ABS_TOPK_DIFF, f"seq {i}"
+                )
 
 
 def _debug_model_config(
