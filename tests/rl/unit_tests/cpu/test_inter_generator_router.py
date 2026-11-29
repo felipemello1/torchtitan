@@ -88,22 +88,42 @@ def _router(actors, *, strategy=None, hot_swap=False) -> InterGeneratorRouter:
 
 
 def _reserve(router, request_id: str, **kwargs):
-    """`reserve` from a test outside an event loop."""
-    return asyncio.run(router.reserve(request_id, **kwargs))
+    """`reserve` from a test outside an event loop; return the reserved generator's handle."""
+    index = asyncio.run(router.reserve(request_id, **kwargs))
+    return router.rank0_generators()[index]
 
 
 async def _route_in_loop(router, *, session_id: str | None = None) -> str:
     """Route one generate call that finishes at once; return its generator's name."""
-    handle = await router.reserve(
+    index = await router.reserve(
         "probe", routing_session_id=session_id, group_id=0, num_prompt_tokens=0
     )
     router.release_reservation("probe", num_reply_tokens=0)
-    return handle.name
+    return router.rank0_generators()[index].name
 
 
 def _route(router, *, session_id: str | None = None) -> str:
     """`_route_in_loop` from a test outside an event loop."""
     return asyncio.run(_route_in_loop(router, session_id=session_id))
+
+
+def test_reserve_replies_with_an_index_so_calls_ship_no_actor_handle():
+    """A call gets an index into the `rank0_generators()` list its caller keeps: a reply that carried a
+    handle would build a new handle in the caller on every call (see `reserve`)."""
+    actors = [_Actor("gen0"), _Actor("gen1")]
+    router = _router(actors)
+
+    indices = [
+        asyncio.run(
+            router.reserve(
+                f"r{i}", routing_session_id=None, group_id=0, num_prompt_tokens=1
+            )
+        )
+        for i in range(2)
+    ]
+
+    assert [type(index) for index in indices] == [int, int]
+    assert [router.rank0_generators()[index] for index in indices] == actors
 
 
 def test_least_loaded_routes_to_lowest_reserved_load():
@@ -587,10 +607,10 @@ def test_admission_routes_calls_to_the_placed_generator():
         # Every call goes to its group's generator, even while it drains.
         router._generators[1].draining = True
         for request_id in ("r0", "r1"):
-            handle = await router.reserve(
+            index = await router.reserve(
                 request_id, routing_session_id="1/0", group_id=1, num_prompt_tokens=100
             )
-            assert handle.name == "gen1"
+            assert router.rank0_generators()[index].name == "gen1"
         assert [h.reserved_load for h in router._generators] == [0, 2]
         router.release_reservation("r0", num_reply_tokens=50)
         router.release_reservation("r1", num_reply_tokens=50)
@@ -707,7 +727,8 @@ def test_a_paused_sessions_call_waits_until_the_session_resumes():
         await router.release_session("g0/s0", group_id=0)
         await router.release_session("g0/s1", group_id=0)
 
-        assert (await asyncio.wait_for(call, timeout=5)).name == "gen0"
+        index = await asyncio.wait_for(call, timeout=5)
+        assert router.rank0_generators()[index].name == "gen0"
         await router.close_generators()
 
     asyncio.run(run())

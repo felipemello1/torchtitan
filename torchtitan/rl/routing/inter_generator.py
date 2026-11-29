@@ -55,6 +55,9 @@ class _GeneratorHandle(RoutingCandidate):
     """Rank-0 handle of the same generator. Used for calls that only rank 0 needs
     to run."""
 
+    index: int
+    """Position in the router's generator list; `reserve` returns it."""
+
     reserved_load: int = 0
     """Number of in-flight generate calls reserved on this generator."""
 
@@ -71,9 +74,9 @@ class InterGeneratorRouter(Configurable):
 
     Look-aside routing:
         The router never sees a generate call's payload. ``reserve`` picks a
-        generator, adds one unit of load to it and returns its rank-0 handle; the
-        caller sends the generate call there directly, then calls
-        ``release_reservation``.
+        generator, adds one unit of load to it and returns its index in
+        ``rank0_generators()``, which the caller fetched once; the caller sends the
+        generate call to that handle directly, then calls ``release_reservation``.
 
     Singleton:
         Routing decisions read and write mutable states such as
@@ -159,8 +162,10 @@ class InterGeneratorRouter(Configurable):
     ):
         self._config = config
         self._generators = [
-            _GeneratorHandle(actor=generator.all_ranks, rank0_actor=generator.rank0)
-            for generator in generators
+            _GeneratorHandle(
+                actor=generator.all_ranks, rank0_actor=generator.rank0, index=index
+            )
+            for index, generator in enumerate(generators)
         ]
         if not self._generators:
             raise ValueError("InterGeneratorRouter requires at least one generator")
@@ -187,11 +192,15 @@ class InterGeneratorRouter(Configurable):
         routing_session_id: str | None,
         group_id: int,
         num_prompt_tokens: int,
-    ) -> Any:
+    ) -> int:
         """Pick a generator for one generate call, reserve one load unit on it, and
-        return its rank-0 handle. With ``admission``, it is the call's group's generator, after
-        its session resumes if admission paused it. A caller cancelled while this waits sends
-        ``cancel_reserve``."""
+        return its index in `rank0_generators()`. With ``admission``, it is the call's group's
+        generator, after its session resumes if admission paused it. A caller cancelled while
+        this waits sends ``cancel_reserve``.
+
+        It returns an index because a reply that carries an actor handle builds a new handle in
+        the caller on every call: torchmonarch 0.8.0 leaked ~84 KiB for each, 0.9.0.dev20261128
+        still grows ~17 KiB for each over 1,000 calls."""
         assert (
             request_id not in self._reservations
         ), f"request_id {request_id!r} already has a reservation"
@@ -229,9 +238,12 @@ class InterGeneratorRouter(Configurable):
         # have room. `admission` places groups by KV room.
         h.reserved_load += 1
         self._reservations[request_id] = h
-        # Returning the handle keeps callers simple. If router CPU becomes a bottleneck,
-        #   return the generator index and have callers keep the handle list.
-        return h.rank0_actor
+        return h.index
+
+    def rank0_generators(self) -> list[Any]:
+        """Return each generator's rank-0 handle, in the order of `reserve`'s indices. Callers
+        fetch it once and keep it."""
+        return [h.rank0_actor for h in self._generators]
 
     async def _wait_until_resumed(
         self, request_id: str, *, session_id: str, group_id: int
