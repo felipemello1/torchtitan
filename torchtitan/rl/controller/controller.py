@@ -887,10 +887,9 @@ class Controller(Configurable):
                     routing_session_id=routing_session_id,
                     sampling_config=sampling_config,
                 )
-                if completion is not None:
-                    completion.metrics.append(
-                        m.Metric("generator/reserve_wait_ms", m.Mean(reserve_wait_ms))
-                    )
+                completion.metrics.append(
+                    m.Metric("generator/reserve_wait_ms", m.Mean(reserve_wait_ms))
+                )
                 return completion
             finally:
                 generator_router.release_reservation.broadcast(
