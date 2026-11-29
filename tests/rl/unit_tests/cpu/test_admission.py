@@ -318,6 +318,31 @@ def test_pause_drains_to_90_percent_then_resumes_the_longest_paused_up_to_95():
     )
 
 
+def test_a_session_paused_earlier_resumes_once_newer_ones_drain_to_90_percent():
+    admission = _admission(_token_capacity())
+    _idle_sessions(admission, _OVER)
+    _rebalance(admission, 0.0)  # g0/s19 and s20 paused, 9,139
+
+    # g0/s0 grows by 900: 10,039 > 10,000. Pausing s18, s17, s16 drains to 8,620 <= 9,000, so
+    # s19, paused longest, fits back under 95%: 8,620 + 471 = 9,091. s20 doesn't (9,561).
+    _call_again(admission, ["g0/s0"], num_tokens=1_390)
+    _rebalance(admission, 1.0)
+
+    assert admission.charged_kv_fractions() == [pytest.approx(0.9091)]
+    assert (
+        admission.start_call(
+            "next19", session_id="g0/s19", group_id=0, num_prompt_tokens=1
+        )
+        == 0
+    )
+    assert (
+        admission.start_call(
+            "next16", session_id="g0/s16", group_id=0, num_prompt_tokens=1
+        )
+        is None
+    )
+
+
 def test_a_state_pool_over_its_slots_pauses_while_kv_has_room():
     # 40 state slots, 2 per idle session: 21 idle sessions take 42 (105%), and 210 of 10,000 KV
     # tokens.

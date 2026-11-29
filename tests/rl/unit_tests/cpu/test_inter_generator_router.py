@@ -776,15 +776,40 @@ def test_cancel_reserve_after_the_resume_leaves_no_reservation():
     asyncio.run(run())
 
 
-def test_releasing_a_paused_session_fails_its_waiting_call():
+@pytest.mark.parametrize("release", ["session", "group"])
+def test_releasing_a_paused_session_fails_its_waiting_call(release: str):
     async def run() -> None:
         router = await _router_over_its_kv_cache()
         call = await _parked_call(router)
 
-        await router.release_groups([0])
+        if release == "session":
+            await router.release_session("g0/s20", group_id=0)
+        else:
+            await router.release_groups([0])
 
         with pytest.raises(RuntimeError, match="released while call 'next' waited"):
-            await call
+            await asyncio.wait_for(call, timeout=5)
+        assert router._parked_calls == {}
+        await router.close_generators()
+
+    asyncio.run(run())
+
+
+def test_cancel_reserve_after_reserve_returned_releases_its_reservation():
+    async def run() -> None:
+        router = await _router_over_its_kv_cache()
+        call = await _parked_call(router)
+        _release_two_sessions(router)
+        router._admission_tick()
+        # `reserve` returned to Monarch, but its caller was cancelled before the reply arrived.
+        await asyncio.wait_for(call, timeout=5)
+
+        router.cancel_reserve("next")
+
+        assert router._reservations == {}
+        assert router._generators[0].reserved_load == 0
+        # Its call is over: admission charges no running call.
+        assert router._admission._calls == {}
         await router.close_generators()
 
     asyncio.run(run())
