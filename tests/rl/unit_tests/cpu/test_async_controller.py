@@ -1405,7 +1405,7 @@ def test_a_shutdown_fails_parked_calls_and_returns() -> None:
         await controller._release_groups_at_shutdown([0])
 
         with pytest.raises(RuntimeError, match="released while call 'next' waited"):
-            await call
+            await asyncio.wait_for(call, timeout=5)
         assert router._parked_calls == {}
         await router.close_generators()
 
