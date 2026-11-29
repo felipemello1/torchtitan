@@ -1175,6 +1175,7 @@ class TestSGLangMTPFp8KVCacheGDNHiCache(TestSGLangFp8KVCacheGDNHiCache):
     # drafts on or off.
     MAX_MEAN_ABS_DIFF = 0.15
     # Measured 0.145 with drafts, 0.143 without: the low-probability entries round apart.
+    # It guards against top-k read from wrong KV: a broken host load-back or draft verify.
     MAX_MEAN_ABS_TOPK_DIFF = 0.3
 
     def test_runs_on_unified_memory(self):
