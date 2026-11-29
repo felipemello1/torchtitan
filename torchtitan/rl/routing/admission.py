@@ -60,9 +60,10 @@ class KVRoomAdmission(Configurable):
     sessions. A rollout that opens more (Verifiers' sub-agents, retried attempts) makes the
     group look further along, so its siblings that have not called are under-charged.
 
-    The means are over the last 64 training first prompts and replies, 0 before any. `place`
-    puts a group on a generator without paused sessions that has no placed group, or, once a
-    first prompt was seen, where
+    The means are over the last 64 training first prompts and replies, 0 before any; until a
+    training session calls, over validation's first prompts. `place` puts a group on a
+    generator without paused sessions that has no placed group, or, once a first prompt was
+    seen, where
 
         charged blocks + the group's  <= 95% x num_blocks
         charged states + the group's  <= 95% x num_state_slots    (states in a pool of their own)
@@ -99,6 +100,9 @@ class KVRoomAdmission(Configurable):
         # (group id, session id) of each running or parked call, by request id.
         self._calls: dict[str, tuple[int, str]] = {}
         self._first_prompts: deque[int] = deque(maxlen=_NUM_RECENT_CALLS)
+        # Used only until a training session calls, so a validation that runs first (at step 0)
+        # still fills generators past one group each.
+        self._validation_first_prompts: deque[int] = deque(maxlen=_NUM_RECENT_CALLS)
         self._replies: deque[int] = deque(maxlen=_NUM_RECENT_CALLS)
         self._placements = itertools.count()
         # The `now` of the last `rebalance`: pause and idle times count from it.
@@ -116,7 +120,8 @@ class KVRoomAdmission(Configurable):
     ) -> int | None:
         """Place a new group on a generator it fits (see the class docstring); return that
         generator's index, or None."""
-        num_new_session_tokens = _mean(self._first_prompts) + _mean(self._replies)
+        first_prompts = self._first_prompts or self._validation_first_prompts
+        num_new_session_tokens = _mean(first_prompts) + _mean(self._replies)
         num_groups = [0] * len(self._capacities)
         num_validation_sessions = [0] * len(self._capacities)
         has_paused = [False] * len(self._capacities)
@@ -145,7 +150,7 @@ class KVRoomAdmission(Configurable):
             fraction = _fraction(capacity, charge + group_charge)
             # Before any first prompt, a group that has not called charges 0 blocks.
             fits = num_groups[index] == 0 or (
-                bool(self._first_prompts) and fraction <= _ADMIT_FRACTION
+                bool(first_prompts) and fraction <= _ADMIT_FRACTION
             )
             key = (
                 (num_validation_sessions[index], fraction)
@@ -212,8 +217,12 @@ class KVRoomAdmission(Configurable):
 
         if session is None:
             group.num_started += 1
-            if not group.validation:
-                self._first_prompts.append(num_prompt_tokens)
+            first_prompts = (
+                self._validation_first_prompts
+                if group.validation
+                else self._first_prompts
+            )
+            first_prompts.append(num_prompt_tokens)
             self._session_groups[session_id] = group_id
             session = group.sessions[session_id] = _Session()
         session.num_tokens = num_prompt_tokens
@@ -599,7 +608,8 @@ class KVRoomAdmission(Configurable):
     def _charges(self) -> list[_Charge]:
         """Each generator's unpaused sessions' blocks and GDN states, those that have not called
         included."""
-        num_new_session_tokens = _mean(self._first_prompts) + _mean(self._replies)
+        first_prompts = self._first_prompts or self._validation_first_prompts
+        num_new_session_tokens = _mean(first_prompts) + _mean(self._replies)
         charges = [_Charge() for _ in self._capacities]
         for group in self._groups.values():
             capacity = self._capacities[group.generator]

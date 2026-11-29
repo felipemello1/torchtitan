@@ -159,10 +159,33 @@ def test_validation_first_prompts_stay_out_of_the_mean():
     admission = _admission(_capacity(), _capacity())
     admission.place(-1, num_sessions=1, validation=True)
     admission.start_call("v0", session_id="-1/0", group_id=-1, num_prompt_tokens=900)
-    # No training first prompt yet: generator 0 holds a group, so a training group takes 1.
+    # Validation's 900-token first prompt sizes the new group: it fits only on generator 1.
     assert admission.place(0, num_sessions=1, validation=False) == 1
     admission.start_call("r0", session_id="0/0", group_id=0, num_prompt_tokens=100)
     assert list(admission._first_prompts) == [100]
+
+
+def test_validation_first_prompts_count_until_a_training_session_calls():
+    # A step-0 validation runs before any training call: its first prompts size new groups.
+    admission = _admission(_token_capacity(10_000))
+    for group_id in (-1, -2):
+        assert admission.place(group_id, num_sessions=2, validation=True) == 0
+        for i in range(2):
+            admission.start_call(
+                f"{group_id}/r{i}",
+                session_id=f"{group_id}/s{i}",
+                group_id=group_id,
+                num_prompt_tokens=1_000,
+            )
+    # 4 running sessions of 1,000 tokens, and a group of 2 charged the mean 1,000 each.
+    assert admission.place(-3, num_sessions=2, validation=True) == 0
+    assert _charged_blocks(admission) == 6_000
+
+    # Once a training session calls, its first prompt alone sets the mean: 4,000 running, then
+    # group -3 (2 x 100) and group 0 (100 running, 100 not called).
+    assert admission.place(0, num_sessions=2, validation=False) == 0
+    admission.start_call("t0", session_id="0/s0", group_id=0, num_prompt_tokens=100)
+    assert _charged_blocks(admission) == 4_400
 
 
 def test_validation_goes_to_the_fewest_validation_sessions():
