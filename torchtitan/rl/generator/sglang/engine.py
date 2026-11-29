@@ -1413,7 +1413,8 @@ class _OutputCollector:
         self._admitted: dict[str, tuple[Req, float, float]] = {}
         # A next turn reuses its session's last turn rounded down to this many tokens.
         self._snapshot_interval = snapshot_interval
-        # Each open session's last finished turn (prompt + reply): its length and hash.
+        # Each open session's last finished turn (prompt + reply): the length a next turn can
+        # reuse (`_count_prompt`), and the hash of those tokens.
         self._last_turns: dict[str, tuple[int, int]] = {}
         self.counts = _RequestCounts()
 
@@ -1624,12 +1625,13 @@ class _OutputCollector:
         """Add a finished request's prompt tokens to `counts`, and keep its turn for its
         session's next turn.
 
-        Its reusable history is its session's last turn, prompt + reply less the last reply
-        token (whose KV was never computed), rounded down to the snapshot interval, if its
-        prompt starts with that turn. Example, interval 64:
+        Its reusable history is the part of its session's last turn a cache can keep: prompt +
+        reply less the last reply token (whose KV was never computed), rounded down to the
+        snapshot interval. It counts if this prompt starts with that part. Example, interval 64:
 
-            last turn   prompt 1,000 + reply 200 -> 1,199 tokens of KV -> 1,152 reusable
-            this turn   prompt 1,700 that starts with them, 1,100 cached -> 52 computed
+            last turn   prompt 1,000 + reply 200 -> 1,199 tokens of KV -> the first 1,152
+            this turn   prompt 1,700 that starts with those 1,152 (the reply's last tokens may
+                        differ), 1,100 cached -> 52 computed
         """
         prompt = req.origin_input_ids
         num_cached_tokens = metrics_inputs.num_cached_tokens or 0
@@ -1643,22 +1645,24 @@ class _OutputCollector:
 
         last_turn = self._last_turns.get(req.session_id)
         if last_turn is not None:
-            num_turn_tokens, turn_hash = last_turn
+            num_reusable_tokens, reusable_hash = last_turn
             if (
-                len(prompt) >= num_turn_tokens
-                and hash(tuple(prompt[:num_turn_tokens])) == turn_hash
+                len(prompt) >= num_reusable_tokens
+                and hash(tuple(prompt[:num_reusable_tokens])) == reusable_hash
             ):
-                num_reusable_tokens = (
-                    (num_turn_tokens - 1)
-                    // self._snapshot_interval
-                    * self._snapshot_interval
-                )
                 counts.num_reusable_tokens += num_reusable_tokens
                 counts.num_computed_reusable_tokens += max(
                     num_reusable_tokens - num_cached_tokens, 0
                 )
+
         turn = (*prompt, *reply_token_ids)
-        self._last_turns[req.session_id] = (len(turn), hash(turn))
+        num_reusable_tokens = (
+            (len(turn) - 1) // self._snapshot_interval * self._snapshot_interval
+        )
+        self._last_turns[req.session_id] = (
+            num_reusable_tokens,
+            hash(turn[:num_reusable_tokens]),
+        )
 
 
 @dataclass(slots=True)

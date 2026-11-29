@@ -658,9 +658,10 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
         self.engine.release_sessions([*idle_ids, "runs", "turn"], [])
 
     def test_a_turn_after_an_eviction_reports_its_computed_reusable_history(self):
-        """Two sessions of one turn, 1,000 prompt + 64 reply tokens, then their next turns:
+        """Three sessions of one turn, 1,000 prompt + 64 reply tokens, then their next turns:
 
         kept      next turn at once                       1,024 reusable, 0 computed
+        changed   ... with the reply's last token changed  1,024 reusable, 0 computed
         evicted   a 3,910-token request evicts it first   1,024 reusable, all computed
         """
         finished: dict[str, FinishedRequest] = {}
@@ -673,9 +674,13 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
 
         def next_turn(session_id: str, request: EngineRequest, reply: FinishedRequest):
             next_request = self._request(f"{session_id}/1", 100, group_id=1)
+            reply_token_ids = reply.token_ids
+            if session_id == "changed":
+                # As a renderer that writes its own stop token after a reply cut by length.
+                reply_token_ids = reply_token_ids[:-1] + [reply_token_ids[-1] + 1]
             next_request.prompt = Prompt(
                 token_ids=request.prompt.token_ids
-                + reply.token_ids
+                + reply_token_ids
                 + next_request.prompt.token_ids
             )
             next_request.routing_session_id = session_id
@@ -687,7 +692,7 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
             return logs.output[-1]
 
         logged_counts()
-        for session_id in ("kept", "evicted"):
+        for session_id in ("kept", "changed", "evicted"):
             request = self._request(f"{session_id}/0", 1000, group_id=1)
             request.routing_session_id = session_id
             reply = run(request)
@@ -707,13 +712,13 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
             cached = turn.metrics_inputs.num_cached_tokens
             print(f"  {session_id}: {cached} cached; {line}")
             self.assertIn("reusable history: 1024 tokens", line)
-            if session_id == "kept":
+            if session_id in ("kept", "changed"):
                 self.assertGreaterEqual(cached, 1024)
                 self.assertIn("0.00% computed", line)
             else:
                 self.assertLess(cached, 1024)
                 self.assertIn(f"{100 * (1024 - cached) / 1024:.2f}% computed", line)
-        self.engine.release_sessions(["kept", "evicted"], [])
+        self.engine.release_sessions(["kept", "changed", "evicted"], [])
 
     def test_a_non_finite_abort_logs_its_prompt_split(self):
         # The session's second turn reads its first from the cache, then its first token

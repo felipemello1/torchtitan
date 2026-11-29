@@ -223,7 +223,7 @@ The engine logs, every 10 s and at each training step, the share of the sessions
 reusable history that SGLang prefilled again. A turn's reusable history is its
 session's last turn (prompt and reply, without the reply's last token, which has
 no KV yet), rounded down to the 64-token state snapshots of linear attention
-models, when the new prompt starts with it.
+models, when the new prompt starts with that part.
 
 Linear attention models keep every GDN or KDA state SGLang caches, unless
 `extra_server_args` sets `mamba_max_states_per_path`, SGLang's soft cap on the
