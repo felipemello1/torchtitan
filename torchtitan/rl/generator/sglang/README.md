@@ -67,7 +67,7 @@ scripts/install_rl_env.sh --sglang
 | Dense softmax attention, varlen backend (Qwen3, Llama 3) | Supported |
 | Tensor parallelism | Supported; outside batch-invariant mode, the model's TP all-reduces run on SGLang's attention-TP all-reduce (custom all-reduce) instead of NCCL |
 | CUDA graphs (decode and prefill), overlap scheduling, chunked prefill | Supported |
-| Priority scheduling by rollout group | Supported. As vLLM's priority policy, a waiting request never retracts a running one, and a new request waits while admitting it would leave fewer than `SGLangEngine.Config.watermark` (0.1) of the KV tokens free |
+| Priority scheduling by rollout group | Supported. As vLLM's priority policy, a waiting request never retracts a running one, and a new request waits while another runs and admitting it would leave fewer than `SGLangEngine.Config.watermark` of the KV tokens free |
 | Prompt KV reuse within a rollout group | Supported; linear attention (GDN, KDA) reuses the state at the prompt's last 64-token boundary; see below |
 | Model state dict loads (`cpu_prefetch`, `gpu_fetch`) | Supported |
 | Policy-version prefix cache isolation | Supported (`cache_salt`) |
