@@ -715,7 +715,7 @@ class SGLangEngine(GenerationEngine):
             mamba_track_interval=64,
             # As vLLM's priority policy: only a running request that can't grow preempts,
             # lowest priority first. SGLang's default lets a waiting request of a much older
-            # group retract running ones, which the watermark's refusals would trigger.
+            # group retract running ones once its running cap is full.
             disable_priority_preemption=True,
             retraction_policy="priority",
             disable_cuda_graph=self.config.cuda_graph == "none",
