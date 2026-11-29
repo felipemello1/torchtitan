@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import tempfile
 from collections.abc import Callable, Iterable
@@ -701,9 +702,14 @@ class VLLMEngine(GenerationEngine):
                                                        running: vLLM's state blocks per
                                                        request, plus that one
             other (sliding window, chunked local)      raises
+
+        The blocks are the pool minus the room vLLM keeps free (null block, watermark, one
+        step's prefill per group): 120 blocks, watermark 12, 32-token steps of 16-token blocks
+        over 4 groups -> 120 - 1 - 12 - 4 x 2 = 99.
         """
         # Private: see the vllm#69786 TODO in `_has_unfinished_local_requests`.
-        kv_cache_config = self._engine.engine_core.engine_core.scheduler.kv_cache_config
+        scheduler = self._engine.engine_core.engine_core.scheduler
+        kv_cache_config = scheduler.kv_cache_config
         attention_block_sizes, blocks_per_state, num_running_states = [], 0, 0
         for kv_cache_group in kv_cache_config.kv_cache_groups:
             spec = kv_cache_group.kv_cache_spec
@@ -724,9 +730,17 @@ class VLLMEngine(GenerationEngine):
                     f"(layers {kv_cache_group.layer_names}); it counts full attention and "
                     "align-mode Mamba"
                 )
+        # Admission leaves out vLLM's watermark and one step's prefill per KV cache group: the
+        # room vLLM needs free to admit a new turn.
+        num_free_floor_blocks = scheduler.kv_cache_manager.watermark_blocks + sum(
+            math.ceil(
+                scheduler.max_num_scheduled_tokens / group.kv_cache_spec.block_size
+            )
+            for group in kv_cache_config.kv_cache_groups
+        )
         return KVCacheCapacity(
             # Block 0 is vLLM's null block.
-            num_blocks=kv_cache_config.num_blocks - 1,
+            num_blocks=kv_cache_config.num_blocks - 1 - num_free_floor_blocks,
             attention_block_sizes=tuple(attention_block_sizes),
             blocks_per_state=blocks_per_state,
             num_idle_states=1 if blocks_per_state else 0,

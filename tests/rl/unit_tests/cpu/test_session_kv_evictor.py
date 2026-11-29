@@ -47,7 +47,9 @@ def manager(request) -> KVCacheManager:
     )
 
 
-def _hybrid_manager(num_mamba_groups: int, *, use_eagle: bool) -> KVCacheManager:
+def _hybrid_manager(
+    num_mamba_groups: int, *, use_eagle: bool, watermark: float = 0.0
+) -> KVCacheManager:
     """1 attention group and `num_mamba_groups` align-mode Mamba groups, 16-token blocks;
     `use_eagle` drops the last block of each attention hit, as vLLM does with MTP drafts."""
     init_none_hash(sha256)
@@ -77,6 +79,7 @@ def _hybrid_manager(num_mamba_groups: int, *, use_eagle: bool) -> KVCacheManager
         hash_block_size=BLOCK,
         enable_caching=True,
         use_eagle=use_eagle,
+        watermark=watermark,
     )
 
 
@@ -1041,9 +1044,11 @@ def test_with_mtp_drafts_a_state_in_use_at_the_turns_last_sweep_goes_once_free()
 
 
 def _vllm_engine(kv_cache_config: KVCacheConfig, scheduler=None) -> VLLMEngine:
-    """A `VLLMEngine` with only what `kv_cache_capacity` reads: DP size and the KV cache config."""
+    """A `VLLMEngine` with only what `kv_cache_capacity` reads: DP size, the KV cache config,
+    and the scheduler's step size (two 16-token blocks)."""
     scheduler = scheduler or SimpleNamespace()
     scheduler.kv_cache_config = kv_cache_config
+    scheduler.max_num_scheduled_tokens = 2 * BLOCK
     engine = VLLMEngine.__new__(VLLMEngine)
     engine._engine = SimpleNamespace(
         vllm_config=SimpleNamespace(
@@ -1058,7 +1063,8 @@ def test_vllm_kv_cache_capacity_bounds_what_vllm_keeps(manager, scheduler, evict
     # Two rollouts of one group share a 40-token prompt, prefilled in one chunk; 3 turns.
     capacity = _vllm_engine(manager.kv_cache_config, scheduler).kv_cache_capacity()
     assert capacity == KVCacheCapacity(
-        num_blocks=119,
+        # 120 blocks, less the null block and a 2-block step per KV cache group.
+        num_blocks=111,
         attention_block_sizes=(BLOCK,),
         blocks_per_state=3,
         num_idle_states=1,
@@ -1110,6 +1116,16 @@ def test_vllm_kv_cache_capacity_bounds_what_vllm_keeps(manager, scheduler, evict
             + list(range(2000 + 50 * turn, 2010 + 50 * turn))
             for request in requests
         ]
+
+
+def test_vllm_kv_cache_capacity_leaves_out_the_watermark_and_a_step():
+    manager = _hybrid_manager(3, use_eagle=False, watermark=0.1)
+    scheduler = SimpleNamespace(kv_cache_manager=manager, requests={})
+
+    capacity = _vllm_engine(manager.kv_cache_config, scheduler).kv_cache_capacity()
+
+    # 120 blocks - the null block - 12 (watermark 0.1) - 4 groups x a 2-block step.
+    assert capacity.num_blocks == 99
 
 
 def test_vllm_kv_cache_capacity_raises_for_a_sliding_window_kv_cache_group():
