@@ -280,6 +280,13 @@ prefixes in host memory too: a cached turn whose prefix was loaded back matched
 the trainer's prefill bitwise. HiCache pays off when recomputing a prefix costs
 more than copying its KV: for Qwen3-0.6B, recompute is faster.
 
+For GDN models with states in a pool of their own (with MTP drafts), SGLang
+splits `hicache_size` between the host KV pool and the host state pool by their
+GPU pools' bytes. A prefix whose state finds no free host slot is not backed up
+at all, KV included. Qwen3.5-27B on one GB300, `hicache_size=86`: 1.36M host KV
+tokens and 251 host state slots, next to 3.28M KV tokens and 541 state slots on
+the GPU.
+
 KDA models raise with HiCache for now (#6015). TODO: with HiCache's `write_through`
 policy (SGLang's default), one run in 18 of the KDA parity class mismatched the
 trainer (max logprob delta 3.1e-2); not root-caused.
@@ -395,8 +402,12 @@ which emits 1 to 4 tokens.
   one pool, so KV can also use the memory that no state uses.
 - Running requests: SGLang keeps at most (state slots) / 5 of them, with or
   without drafts (Qwen3.5-27B as above, 256 asked: 98 kept with drafts, 110
-  without). Without drafts it only warns. With drafts the engine raises, so ask
-  for fewer, with headroom: the cap moves with free GPU memory.
+  without). The engine warns ("SGLang runs at most 98 requests at once, fewer
+  than max_num_seqs=256") and runs what SGLang keeps; the other requests wait in
+  SGLang's queue. The cap moves with free GPU memory.
+- HiCache: the host pool also keeps the draft layer's KV (SGLang's packed MTP
+  host pool). A session's turn loaded back from host memory gives the same
+  tokens and logprobs as one cached on the GPU (Qwen3.5-0.8B, fp8, seeded).
 - With `DebugConfig(seed=...)`, the same seed gives the same tokens; they differ
   from the tokens without drafts.
 - Speed: Qwen3.5-27B on one GB300, 54 multi-turn agent sessions of 27K-60K
@@ -404,8 +415,8 @@ which emits 1 to 4 tokens.
 - Raises when the `Config` is made: more than 5 drafts, `enable_mixed_chunk`
   (its mixed steps would decode running requests from stale GDN states), and
   `speculative_*` keys in `extra_server_args`.
-- Raises at engine build: TP > 1, DP > 1, SGLang's hierarchical cache, MoE or
-  KDA layers, a model without GDN layers, batch-invariant mode, and a checkpoint
+- Raises at engine build: TP > 1, DP > 1, MoE or KDA layers, a model without
+  GDN layers, batch-invariant mode, and a checkpoint
   without `mtp.*` weights or of another architecture than SGLang's Qwen3.5 MTP
   draft takes.
 

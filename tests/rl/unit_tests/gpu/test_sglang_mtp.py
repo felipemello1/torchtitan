@@ -377,8 +377,9 @@ class TestSGLangMTP(unittest.TestCase):
 )
 class TestSGLangMTPSmallPool(unittest.TestCase):
     """The engine's admission rules with drafts, on a KV pool a few requests fill: the
-    watermark (SGLangEngine.Config.watermark), the preemption switches, and the capacity
-    admission reads. Builds only the engine.
+    watermark (SGLangEngine.Config.watermark), the preemption switches, the capacity
+    admission reads, and a GDN state cache that runs fewer requests than max_num_seqs.
+    Builds only the engine.
 
     The pool is just above max_context_length (4,096 tokens), so one request can fill 90%
     of it. Each test drives its own requests and leaves nothing running.
@@ -386,7 +387,9 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
 
     MAX_TOTAL_TOKENS = 4400
     MAX_NUM_BATCHED_TOKENS = 2048
-    MAX_NUM_SEQS = 4
+    MAX_NUM_SEQS = 8
+    # SGLang sets aside 5 GDN state slots per running request, so it runs at most 4.
+    NUM_STATE_SLOTS = 20
     MAX_TOKENS = 64
 
     @classmethod
@@ -414,6 +417,7 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
             num_speculative_tokens=NUM_SPECULATIVE_TOKENS,
             extra_server_args={
                 "max_total_tokens": cls.MAX_TOTAL_TOKENS,
+                "max_mamba_cache_size": cls.NUM_STATE_SLOTS,
                 "mamba_max_states_per_path": 2,
             },
         ).build(
@@ -549,11 +553,12 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
         self.assertEqual(len(finished["turn"].token_ids), self.MAX_TOKENS)
 
     def test_an_older_groups_turn_retracts_no_running_request(self):
-        # The 4 running requests fill SGLang's running cap (MAX_NUM_SEQS). Group 1 is 49 ids
-        # older than group 50: SGLang's default preemption would retract a running request
-        # for it. Only a request that leaves makes room.
+        # The 4 running requests fill SGLang's running cap. Group 1 is 49 ids older than
+        # group 50: SGLang's default preemption would retract a running request for it.
+        # Only a request that leaves makes room.
+        num_running = self.scheduler.max_running_requests
         finished, turn_admitted_at, first_finish_at = self._turn_while_requests_run(
-            num_running=self.MAX_NUM_SEQS,
+            num_running=num_running,
             num_running_prompt_tokens=700,
             running_group_id=50,
             num_turn_prompt_tokens=100,
@@ -562,7 +567,41 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
         self.assertGreaterEqual(turn_admitted_at, first_finish_at)
         self.assertEqual(
             [result.metrics_inputs.num_preemptions for result in finished.values()],
-            [0] * (self.MAX_NUM_SEQS + 1),
+            [0] * (num_running + 1),
+        )
+
+    def test_requests_above_sglangs_running_cap_wait_in_its_queue(self):
+        # The build asked for 8 running requests and SGLang keeps 4: the engine warns.
+        num_kept = self.scheduler.max_running_requests
+        self.assertEqual(num_kept, self.NUM_STATE_SLOTS // 5)
+        with self.assertLogs(type(self.engine).__module__, level="WARNING") as logs:
+            self.engine._check_speculative_state_pool(self.MAX_NUM_SEQS)
+        self.assertIn(
+            f"SGLang runs at most {num_kept} requests at once, fewer than "
+            f"max_num_seqs={self.MAX_NUM_SEQS}",
+            logs.output[0],
+        )
+
+        # All 8 finish: 4 run at once, the others wait in SGLang's queue.
+        request_ids = [f"request{i}" for i in range(self.MAX_NUM_SEQS)]
+        requests = [
+            self._request(request_id, 200, group_id=1) for request_id in request_ids
+        ]
+        self.assertEqual(self.engine.add_requests(requests), [])
+        finished: dict[str, FinishedRequest] = {}
+        max_running, max_waiting = 0, 0
+        while self.engine.has_unfinished_requests():
+            self._step(finished)
+            max_running = max(max_running, len(self._running()))
+            max_waiting = max(max_waiting, len(self._waiting()))
+        self.engine.release_sessions(request_ids, [])
+        print(f"  at most {max_running} running, {max_waiting} waiting")
+
+        self.assertEqual(max_running, num_kept)
+        self.assertGreater(max_waiting, 0)
+        self.assertEqual(
+            [len(finished[request_id].token_ids) for request_id in request_ids],
+            [self.MAX_TOKENS] * self.MAX_NUM_SEQS,
         )
 
     def test_nothing_running_admits_a_turn_over_the_watermark(self):

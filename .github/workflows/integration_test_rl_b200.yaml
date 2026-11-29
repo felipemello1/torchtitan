@@ -150,6 +150,9 @@ jobs:
               "tests/rl/unit_tests/gpu/test_sglang_mtp.py::${test_class}" -v \
               || failed_classes+=("$test_class")
           done
+          torchrun --nproc-per-node=1 -m pytest \
+            tests/rl/unit_tests/gpu/test_sglang_bitwise_parity.py::TestSGLangMTPFp8KVCacheGDNHiCache -v \
+            || failed_classes+=(MTPFp8KVCacheGDNHiCache)
           if (( ${#failed_classes[@]} )); then
             echo "Failed SGLang test classes: ${failed_classes[*]}"
             exit 1

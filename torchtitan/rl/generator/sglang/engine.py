@@ -465,9 +465,6 @@ class SGLangEngine(GenerationEngine):
                     f"data_parallel_degree={parallelism.data_parallel_degree}"
                 )
 
-            if config.extra_server_args.get("enable_hierarchical_cache"):
-                untested.append("SGLang's hierarchical cache (HiCache, Mooncake)")
-
             if model.first_moe is not None:
                 # Also: SGLangModelWrapper's max_num_tokens_per_step counts one decode
                 # token per running request; a verify step runs k + 1.
@@ -823,10 +820,11 @@ class SGLangEngine(GenerationEngine):
         return ServerArgs(**server_kwargs)
 
     def _check_speculative_state_pool(self, max_num_seqs: int) -> None:
-        """Raise if SGLang built the GDN state pool for verify steps other than as asked.
+        """Check the GDN state pool SGLang built for verify steps:
 
-        ReplaySSM rings missing     SGLang dropped enable_linear_replayssm_spec
-        running requests < asked    SGLang's state cache cut max_running_requests
+        ReplaySSM rings missing     raise: SGLang dropped enable_linear_replayssm_spec
+        running requests < asked    warn: SGLang's state cache cut max_running_requests, and
+                                    requests above its cap wait in its queue
         """
         model_runner = self._scheduler.tp_worker.model_runner
         state_pool = model_runner.attn_backend.linear_attn_backend.state_pool
@@ -836,8 +834,7 @@ class SGLangEngine(GenerationEngine):
                 "(enable_linear_replayssm_spec); see _patch_replayssm_gate"
             )
 
-        # Logged at every start: the cap moves with free GPU memory, so a recipe picks
-        # max_num_seqs below it.
+        # Logged at every start: the cap moves with free GPU memory.
         num_state_slots = get_schedule().max_mamba_cache_size
         # TODO: SGLang has no public field for the slots it sets aside per running request
         #   (its base 3 plus tracking slots), so this calls its private sizing method.
@@ -856,14 +853,15 @@ class SGLangEngine(GenerationEngine):
 
         num_running_requests = self._scheduler.max_running_requests
         if num_running_requests < max_num_seqs:
-            raise ValueError(
-                f"SGLang keeps {num_running_requests} running requests, fewer than "
-                f"max_num_seqs={max_num_seqs}: its GDN state cache holds a "
-                "few state slots per running request (see its 'capped by the mamba "
-                "state cache' warning), with or without drafts. Ask for fewer, with "
-                "headroom, since the cap moves with free GPU memory: set "
-                "generator.max_num_seqs, fewer rollouts in flight per generator, or a "
-                "higher gpu_memory_limit"
+            logger.warning(
+                "SGLang runs at most %d requests at once, fewer than max_num_seqs=%d: its GDN "
+                "state cache holds %d state slots, %d per running request. Requests above %d "
+                "wait in SGLang's queue.",
+                num_running_requests,
+                max_num_seqs,
+                num_state_slots,
+                state_slots_per_request,
+                num_running_requests,
             )
 
     def _init_event_loop(self) -> None:
