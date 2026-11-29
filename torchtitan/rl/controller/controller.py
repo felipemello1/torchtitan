@@ -697,19 +697,17 @@ class Controller(Configurable):
 
         @property
         def max_num_seqs_per_generator_dp_rank(self) -> int:
-            """``generator.max_num_seqs`` when set. Else 2x each generator DP rank's even share of
-            the concurrent training rollouts (`num_concurrent_rollout_groups` x G), rounded up to a
-            power of two, clamped to [token budget / 64, token budget]. The token budget is
-            ``generator.max_num_batched_tokens``, or 2048 when unset.
+            """2x each generator DP rank's even share of the concurrent training rollouts
+            (`num_concurrent_rollout_groups` x G), rounded up to a power of two, clamped to
+            [token budget / 64, token budget]. The token budget is ``generator.max_num_batched_tokens``,
+            or 2048 when unset.
 
             Example (token budget unset):
                 1536 concurrent rollouts, 8 generator DP ranks -> 2 x 192 = 384 -> 512
                 64 concurrent rollouts, 3 generator DP ranks   -> 2 x 22 = 44   -> 64
                 16 concurrent rollouts, 2 generator DP ranks   -> 2 x 8 = 16    -> 32
             """
-            if self.generator.max_num_seqs is not None:
-                return self.generator.max_num_seqs
-
+            # TODO: add a generator.max_num_seqs override when a recipe needs a smaller value.
             num_generator_dp_ranks = (
                 self.num_generators * self.generator.parallelism.data_parallel_degree
             )
