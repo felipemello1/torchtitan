@@ -314,9 +314,13 @@ class KVRoomAdmission(Configurable):
                     session.idle_since = now
                 sessions_by_generator[group.generator].append((group, session))
 
+        # Each generator's pass changes only its own sessions, so the others' charges stay valid.
+        charges = self._charges()
         resumed_calls: list[str] = []
         for generator, sessions in enumerate(sessions_by_generator):
-            charge = self._pause(generator, sessions, groups_waiting=groups_waiting)
+            charge = self._pause(
+                generator, sessions, charges[generator], groups_waiting=groups_waiting
+            )
             resumed_calls += self._resume(generator, sessions, charge)
         return resumed_calls
 
@@ -324,13 +328,13 @@ class KVRoomAdmission(Configurable):
         self,
         generator: int,
         sessions: list[tuple[_PlacedGroup, _Session]],
+        charge: _Charge,
         *,
         groups_waiting: bool,
     ) -> _Charge:
         """Pause sessions while either pool is over _PAUSE_FRACTION, and reclaim hung ones while
-        work waits; return the generator's charge after."""
+        work waits; return the generator's `charge` after."""
         capacity = self._capacities[generator]
-        charge = self._charges()[generator]
 
         # Running sessions picked earlier leave the charge when their call returns.
         leaving = _Charge()
