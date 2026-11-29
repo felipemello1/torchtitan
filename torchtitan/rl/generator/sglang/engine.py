@@ -924,8 +924,8 @@ class SGLangEngine(GenerationEngine):
 
         # SGLang's soft cap on the states per prefix-tree path (-1: none) skips forks and states
         # a call holds (MambaComponent._evict_excess_path_states). So even at 1 an idle session
-        # keeps 3: its last state, the one its last call held, and its group prompt's (a fork, or
-        # held by a sibling's call), which the group shares but each session is charged.
+        # keeps up to 3: its last state, the one its last call held, and its group prompt's (a
+        # fork, or held by a sibling's call).
         states_per_path = self._scheduler.server_args.mamba_max_states_per_path
         if states_per_path == -1:
             raise ValueError(
@@ -933,6 +933,10 @@ class SGLangEngine(GenerationEngine):
                 "keeps, but extra_server_args sets mamba_max_states_per_path=-1, which keeps "
                 "every state: leave it unset (the engine caps it at 1) or set a cap"
             )
+
+        # TODO: each session is charged its group prompt's state, so a group of G idle sessions
+        #   holds at most 2G + 1 states but is charged 3G (15 slots too many for a group of 16).
+        #   A per-group charge in KVRoomAdmission removes that; it changes the admission API.
         num_idle_states = max(states_per_path, 3)
 
         # A running request takes a live slot and its tracking slots, and its session's cached
