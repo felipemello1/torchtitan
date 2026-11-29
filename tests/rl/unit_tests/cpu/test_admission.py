@@ -29,6 +29,19 @@ def _charged_blocks(admission: KVRoomAdmission, generator: int = 0) -> int:
     return admission._charges()[generator].num_blocks
 
 
+def test_a_generator_with_no_kv_blocks_to_fill_raises():
+    # The engine keeps its whole pool free (its watermark and one step): nothing to place on.
+    empty = KVCacheCapacity(
+        num_blocks=0,
+        attention_block_sizes=(1,),
+        blocks_per_state=0,
+        num_idle_states=0,
+        num_running_states=0,
+    )
+    with pytest.raises(ValueError, match="generator 1 has no KV blocks"):
+        _admission(_capacity(), empty)
+
+
 def test_before_any_first_prompt_each_generator_takes_one_group():
     admission = _admission(_capacity(), _capacity())
 
