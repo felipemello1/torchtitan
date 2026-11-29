@@ -589,6 +589,12 @@ class SGLangEngine(GenerationEngine):
             generator_name=generator_name,
             logs_aborts=get_parallel().attn_tp_rank == 0,
             enable_hierarchical_cache=self._scheduler.enable_hierarchical_cache,
+            # A linear attention model's next turn resumes from the last state snapshot.
+            snapshot_interval=(
+                1
+                if self._scheduler.token_to_kv_pool_allocator.state_slots is None
+                else self._scheduler.server_args.mamba_track_interval
+            ),
         )
         self._scheduler.output_streamer.send_to_detokenizer = self._output_collector
         self._scheduler.ipc_channels = dataclasses.replace(
@@ -607,6 +613,10 @@ class SGLangEngine(GenerationEngine):
         # One rank per attention-DP rank logs `step`'s stats line, as SGLang's logging rank.
         self._logs_stats_line = get_parallel().attn_tp_rank == 0
         self._last_stats_line_time = time.monotonic()
+        self._generator_name = generator_name
+        # The collector's counts at the last stats line and at the last `log_stats`.
+        self._counts_at_stats_line = _RequestCounts()
+        self._counts_at_log_stats = _RequestCounts()
         # The sessions of each rollout group with a request admitted, for
         # `release_sessions`.
         self._group_sessions: dict[int, set[str]] = {}
@@ -1201,26 +1211,78 @@ class SGLangEngine(GenerationEngine):
 
     def _log_stats_line(self) -> None:
         """Log the numbers of SGLang's "Decode batch" line (hidden: the engine runs SGLang at
-        log level "warning"), plus the requests held for a shared prompt and the cached tokens:
+        log level "warning"), plus the requests held for a shared prompt, the cached tokens,
+        the finished requests' counts since the last line (`_RequestCounts`), and with HiCache
+        each host pool's use:
 
             SGLang engine: #running-req: 34, #queue-req: 2, #held-req: 5, #full token:
             2652000, full token usage: 0.81, mamba num: 244, mamba usage: 0.40, #cached
-            token: 310000, gen throughput (token/s): 1234.50
+            token: 310000, gen throughput (token/s): 1234.50, reusable history: 812000
+            tokens, 0.42% computed, host-loaded: 1.10% of 905000 prompt tokens,
+            retractions: 0, host kv: 1200000 / 1361418, host mamba: 200 / 251
         """
         scheduler = self._scheduler
         pool_stats = scheduler.pool_stats_observer.get_pool_stats()
         num_held_requests = sum(
             len(followers) for _, followers in self._awaiting_prefill.values()
         )
+        counts = self._output_collector.counts
+        window = counts.since(self._counts_at_stats_line)
+        self._counts_at_stats_line = dataclasses.replace(counts)
+        host_pools = ""
+        if scheduler.enable_hierarchical_cache:
+            host_pools = "".join(
+                f", host {entry.name.value}: "
+                f"{entry.host_pool.size - entry.host_pool.available_size()} / "
+                f"{entry.host_pool.size}"
+                for entry in scheduler.tree_cache.host_pool_group.entries
+            )
         logger.info(
             "SGLang engine: #running-req: %d, #queue-req: %d, #held-req: %d, %s, "
-            "#cached token: %d, gen throughput (token/s): %.2f",
+            "#cached token: %d, gen throughput (token/s): %.2f, reusable history: %d "
+            "tokens, %.2f%% computed, host-loaded: %.2f%% of %d prompt tokens, "
+            "retractions: %d%s",
             len(scheduler.running_batch.reqs),
             len(scheduler.waiting_queue),
             num_held_requests,
             ", ".join(pool_stats.get_decode_usage_msg_parts()),
             pool_stats.full_evictable_size,
             scheduler.metrics_reporter.last_gen_throughput,
+            window.num_reusable_tokens,
+            _percent(window.num_computed_reusable_tokens, window.num_reusable_tokens),
+            _percent(window.num_host_loaded_tokens, window.num_prompt_tokens),
+            window.num_prompt_tokens,
+            window.num_retractions,
+            host_pools,
+        )
+
+    def log_stats(self, step: int) -> None:
+        """Log the counts since the previous step (`_RequestCounts`, this rank's requests), for
+        the run's monitor:
+
+            generator_3 at step 12: 1 requests aborted for a non-finite logprob since the last
+            step (5 in total), 37 sessions released, reusable history: 8765432 tokens, 0.42%
+            computed, host-loaded: 1.10% of 9876543 prompt tokens, retractions: 0
+        """
+        # Called on the actor's thread while the engine loop steps: a copy taken mid-update
+        # is off by one request.
+        counts = self._output_collector.counts
+        window = counts.since(self._counts_at_log_stats)
+        self._counts_at_log_stats = dataclasses.replace(counts)
+        logger.info(
+            "%s at step %d: %d requests aborted for a non-finite logprob since the last step "
+            "(%d in total), %d sessions released, reusable history: %d tokens, %.2f%% "
+            "computed, host-loaded: %.2f%% of %d prompt tokens, retractions: %d",
+            self._generator_name,
+            step,
+            window.num_non_finite_aborts,
+            counts.num_non_finite_aborts,
+            window.num_released_sessions,
+            window.num_reusable_tokens,
+            _percent(window.num_computed_reusable_tokens, window.num_reusable_tokens),
+            _percent(window.num_host_loaded_tokens, window.num_prompt_tokens),
+            window.num_prompt_tokens,
+            window.num_retractions,
         )
 
     def load_model_state_dict(
@@ -1267,6 +1329,7 @@ class SGLangEngine(GenerationEngine):
         for session_id in sorted(released):
             self._num_non_finite_aborts.pop(session_id, None)
             self._scheduler.tree_cache.release_radix_session(session_id)
+        self._output_collector.release_sessions(released)
 
     def shutdown(self) -> None:
         """Nothing to release: the scheduler runs in this process, which the actor
@@ -1330,7 +1393,12 @@ class _OutputCollector:
     """
 
     def __init__(
-        self, *, generator_name: str, logs_aborts: bool, enable_hierarchical_cache: bool
+        self,
+        *,
+        generator_name: str,
+        logs_aborts: bool,
+        enable_hierarchical_cache: bool,
+        snapshot_interval: int,
     ) -> None:
         self._generator_name = generator_name
         # Whether this rank logs each abort (attention TP rank 0; TP ranks abort alike).
@@ -1349,6 +1417,11 @@ class _OutputCollector:
         # time of each admitted request. SGLang restamps its wait queue entry time
         # when it retracts the request.
         self._admitted: dict[str, tuple[Req, float, float]] = {}
+        # A next turn reuses its session's last turn rounded down to this many tokens.
+        self._snapshot_interval = snapshot_interval
+        # Each open session's last finished turn (prompt + reply): its length and hash.
+        self._last_turns: dict[str, tuple[int, int]] = {}
+        self.counts = _RequestCounts()
 
     def admit(self, req: Req, arrival_time: float) -> None:
         """Record an admitted request, for its metrics inputs when it finishes."""
@@ -1397,9 +1470,16 @@ class _OutputCollector:
         session_ids, self._non_finite_session_ids = self._non_finite_session_ids, []
         return session_ids
 
+    def release_sessions(self, session_ids: Iterable[str]) -> None:
+        """Forget released sessions' last turns, and count the sessions that had one."""
+        for session_id in session_ids:
+            if self._last_turns.pop(session_id, None) is not None:
+                self.counts.num_released_sessions += 1
+
     def _record_non_finite_session(
         self, admitted: tuple[Req, float, float] | None
     ) -> None:
+        self.counts.num_non_finite_aborts += 1
         # None: SGLang aborted the request while admitting it. A late request has no session.
         if admitted is not None and admitted[0].session_id is not None:
             self._non_finite_session_ids.append(admitted[0].session_id)
@@ -1452,10 +1532,19 @@ class _OutputCollector:
             ):
                 self._non_finite.add(request_id)
                 if self._logs_aborts:
+                    admitted = self._admitted.get(request_id)
+                    prompt_tokens = "unknown"
+                    if admitted is not None:
+                        req = admitted[0]
+                        num_host = req.cached_tokens_host + req.cached_tokens_storage
+                        prompt_tokens = (
+                            f"device-cached {req.cached_tokens - num_host}, host-loaded "
+                            f"{num_host}, computed {len(req.origin_input_ids) - req.cached_tokens}"
+                        )
                     logger.warning(
                         f"{self._generator_name}: aborting request {request_id} after "
                         f"{len(partial.token_ids)} generated tokens: a logprob is not finite "
-                        "(NaN or -inf)"
+                        f"(NaN or -inf). Prompt tokens: {prompt_tokens}"
                     )
                 if reason is None:
                     self._requests_to_abort.append(request_id)
@@ -1513,6 +1602,9 @@ class _OutputCollector:
                     "host", 0
                 ) + cached_tokens_details.get("storage", 0)
 
+            if reason["type"] != "abort":
+                self._count_prompt(req, token_ids, metrics_inputs)
+
             finished = FinishedRequest(
                 request_id=request_id,
                 token_ids=token_ids,
@@ -1528,6 +1620,84 @@ class _OutputCollector:
                 else None
             )
             self._finished.append((finished, abort_message))
+
+    def _count_prompt(
+        self,
+        req: Req,
+        reply_token_ids: list[int],
+        metrics_inputs: RequestMetricsInputs,
+    ) -> None:
+        """Add a finished request's prompt tokens to `counts`, and keep its turn for its
+        session's next turn.
+
+        Its reusable history is its session's last turn, prompt + reply less the last reply
+        token (whose KV was never computed), rounded down to the snapshot interval, if its
+        prompt starts with that turn. Example, interval 64:
+
+            last turn   prompt 1,000 + reply 200 -> 1,199 tokens of KV -> 1,152 reusable
+            this turn   prompt 1,700 that starts with them, 1,100 cached -> 52 computed
+        """
+        prompt = req.origin_input_ids
+        num_cached_tokens = metrics_inputs.num_cached_tokens or 0
+        counts = self.counts
+        counts.num_prompt_tokens += len(prompt)
+        counts.num_host_loaded_tokens += metrics_inputs.num_external_cached_tokens or 0
+        counts.num_retractions += metrics_inputs.num_preemptions
+        # A late request of a released group has no session.
+        if req.session_id is None:
+            return
+
+        last_turn = self._last_turns.get(req.session_id)
+        if last_turn is not None:
+            num_turn_tokens, turn_hash = last_turn
+            if (
+                len(prompt) >= num_turn_tokens
+                and hash(tuple(prompt[:num_turn_tokens])) == turn_hash
+            ):
+                num_reusable_tokens = (
+                    (num_turn_tokens - 1)
+                    // self._snapshot_interval
+                    * self._snapshot_interval
+                )
+                counts.num_reusable_tokens += num_reusable_tokens
+                counts.num_computed_reusable_tokens += max(
+                    num_reusable_tokens - num_cached_tokens, 0
+                )
+        turn = (*prompt, *reply_token_ids)
+        self._last_turns[req.session_id] = (len(turn), hash(turn))
+
+
+@dataclass(slots=True)
+class _RequestCounts:
+    """Finished requests' prompt tokens and other counts, since the engine started.
+
+    Reusable history is what a session's next turn could read from its last turn
+    (`_OutputCollector._count_prompt`); "computed" is the part of it SGLang prefilled again.
+    """
+
+    num_prompt_tokens: int = 0
+    # Of the prompt tokens, those loaded from host memory or storage.
+    num_host_loaded_tokens: int = 0
+    num_reusable_tokens: int = 0
+    num_computed_reusable_tokens: int = 0
+    # Times SGLang sent the finished requests back to its waiting queue mid-decode.
+    num_retractions: int = 0
+    num_non_finite_aborts: int = 0
+    # Released sessions with a finished turn.
+    num_released_sessions: int = 0
+
+    def since(self, earlier: _RequestCounts) -> _RequestCounts:
+        """The counts after `earlier`, a copy of these taken before."""
+        return _RequestCounts(
+            **{
+                count.name: getattr(self, count.name) - getattr(earlier, count.name)
+                for count in dataclasses.fields(self)
+            }
+        )
+
+
+def _percent(part: int, whole: int) -> float:
+    return 100 * part / whole if whole else 0.0
 
 
 @dataclass(slots=True)

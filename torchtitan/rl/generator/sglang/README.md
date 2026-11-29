@@ -219,6 +219,12 @@ releases the session or its group. Eviction takes unreferenced KV first and
 referenced KV only when nothing else is left, so the next turn usually reuses
 the whole history; no request ever waits for a held session.
 
+The engine logs, every 10 s and at each training step, the share of the sessions'
+reusable history that SGLang prefilled again. A turn's reusable history is its
+session's last turn (prompt and reply, without the reply's last token, which has
+no KV yet), rounded down to the 64-token state snapshots of linear attention
+models, when the new prompt starts with it.
+
 Linear attention models keep every GDN or KDA state SGLang caches, unless
 `extra_server_args` sets `mamba_max_states_per_path`, SGLang's soft cap on the
 states cached per prefix-tree path (it never evicts a path's tail, a fork or a

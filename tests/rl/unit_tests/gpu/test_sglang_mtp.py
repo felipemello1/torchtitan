@@ -37,6 +37,7 @@ environment (torchtitan/rl/generator/sglang/README.md):
 import dataclasses
 import math
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -379,7 +380,8 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
     """The engine's admission rules with drafts, on a KV pool a few requests fill: the
     watermark (SGLangEngine.Config.watermark), the preemption switches, the capacity
     admission reads, and a GDN state cache that runs fewer requests than max_num_seqs.
-    Builds only the engine.
+    Also what the engine logs about a session's turns: its reusable history, and the
+    prompt split of an abort. Builds only the engine.
 
     The pool is just above max_context_length (4,096 tokens), so one request can fill 90%
     of it. Each test drives its own requests and leaves nothing running.
@@ -654,3 +656,111 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
         while self.engine.has_unfinished_requests():
             self._step(finished)
         self.engine.release_sessions([*idle_ids, "runs", "turn"], [])
+
+    def test_a_turn_after_an_eviction_reports_its_computed_reusable_history(self):
+        """Two sessions of one turn, 1,000 prompt + 64 reply tokens, then their next turns:
+
+        kept      next turn at once                       1,024 reusable, 0 computed
+        evicted   a 3,910-token request evicts it first   1,024 reusable, all computed
+        """
+        finished: dict[str, FinishedRequest] = {}
+
+        def run(request: EngineRequest) -> FinishedRequest:
+            self.assertEqual(self.engine.add_requests([request]), [])
+            while self.engine.has_unfinished_requests():
+                self._step(finished)
+            return finished[request.request_id]
+
+        def next_turn(session_id: str, request: EngineRequest, reply: FinishedRequest):
+            next_request = self._request(f"{session_id}/1", 100, group_id=1)
+            next_request.prompt = Prompt(
+                token_ids=request.prompt.token_ids
+                + reply.token_ids
+                + next_request.prompt.token_ids
+            )
+            next_request.routing_session_id = session_id
+            return run(next_request)
+
+        def logged_counts() -> str:
+            with self.assertLogs(type(self.engine).__module__, level="INFO") as logs:
+                self.engine.log_stats(step=1)
+            return logs.output[-1]
+
+        logged_counts()
+        for session_id in ("kept", "evicted"):
+            request = self._request(f"{session_id}/0", 1000, group_id=1)
+            request.routing_session_id = session_id
+            reply = run(request)
+            self.assertEqual(len(reply.token_ids), self.MAX_TOKENS)
+            if session_id == "evicted":
+                run(
+                    self._request(
+                        "filler",
+                        self.pool_tokens - self.watermark_tokens - 50,
+                        group_id=1,
+                    )
+                )
+                self.engine.release_sessions(["filler"], [])
+            logged_counts()
+            turn = next_turn(session_id, request, reply)
+            line = logged_counts()
+            cached = turn.metrics_inputs.num_cached_tokens
+            print(f"  {session_id}: {cached} cached; {line}")
+            self.assertIn("reusable history: 1024 tokens", line)
+            if session_id == "kept":
+                self.assertGreaterEqual(cached, 1024)
+                self.assertIn("0.00% computed", line)
+            else:
+                self.assertLess(cached, 1024)
+                self.assertIn(f"{100 * (1024 - cached) / 1024:.2f}% computed", line)
+        self.engine.release_sessions(["kept", "evicted"], [])
+
+    def test_a_non_finite_abort_logs_its_prompt_split(self):
+        # The session's second turn reads its first from the cache, then its first token
+        # increment turns NaN.
+        finished: dict[str, FinishedRequest] = {}
+        request = self._request("poisoned/0", 1000, group_id=1)
+        request.routing_session_id = "poisoned"
+        self.assertEqual(self.engine.add_requests([request]), [])
+        while self.engine.has_unfinished_requests():
+            self._step(finished)
+
+        turn = self._request("poisoned/1", 100, group_id=1)
+        turn.prompt = Prompt(
+            token_ids=request.prompt.token_ids
+            + finished[request.request_id].token_ids
+            + turn.prompt.token_ids
+        )
+        turn.routing_session_id = "poisoned"
+        collector = self.engine._output_collector
+        receive_tokens = collector._receive_tokens
+
+        def poisoning_receive_tokens(output):
+            for i, request_id in enumerate(output.rids):
+                if request_id == turn.request_id:
+                    increment = list(output.output_token_logprobs_val[i])
+                    increment[-1] = float("nan")
+                    output.output_token_logprobs_val[i] = increment
+            receive_tokens(output)
+
+        collector._receive_tokens = poisoning_receive_tokens
+        try:
+            with self.assertLogs(type(self.engine).__module__, level="WARNING") as logs:
+                self.assertEqual(self.engine.add_requests([turn]), [])
+                while self.engine.has_unfinished_requests():
+                    self._step(finished)
+        finally:
+            collector._receive_tokens = receive_tokens
+        self.engine.release_sessions(["poisoned"], [])
+        line = next(output for output in logs.output if "Prompt tokens" in output)
+        print(f"  {line}")
+
+        self.assertEqual(finished[turn.request_id].finish_reason, "abort")
+        num_prompt_tokens = len(turn.prompt.token_ids)
+        match = re.search(
+            r"Prompt tokens: device-cached (\d+), host-loaded 0, computed (\d+)",
+            line,
+        )
+        num_cached, num_computed = int(match[1]), int(match[2])
+        self.assertGreaterEqual(num_cached, 1024)
+        self.assertEqual(num_cached + num_computed, num_prompt_tokens)
