@@ -285,6 +285,10 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
         """SGLang's logprobs of its sampled tokens equal the trainer's, bitwise."""
         self._assert_bitwise_equal(name, trainer_logprobs, sglang_logprobs)
 
+    def _assert_trainer_topk_logprobs_match(self, name, trainer_topk, sglang_topk):
+        """SGLang's top-k logprobs equal the trainer's, bitwise."""
+        self._assert_bitwise_equal(name, trainer_topk, sglang_topk)
+
     def _trainer_logprobs(self, token_ids):
         """``compute_trainer_prefill_logprobs`` of the trainer model."""
         self._before_trainer_forward(
@@ -343,7 +347,7 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
                     result.topk_token_ids.shape,
                     (len(result.token_ids), self.NUM_TOPK_LOGPROBS),
                 )
-                self._assert_bitwise_equal(
+                self._assert_trainer_topk_logprobs_match(
                     f"seq {i}: trainer prefill vs SGLang decode top-k",
                     expected,
                     result.topk_logprobs,
@@ -1073,6 +1077,8 @@ class TestSGLangFp8KVCacheGDNHiCache(TestSGLangBitwiseParityGDNHiCache):
     # The bound on the mean |trainer - SGLang| logprob of a sequence's sampled tokens; fp8
     # gives about 2e-3 on this model.
     MAX_MEAN_ABS_DIFF = 0.01
+    # The same bound on a sequence's top-k logprobs; fp8 gives about 2e-3 there too.
+    MAX_MEAN_ABS_TOPK_DIFF = 0.01
 
     def test_runs_on_fp8_kv_pool(self):
         model_runner = self.engine._scheduler.tp_worker.model_runner
@@ -1087,6 +1093,18 @@ class TestSGLangFp8KVCacheGDNHiCache(TestSGLangBitwiseParityGDNHiCache):
         )
 
     def _assert_trainer_logprobs_match(self, name, trainer_logprobs, sglang_logprobs):
+        self._assert_mean_abs_diff_below(
+            name, trainer_logprobs, sglang_logprobs, bound=self.MAX_MEAN_ABS_DIFF
+        )
+
+    def _assert_trainer_topk_logprobs_match(self, name, trainer_topk, sglang_topk):
+        self._assert_mean_abs_diff_below(
+            name, trainer_topk, sglang_topk, bound=self.MAX_MEAN_ABS_TOPK_DIFF
+        )
+
+    def _assert_mean_abs_diff_below(
+        self, name, trainer_logprobs, sglang_logprobs, *, bound
+    ):
         trainer_logprobs = torch.as_tensor(trainer_logprobs, dtype=torch.float32).cpu()
         sglang_logprobs = torch.as_tensor(sglang_logprobs, dtype=torch.float32).cpu()
         self.assertEqual(trainer_logprobs.shape, sglang_logprobs.shape, name)
@@ -1095,7 +1113,7 @@ class TestSGLangFp8KVCacheGDNHiCache(TestSGLangBitwiseParityGDNHiCache):
             f"  {name}: mean |diff| {abs_diff.mean().item():.2e}, "
             f"max {abs_diff.max().item():.2e}"
         )
-        self.assertLess(abs_diff.mean().item(), self.MAX_MEAN_ABS_DIFF, name)
+        self.assertLess(abs_diff.mean().item(), bound, name)
 
 
 def _debug_model_config(
