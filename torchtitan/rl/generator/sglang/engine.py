@@ -905,7 +905,7 @@ class SGLangEngine(GenerationEngine):
             27B on one GB300: 3,278,269 - 327,826 (watermark 0.1) - 16,384 (a prefill chunk)
                               = 2,934,059
         """
-        # 0 or less when the pool is no larger than the free room: admission raises.
+        # 0 or less when the pool is no larger than the free room (`KVRoomAdmission.__init__` raises).
         num_blocks = self._num_kv_cache_tokens - self._num_free_floor_tokens
 
         allocator = self._scheduler.token_to_kv_pool_allocator
