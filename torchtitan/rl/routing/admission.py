@@ -93,6 +93,14 @@ class KVRoomAdmission(Configurable):
         pass
 
     def __init__(self, config: Config, *, capacities: Sequence[KVCacheCapacity]):
+        for index, capacity in enumerate(capacities):
+            if capacity.num_blocks <= 0:
+                raise ValueError(
+                    f"generator {index} has no KV blocks for admission to fill: its pool is no "
+                    "larger than what its engine keeps free (the watermark and one step). Give "
+                    f"the pool more memory, or lower the step's tokens or the watermark: {capacity}"
+                )
+
         self.config = config
         self._capacities = list(capacities)
         self._groups: dict[int, _PlacedGroup] = {}

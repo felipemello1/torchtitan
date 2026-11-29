@@ -905,14 +905,8 @@ class SGLangEngine(GenerationEngine):
             27B on one GB300: 3,278,269 - 327,826 (watermark 0.1) - 16,384 (a prefill chunk)
                               = 2,934,059
         """
+        # 0 or less when the pool is no larger than the free room: admission raises.
         num_blocks = self._num_kv_cache_tokens - self._num_free_floor_tokens
-        if num_blocks <= 0:
-            raise ValueError(
-                f"Admission has no KV tokens to fill: the pool's {self._num_kv_cache_tokens} "
-                f"tokens are no more than the {self._num_free_floor_tokens} the engine keeps "
-                "free (the watermark and one prefill chunk). Give the pool more memory, or "
-                "lower max_num_batched_tokens or the watermark"
-            )
 
         allocator = self._scheduler.token_to_kv_pool_allocator
         if allocator.state_slots is None:
