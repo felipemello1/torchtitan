@@ -36,6 +36,7 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.schedule_policy import PrefillAdder
 from sglang.srt.managers.scheduler import (
     allocate_distinct_stream,
     is_war_barrier_enabled,
@@ -149,6 +150,8 @@ _TORCHTITAN_SERVER_ARGS = frozenset(
         "speculative_use_rejection_sampling",
         "speculative_draft_attention_backend",
         "enable_linear_replayssm_spec",
+        "disable_priority_preemption",
+        "retraction_policy",
     }
 )
 
@@ -213,6 +216,22 @@ class SGLangEngine(GenerationEngine):
         per step. See the README (MTP speculative decoding) for memory, numerics and the
         setups that raise."""
 
+        watermark: float = 0.1
+        """The fraction of KV cache tokens that must stay free after admitting a new request
+        while another runs, as vLLM's ``EngineArgs.watermark``. SGLang counts an idle
+        session's cached KV as free, so the watermark limits running KV only. Admission
+        counts against the pool minus it (``kv_cache_capacity``).
+
+        Example, 10,000 tokens, 500 free, a new request needs 100 (400 free after):
+
+            watermark=0.0    admitted
+            watermark=0.03   admitted (400 >= 300)
+            watermark=0.1    waits (400 < 1,000)
+            no request running: admitted at any watermark
+
+        SGLang reserves room for running requests' replies on top of it.
+        """
+
         extra_server_args: dict[str, Any] = field(default_factory=dict)
         """Additional keyword arguments passed to SGLang's ``ServerArgs``, for options
         without a dedicated field (e.g. SGLang's hierarchical cache). Keys that
@@ -239,6 +258,8 @@ class SGLangEngine(GenerationEngine):
                     "extra_server_args cannot set ServerArgs that TorchTitan controls: "
                     f"{owned_keys}"
                 )
+            if not 0.0 <= self.watermark < 1.0:
+                raise ValueError(f"watermark must be in [0, 1), got {self.watermark}")
             max_speculative_tokens = CONTEXT_LENGTH_MARGIN - 1
             if not 0 <= self.num_speculative_tokens <= max_speculative_tokens:
                 # A verify step reads keys up to k tokens past a request's tokens, and
@@ -615,6 +636,17 @@ class SGLangEngine(GenerationEngine):
         # Read while no request holds memory: the unified pool's size drops while states are
         # allocated. A page is one token (`page_size=1`), so a block is a token.
         self._num_kv_cache_tokens = self._scheduler.token_to_kv_pool_allocator.size
+        watermark_tokens = int(config.watermark * self._num_kv_cache_tokens)
+        adder_class = _watermark_prefill_adder(
+            self._scheduler.get_prefill_adder_class(), watermark_tokens
+        )
+        self._scheduler.get_prefill_adder_class = lambda: adder_class
+        # Admission leaves out the watermark and the most one step can prefill: the room the
+        # engine keeps free to admit a new turn.
+        num_step_tokens = (
+            self._scheduler.chunked_prefill_size or self._scheduler.max_prefill_tokens
+        )
+        self._num_free_floor_tokens = watermark_tokens + num_step_tokens
         self._init_event_loop()
         # Exclude the ~1.5M objects SGLang's modules and the build created from garbage
         # collection, as SGLang's freeze_gc does: each full collection (e.g. the engine
@@ -684,6 +716,11 @@ class SGLangEngine(GenerationEngine):
             # SGLang's default of 256). KDA needs a multiple of 64: its decode
             # snapshots assume an empty replay state.
             mamba_track_interval=64,
+            # As vLLM's priority policy: only a running request that can't grow preempts,
+            # lowest priority first. SGLang's default lets a waiting request of a much older
+            # group retract running ones, which the watermark's refusals would trigger.
+            disable_priority_preemption=True,
+            retraction_policy="priority",
             disable_cuda_graph=self.config.cuda_graph == "none",
             # The wrapper loads its weights when SGLang builds it.
             skip_server_warmup=True,
@@ -852,12 +889,27 @@ class SGLangEngine(GenerationEngine):
         return self._dp_size
 
     def kv_cache_capacity(self) -> KVCacheCapacity:
-        """Return the KV token pool's size, the GDN state pool's slots if it has its own, and
-        what one session takes in them; it reads only sizes the build fixed."""
+        """Return the KV tokens admission may fill, the GDN state pool's slots if it has its
+        own, and what one session takes in them; it reads only sizes the build fixed.
+
+        The tokens are the pool minus the room the engine keeps free:
+
+            27B on one GB300: 3,278,269 - 327,826 (watermark 0.1) - 16,384 (a prefill chunk)
+                              = 2,934,059
+        """
+        num_blocks = self._num_kv_cache_tokens - self._num_free_floor_tokens
+        if num_blocks <= 0:
+            raise ValueError(
+                f"Admission has no KV tokens to fill: the pool's {self._num_kv_cache_tokens} "
+                f"tokens are no more than the {self._num_free_floor_tokens} the engine keeps "
+                "free (the watermark and one prefill chunk). Give the pool more memory, or "
+                "lower max_num_batched_tokens or the watermark"
+            )
+
         allocator = self._scheduler.token_to_kv_pool_allocator
         if allocator.state_slots is None:
             return KVCacheCapacity(
-                num_blocks=self._num_kv_cache_tokens,
+                num_blocks=num_blocks,
                 attention_block_sizes=(1,),
                 blocks_per_state=0,
                 num_idle_states=0,
@@ -886,7 +938,7 @@ class SGLangEngine(GenerationEngine):
             # The unified pool: a state takes `state_slot_cost` tokens of the shared pool. Its
             # state slots split the same bytes, so counting tokens also bounds them.
             return KVCacheCapacity(
-                num_blocks=self._num_kv_cache_tokens,
+                num_blocks=num_blocks,
                 attention_block_sizes=(1,),
                 blocks_per_state=allocator.admission_rules().state_slot_cost,
                 num_idle_states=num_idle_states,
@@ -895,7 +947,7 @@ class SGLangEngine(GenerationEngine):
 
         # Unified memory off: states take slots of a pool of their own.
         return KVCacheCapacity(
-            num_blocks=self._num_kv_cache_tokens,
+            num_blocks=num_blocks,
             attention_block_sizes=(1,),
             blocks_per_state=0,
             num_idle_states=num_idle_states,
@@ -1225,6 +1277,35 @@ class SGLangEngine(GenerationEngine):
     def _get_model(self):
         """The ``SGLangModelWrapper`` the scheduler runs."""
         return self._scheduler.tp_worker.model_runner.model
+
+
+def _watermark_prefill_adder(
+    adder_class: type[PrefillAdder], watermark_tokens: int
+) -> type[PrefillAdder]:
+    """Subclass SGLang's prefill adder so a new request also leaves `watermark_tokens` KV
+    tokens free while another request runs, as vLLM's watermark. Each engine binds its own
+    count, so two engines in one process never share it.
+
+    Example, 1,000 free tokens (SGLang's free + evictable, minus its reserve for running
+    requests' replies), watermark_tokens = 500, a new request that needs 600 (its prompt and
+    its own reply reserve):
+
+        another request runs     waits (400 left < 500)
+        nothing runs             admitted
+        a mid-prefill chunk      not gated (SGLang's `add_chunked_req`)
+    """
+
+    class _WatermarkPrefillAdder(adder_class):
+        def add_one_req(self, req, has_chunked_req, truncation_align_size):
+            runs = bool(self.can_run_list) or not self.running_batch.is_empty()
+            held = watermark_tokens if runs else 0
+            self.memory_budget.total_offset += held
+            try:
+                return super().add_one_req(req, has_chunked_req, truncation_align_size)
+            finally:
+                self.memory_budget.total_offset -= held
+
+    return _WatermarkPrefillAdder
 
 
 class _OutputCollector:

@@ -131,6 +131,7 @@ class TestSGLangMTP(unittest.TestCase):
             # Leave room for the trainer model in this process.
             gpu_memory_limit=0.5,
             max_num_batched_tokens=None,
+            max_num_topk_logprobs=0,
             checkpointer=CheckpointManager.Config(
                 initial_load_in_hf=True, initial_load_path=checkpoint
             ),
@@ -367,3 +368,250 @@ class TestSGLangMTP(unittest.TestCase):
         )
         results = self._generate(self.prompt_ids[:8], temperature=0.0, max_tokens=128)
         self._check_greedy(self.prompt_ids[:8], results)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+@unittest.skipUnless(MODEL_ENV in os.environ, f"set {MODEL_ENV}")
+@unittest.skipUnless(
+    dist.is_initialized() or "RANK" in os.environ, "requires torchrun launcher"
+)
+class TestSGLangMTPSmallPool(unittest.TestCase):
+    """The engine's admission rules with drafts, on a KV pool a few requests fill: the
+    watermark (SGLangEngine.Config.watermark), the preemption switches, and the capacity
+    admission reads. Builds only the engine.
+
+    The pool is just above max_context_length (4,096 tokens), so one request can fill 90%
+    of it. Each test drives its own requests and leaves nothing running.
+    """
+
+    MAX_TOTAL_TOKENS = 4400
+    MAX_NUM_BATCHED_TOKENS = 2048
+    MAX_NUM_SEQS = 4
+    MAX_TOKENS = 64
+
+    @classmethod
+    def setUpClass(cls):
+        from torchtitan.rl.generator.sglang.engine import SGLangEngine
+        from transformers import AutoTokenizer
+
+        checkpoint = os.environ[MODEL_ENV]
+        activate_cuda_flash_attention_impl()
+        if not dist.is_initialized():
+            base_folder = tempfile.mkdtemp(prefix="rl_sglang_mtp_small_pool_")
+            cls.addClassCleanup(shutil.rmtree, base_folder, ignore_errors=True)
+            dist_utils.init_distributed(CommConfig(), base_folder=base_folder)
+
+        _, generator_model = build_rl_model_configs(
+            build_model_config,
+            "0.8B",
+            trainer_parallelism=ParallelismConfig(data_parallel_shard_degree=1),
+            generator_parallelism=InferenceParallelismConfig(),
+            seq_len=4096,
+        )
+        cls.engine = SGLangEngine.Config(
+            cuda_graph="breakable",
+            kv_cache_dtype="fp8",
+            num_speculative_tokens=NUM_SPECULATIVE_TOKENS,
+            extra_server_args={
+                "max_total_tokens": cls.MAX_TOTAL_TOKENS,
+                "mamba_max_states_per_path": 2,
+            },
+        ).build(
+            model=generator_model,
+            parallelism=InferenceParallelismConfig(),
+            model_path=checkpoint,
+            max_num_seqs=cls.MAX_NUM_SEQS,
+            precision=rl_grpo_qwen3_5_9b_varlen().precision,
+            gpu_memory_limit=0.5,
+            max_num_batched_tokens=cls.MAX_NUM_BATCHED_TOKENS,
+            max_num_topk_logprobs=0,
+            checkpointer=CheckpointManager.Config(
+                initial_load_in_hf=True, initial_load_path=checkpoint
+            ),
+            dist_moe_runtime=None,
+            debug=DebugConfig(seed=0),
+            reset_kv_cache_on_model_state_dict_load=False,
+            model_state_dict_load_mode="gpu_fetch",
+            vision_processor=None,
+            mooncake_master_address=None,
+            rank=dist.get_rank(),
+            generator_name="generator",
+            output_dir=tempfile.gettempdir(),
+        )
+        cls.scheduler = cls.engine._scheduler
+        cls.pool_tokens = cls.scheduler.max_total_num_tokens
+        cls.watermark_tokens = int(0.1 * cls.pool_tokens)
+
+        tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+        rl_root = Path(__file__).resolve().parents[4] / "torchtitan" / "rl"
+        text = "\n".join(path.read_text() for path in sorted(rl_root.rglob("*.md")))
+        cls.token_ids = tokenizer.encode(text)
+        cls.next_token = 0
+
+    def _prompt(self, num_tokens: int) -> list[int]:
+        """Text no earlier request sent, so no prefix is cached."""
+        start = self.next_token
+        type(self).next_token += num_tokens
+        return self.token_ids[start : start + num_tokens]
+
+    def _request(
+        self, request_id: str, num_prompt_tokens: int, *, group_id: int
+    ) -> EngineRequest:
+        request = EngineRequest(
+            request_id=request_id,
+            prompt=Prompt(token_ids=self._prompt(num_prompt_tokens)),
+            sampling=SamplingConfig(
+                temperature=1.0, max_tokens=self.MAX_TOKENS, seed=1, stop_token_ids=[]
+            ),
+            group_id=group_id,
+            routing_session_id=request_id,
+            arrival_time=time.time(),
+        )
+        request.min_policy_version = 0
+        return request
+
+    def _waiting(self) -> set[str]:
+        return {req.rid for req in self.scheduler.waiting_queue}
+
+    def _running(self) -> set[str]:
+        return {req.rid for req in self.scheduler.running_batch.reqs}
+
+    def _step(self, finished: dict[str, FinishedRequest]) -> None:
+        for result in self.engine.step():
+            finished[result.request_id] = result
+
+    def _turn_while_requests_run(
+        self,
+        *,
+        num_running: int,
+        num_running_prompt_tokens: int,
+        running_group_id: int,
+        num_turn_prompt_tokens: int,
+        turn_group_id: int,
+    ):
+        """Start `num_running` requests, then a new turn once they all run; return each
+        request's result, and the steps at which the turn left SGLang's waiting queue and
+        the first running request finished."""
+        finished: dict[str, FinishedRequest] = {}
+        running_ids = [f"running{i}" for i in range(num_running)]
+        requests = [
+            self._request(
+                request_id, num_running_prompt_tokens, group_id=running_group_id
+            )
+            for request_id in running_ids
+        ]
+        self.assertEqual(self.engine.add_requests(requests), [])
+        while self._running() != set(running_ids):
+            self._step(finished)
+        self.assertEqual(finished, {})
+
+        turn = self._request("turn", num_turn_prompt_tokens, group_id=turn_group_id)
+        self.assertEqual(self.engine.add_requests([turn]), [])
+        step, turn_admitted_at, first_finish_at = 0, None, None
+        while self.engine.has_unfinished_requests():
+            self._step(finished)
+            step += 1
+            if first_finish_at is None and set(finished) & set(running_ids):
+                first_finish_at = step
+            if turn_admitted_at is None and "turn" not in self._waiting():
+                turn_admitted_at = step
+        self.engine.release_sessions([*running_ids, "turn"], [])
+        print(
+            f"  turn admitted at step {turn_admitted_at}, first finish {first_finish_at}"
+        )
+        return finished, turn_admitted_at, first_finish_at
+
+    def test_kv_cache_capacity_leaves_out_the_watermark_and_a_chunk(self):
+        # The other tests' numbers assume this pool.
+        self.assertEqual(self.pool_tokens, self.MAX_TOTAL_TOKENS)
+        capacity = self.engine.kv_cache_capacity()
+        self.assertEqual(
+            capacity.num_blocks,
+            self.pool_tokens - self.watermark_tokens - self.MAX_NUM_BATCHED_TOKENS,
+        )
+
+    def test_a_turn_over_the_watermark_waits_for_a_running_request_to_leave(self):
+        # 3 running requests hold 75% of the pool. The turn fits the free room but leaves
+        # less than the watermark (440) free:
+        #   free before the turn   4,400 - 3 x 1,100 - up to 3 x 64 decoded - SGLang's reply
+        #                          reserve: 954 (at the turn's first check) to 1,081 tokens
+        #   the turn               735 prompt + 64 reply + 1 = 800 > 1,081 - 440
+        finished, turn_admitted_at, first_finish_at = self._turn_while_requests_run(
+            num_running=3,
+            num_running_prompt_tokens=self.pool_tokens // 4,
+            running_group_id=1,
+            num_turn_prompt_tokens=735,
+            turn_group_id=1,
+        )
+        self.assertGreaterEqual(turn_admitted_at, first_finish_at)
+        # Admitted within a few steps of the room coming back.
+        self.assertLessEqual(turn_admitted_at, first_finish_at + 3)
+        self.assertEqual(len(finished["turn"].token_ids), self.MAX_TOKENS)
+
+    def test_an_older_groups_turn_retracts_no_running_request(self):
+        # The 4 running requests fill SGLang's running cap (MAX_NUM_SEQS). Group 1 is 49 ids
+        # older than group 50: SGLang's default preemption would retract a running request
+        # for it. Only a request that leaves makes room.
+        finished, turn_admitted_at, first_finish_at = self._turn_while_requests_run(
+            num_running=self.MAX_NUM_SEQS,
+            num_running_prompt_tokens=700,
+            running_group_id=50,
+            num_turn_prompt_tokens=100,
+            turn_group_id=1,
+        )
+        self.assertGreaterEqual(turn_admitted_at, first_finish_at)
+        self.assertEqual(
+            [result.metrics_inputs.num_preemptions for result in finished.values()],
+            [0] * (self.MAX_NUM_SEQS + 1),
+        )
+
+    def test_nothing_running_admits_a_turn_over_the_watermark(self):
+        # 3,910 + 64 + 1 = 3,975 tokens leave 425 of 4,400 free, under the 440 watermark.
+        num_prompt_tokens = self.pool_tokens - self.watermark_tokens - 50
+        finished: dict[str, FinishedRequest] = {}
+        self.assertEqual(
+            self.engine.add_requests(
+                [self._request("alone", num_prompt_tokens, group_id=1)]
+            ),
+            [],
+        )
+        self._step(finished)
+        self.assertNotIn("alone", self._waiting())
+        while self.engine.has_unfinished_requests():
+            self._step(finished)
+        self.assertEqual(len(finished["alone"].token_ids), self.MAX_TOKENS)
+        self.engine.release_sessions(["alone"], [])
+
+    def test_idle_sessions_do_not_hold_back_a_turn(self):
+        # Three finished turns stay cached for their sessions: 3 x 30% of the pool.
+        finished: dict[str, FinishedRequest] = {}
+        idle_ids = [f"idle{i}" for i in range(3)]
+        self.assertEqual(
+            self.engine.add_requests(
+                [
+                    self._request(request_id, self.pool_tokens * 3 // 10, group_id=1)
+                    for request_id in idle_ids
+                ]
+            ),
+            [],
+        )
+        while self.engine.has_unfinished_requests():
+            self._step(finished)
+
+        # One request runs; a new turn needs room only the idle sessions' KV can give.
+        self.assertEqual(
+            self.engine.add_requests([self._request("runs", 200, group_id=1)]), []
+        )
+        while "runs" not in self._running():
+            self._step(finished)
+        self.assertEqual(
+            self.engine.add_requests([self._request("turn", 600, group_id=1)]), []
+        )
+        for _ in range(2):
+            self._step(finished)
+        self.assertNotIn("turn", self._waiting())
+        self.assertNotIn("runs", finished)
+
+        while self.engine.has_unfinished_requests():
+            self._step(finished)
+        self.engine.release_sessions([*idle_ids, "runs", "turn"], [])
