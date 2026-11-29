@@ -168,7 +168,7 @@ def test_late_releases_are_no_ops_and_late_calls_raise():
     assert list(admission._first_prompts) == [40, 60]
 
 
-def test_validation_first_prompts_stay_out_of_the_mean():
+def test_validation_first_prompts_stay_out_of_the_training_mean():
     admission = _admission(_capacity(), _capacity())
     admission.place(-1, num_sessions=1, validation=True)
     admission.start_call("v0", session_id="-1/0", group_id=-1, num_prompt_tokens=900)
