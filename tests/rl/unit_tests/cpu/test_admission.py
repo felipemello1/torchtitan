@@ -356,6 +356,29 @@ def test_a_session_paused_earlier_resumes_once_newer_ones_drain_to_90_percent():
     )
 
 
+def test_only_the_generator_over_its_kv_pauses_its_sessions():
+    admission = _admission(_token_capacity(), _token_capacity())
+    _idle_sessions(admission, [100] * 5, group_id=0)
+    _idle_sessions(admission, _OVER, group_id=1)
+
+    _rebalance(admission, 0.0)
+
+    # Generator 0 holds 500 tokens; generator 1 pauses g1/s19 and s20, as above.
+    assert admission.num_paused_sessions == 2
+    assert admission.charged_kv_fractions() == [
+        pytest.approx(0.05),
+        pytest.approx(0.9139),
+    ]
+    assert (
+        admission.start_call("g0", session_id="g0/s4", group_id=0, num_prompt_tokens=1)
+        == 0
+    )
+    assert (
+        admission.start_call("g1", session_id="g1/s20", group_id=1, num_prompt_tokens=1)
+        is None
+    )
+
+
 def test_a_state_pool_over_its_slots_pauses_while_kv_has_room():
     # 40 state slots, 2 per idle session: 21 idle sessions take 42 (105%), and 210 of 10,000 KV
     # tokens.
