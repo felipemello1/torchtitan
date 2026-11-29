@@ -463,7 +463,9 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
 
             async def release(session_id: str) -> None:
                 try:
-                    await release_session_fn(routing_session_id=session_id)
+                    await release_session_fn(
+                        routing_session_id=session_id, group_id=group_id
+                    )
                 except Exception:
                     # Not fatal: `max_sessions` evicts an unreleased session.
                     logger.exception("releasing routing session %s failed", session_id)

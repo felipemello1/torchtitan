@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import numpy as np
 import pytest
 import torch
+from torchtitan.rl.actors.system import ServiceHandle
 from torchtitan.rl.controller import controller as controller_module
 from torchtitan.rl.controller.adaptive_demand import (
     estimate_next_unavailable_upper_bound,
@@ -42,6 +43,7 @@ from torchtitan.rl.controller.work_buffer import (
     RolloutGroupWork,
     RolloutGroupWorkBuffer,
 )
+from torchtitan.rl.generator.engine import KVCacheCapacity
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
@@ -52,6 +54,8 @@ from torchtitan.rl.rollout.types import (
     RolloutTurn,
     RolloutTurnID,
 )
+from torchtitan.rl.routing.admission import KVRoomAdmission
+from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 
 from torchtitan.rl.trainer.batcher import Batcher
 from torchtitan.rl.trainer.trainer import MirroredState
@@ -1238,6 +1242,169 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
     )
     # The call raised, so admission records no reply tokens.
     release.assert_called_once_with("r0", num_reply_tokens=0)
+
+
+def test_generate_fn_cancels_a_reserve_its_caller_left() -> None:
+    """A caller cancelled while admission holds its call tells the router, which drops the
+    parked call (or the reservation made after a resume)."""
+
+    async def reserve(*args, **kwargs) -> None:
+        await asyncio.Event().wait()  # the session stays paused
+
+    cancel_reserve = Mock()
+    controller = object.__new__(Controller)
+    controller.generator_router = SimpleNamespace(
+        reserve=SimpleNamespace(call_one=reserve),
+        cancel_reserve=SimpleNamespace(broadcast=cancel_reserve),
+    )
+    generate = controller._make_generate_fn()
+
+    async def main() -> None:
+        call = asyncio.create_task(
+            generate(
+                Prompt(token_ids=[1, 2]),
+                request_id="r0",
+                group_id=0,
+                routing_session_id="s0",
+            )
+        )
+        await asyncio.sleep(0)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    asyncio.run(main())
+    cancel_reserve.assert_called_once_with("r0")
+
+
+class _GeneratorEndpoint:
+    def __init__(self, value=None):
+        self.value = value
+
+    async def call(self, *args, **kwargs):
+        return self.value
+
+    async def call_one(self, *args, **kwargs):
+        return self.value
+
+
+async def _router_with_a_paused_session() -> InterGeneratorRouter:
+    """An admission router over one generator of 1,000 KV tokens and 100 GDN state slots (2 per
+    idle session, 5 per running one): idle sessions of 400, 400 and 210 tokens hold 1,010, so a
+    tick pauses g0/s2."""
+    generator = SimpleNamespace(
+        kv_cache_capacity=_GeneratorEndpoint(
+            KVCacheCapacity(
+                num_blocks=1_000,
+                attention_block_sizes=(1,),
+                blocks_per_state=0,
+                num_idle_states=2,
+                num_running_states=5,
+                num_state_slots=100,
+            )
+        ),
+        start_engine_loop=_GeneratorEndpoint(),
+        release_sessions=_GeneratorEndpoint(),
+        release_groups=_GeneratorEndpoint(),
+        close=_GeneratorEndpoint(),
+    )
+    router = InterGeneratorRouter(
+        InterGeneratorRouter.Config(admission=KVRoomAdmission.Config()),
+        generators=[ServiceHandle(all_ranks=generator, rank0=generator)],
+    )
+    await router.start_engine_loop()
+    await router.acquire_group(0, num_sessions=3, validation=False)
+    for i, num_tokens in enumerate([400, 400, 210]):
+        await router.reserve(
+            f"r{i}",
+            routing_session_id=f"g0/s{i}",
+            group_id=0,
+            num_prompt_tokens=num_tokens,
+        )
+        router.release_reservation(f"r{i}", num_reply_tokens=0)
+    router._admission_tick()
+    assert router._admission.num_paused_sessions == 1
+    return router
+
+
+def _controller_over(router: InterGeneratorRouter) -> Controller:
+    """A controller whose router handle acts as Monarch's: a caller's cancel doesn't reach the
+    endpoint's task."""
+
+    async def reserve(*args, **kwargs):
+        return await asyncio.shield(
+            asyncio.ensure_future(router.reserve(*args, **kwargs))
+        )
+
+    controller = object.__new__(Controller)
+    controller.generator_router = SimpleNamespace(
+        reserve=SimpleNamespace(call_one=reserve),
+        cancel_reserve=SimpleNamespace(broadcast=router.cancel_reserve),
+        release_reservation=SimpleNamespace(broadcast=router.release_reservation),
+        release_groups=SimpleNamespace(call_one=router.release_groups),
+    )
+    return controller
+
+
+def test_a_cancelled_rollout_leaves_no_charge_for_its_parked_call() -> None:
+    """The adaptive buffer cancels a group whose call waits for its paused session
+    (`Rollouter.cancel_group` cancels the rollout's task): the router drops the call."""
+
+    async def main() -> None:
+        router = await _router_with_a_paused_session()
+        generate = _controller_over(router)._make_generate_fn()
+        call = asyncio.create_task(
+            generate(
+                Prompt(token_ids=[1] * 300),
+                request_id="next",
+                group_id=0,
+                routing_session_id="g0/s2",
+            )
+        )
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert list(router._parked_calls) == ["next"]
+
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert router._parked_calls == {}
+        assert router._reservations == {}
+
+        # A release resumes g0/s2 idle: 2 + 2 state slots, where a running call would add 5.
+        await router.release_session("g0/s0", group_id=0)
+        assert router._admission.num_paused_sessions == 0
+        assert router._admission.charged_state_fractions() == [pytest.approx(0.04)]
+        await router.close_generators()
+
+    asyncio.run(main())
+
+
+def test_a_shutdown_fails_parked_calls_and_returns() -> None:
+    async def main() -> None:
+        router = await _router_with_a_paused_session()
+        controller = _controller_over(router)
+        call = asyncio.create_task(
+            controller._make_generate_fn()(
+                Prompt(token_ids=[1] * 300),
+                request_id="next",
+                group_id=0,
+                routing_session_id="g0/s2",
+            )
+        )
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        await controller._release_groups_at_shutdown([0])
+
+        with pytest.raises(RuntimeError, match="released while call 'next' waited"):
+            await call
+        assert router._parked_calls == {}
+        await router.close_generators()
+
+    asyncio.run(main())
 
 
 def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:

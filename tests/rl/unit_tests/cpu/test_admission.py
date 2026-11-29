@@ -32,34 +32,34 @@ def _charged_blocks(admission: KVRoomAdmission, generator: int = 0) -> int:
 def test_before_any_first_prompt_each_generator_takes_one_group():
     admission = _admission(_capacity(), _capacity())
 
-    assert admission.place(0, num_sessions=1) == 0
-    assert admission.place(1, num_sessions=1) == 1
+    assert admission.place(0, num_sessions=1, validation=False) == 0
+    assert admission.place(1, num_sessions=1, validation=False) == 1
     # Neither group has called: their charge is unknown, so no third group yet.
-    assert admission.place(2, num_sessions=1) is None
+    assert admission.place(2, num_sessions=1, validation=False) is None
     # Before any call, a waiting session charges 0 tokens: its states only.
     assert _charged_blocks(admission) == 3 * 2
 
     # Both charge ceil(100 / 10) + 6 = 16 once a first prompt is known; a tie goes to 0.
     admission.start_call("r0", session_id="0/0", group_id=0, num_prompt_tokens=100)
-    assert admission.place(2, num_sessions=1) == 0
+    assert admission.place(2, num_sessions=1, validation=False) == 0
 
 
 def test_places_a_group_where_its_blocks_fit():
     admission = _admission(_capacity(), _capacity())
-    admission.place(0, num_sessions=1)
-    admission.place(1, num_sessions=1)
+    admission.place(0, num_sessions=1, validation=False)
+    admission.place(1, num_sessions=1, validation=False)
     # Running: ceil(400 / 10) + 3 x 2 = 46 blocks on 0; ceil(100 / 10) + 6 = 16 on 1.
     admission.start_call("r0", session_id="0/0", group_id=0, num_prompt_tokens=400)
     admission.start_call("r1", session_id="1/0", group_id=1, num_prompt_tokens=100)
 
     # A new session: the mean first prompt, 250 tokens, = 31 blocks. Charged after it:
     # 46 + 31 = 77 of 100 blocks on 0, 16 + 31 = 47 on 1. The smaller fraction wins.
-    assert admission.place(2, num_sessions=1) == 1
+    assert admission.place(2, num_sessions=1, validation=False) == 1
     # 2 sessions fit neither: 46 + 62 = 108 and 16 + 31 + 62 = 109 blocks are over 95.
-    assert admission.place(3, num_sessions=2) is None
+    assert admission.place(3, num_sessions=2, validation=False) is None
     # A release frees room.
     admission.release_groups([0])
-    assert admission.place(3, num_sessions=2) == 0
+    assert admission.place(3, num_sessions=2, validation=False) == 0
     # The gauge: charged blocks over blocks, 2 x 31 on 0 and 16 + 31 on 1.
     assert admission.charged_kv_fractions() == [
         pytest.approx(0.62),
@@ -78,24 +78,24 @@ def test_a_group_that_fits_the_blocks_but_not_the_state_slots_waits():
         num_state_slots=10,
     )
     admission = _admission(capacity)
-    admission.place(0, num_sessions=2)
+    admission.place(0, num_sessions=2, validation=False)
     admission.start_call("r0", session_id="0/0", group_id=0, num_prompt_tokens=100)
     # Running, and not called yet: 3 states each, 6 of 10 slots, but 20 of 1,000 blocks.
     assert admission.charged_state_fractions() == [pytest.approx(0.6)]
     assert admission.charged_kv_fractions() == [pytest.approx(0.02)]
 
     # 2 more sessions: 20 more blocks fit, 6 more states don't: 12 > 95% x 10.
-    assert admission.place(1, num_sessions=2) is None
+    assert admission.place(1, num_sessions=2, validation=False) is None
     # Idle, 0/0 keeps 1 state: 1 + 3 + 6 = 10 is still over.
     admission.end_call("r0", num_reply_tokens=50)
-    assert admission.place(1, num_sessions=2) is None
+    assert admission.place(1, num_sessions=2, validation=False) is None
     # One session fits: 1 + 3 + 3 = 7.
-    assert admission.place(1, num_sessions=1) == 0
+    assert admission.place(1, num_sessions=1, validation=False) == 0
 
 
 def test_charges_prompt_and_reply_and_counts_overlapping_calls():
     admission = _admission(_capacity())
-    admission.place(0, num_sessions=2)
+    admission.place(0, num_sessions=2, validation=False)
 
     # s0 runs: ceil(40 / 10) + 6 = 10. s1 has not called: the mean first prompt, 40 -> 10.
     admission.start_call("r0", session_id="s0", group_id=0, num_prompt_tokens=40)
@@ -125,20 +125,20 @@ def test_charges_prompt_and_reply_and_counts_overlapping_calls():
     admission.start_call("r4", session_id="s2", group_id=0, num_prompt_tokens=40)
     # s1 and s2 run at 40 + 18 -> 12 each.
     assert _charged_blocks(admission) == 10 + 12 + 12
-    assert admission.release_session("s0") == 0
+    assert admission.release_session("s0", group_id=0) == 0
     assert _charged_blocks(admission) == 12 + 12
 
 
 def test_late_releases_are_no_ops_and_late_calls_raise():
     admission = _admission(_capacity())
-    admission.place(0, num_sessions=1)
+    admission.place(0, num_sessions=1, validation=False)
     admission.start_call("r0", session_id="s0", group_id=0, num_prompt_tokens=40)
 
     admission.release_groups([0])
 
     # The call's end and the session's release arrive after the group's release.
     admission.end_call("r0", num_reply_tokens=20)
-    assert admission.release_session("s0") is None
+    assert admission.release_session("s0", group_id=0) is None
     admission.end_call("unknown", num_reply_tokens=1)
     admission.release_groups([0, 5])
     assert admission.charged_kv_fractions() == [0.0]
@@ -147,9 +147,445 @@ def test_late_releases_are_no_ops_and_late_calls_raise():
         admission.start_call("r1", session_id="s0", group_id=0, num_prompt_tokens=40)
 
     # So does a call of a released session: its history is not a new first prompt.
-    admission.place(1, num_sessions=2)
+    admission.place(1, num_sessions=2, validation=False)
     admission.start_call("r2", session_id="s1", group_id=1, num_prompt_tokens=60)
-    assert admission.release_session("s1") == 0
+    assert admission.release_session("s1", group_id=1) == 0
     with pytest.raises(ValueError, match="session 's1'"):
         admission.start_call("r3", session_id="s1", group_id=1, num_prompt_tokens=4000)
     assert list(admission._first_prompts) == [40, 60]
+
+
+def test_validation_first_prompts_stay_out_of_the_mean():
+    admission = _admission(_capacity(), _capacity())
+    admission.place(-1, num_sessions=1, validation=True)
+    admission.start_call("v0", session_id="-1/0", group_id=-1, num_prompt_tokens=900)
+    # No training first prompt yet: generator 0 holds a group, so a training group takes 1.
+    assert admission.place(0, num_sessions=1, validation=False) == 1
+    admission.start_call("r0", session_id="0/0", group_id=0, num_prompt_tokens=100)
+    assert list(admission._first_prompts) == [100]
+
+
+def test_validation_goes_to_the_fewest_validation_sessions():
+    admission = _admission(_token_capacity(1_000), _token_capacity(1_000))
+    admission.place(0, num_sessions=1, validation=False)
+    admission.start_call("r0", session_id="0/0", group_id=0, num_prompt_tokens=100)
+    admission.end_call("r0", num_reply_tokens=0)
+    # Generator 1 is empty: the smaller charged fraction.
+    assert admission.place(-1, num_sessions=1, validation=True) == 1
+
+    admission.start_call("r1", session_id="0/0", group_id=0, num_prompt_tokens=500)
+    admission.end_call("r1", num_reply_tokens=0)
+    # With the new group, generator 0 is fuller (600 of 1,000 vs 200), but it has no
+    # validation session.
+    assert admission.place(-2, num_sessions=1, validation=True) == 0
+
+
+def test_a_rollout_that_ends_before_its_first_call_stops_charging():
+    admission = _admission(_capacity())
+    admission.place(0, num_sessions=2, validation=False)
+    admission.start_call("r0", session_id="s0", group_id=0, num_prompt_tokens=100)
+    # s0 runs: 10 + 6; s1 has not called: the mean first prompt, 10 + 6.
+    assert _charged_blocks(admission) == 32
+
+    # s1's env failed before its first call; a repeated release counts once.
+    assert admission.release_session("s1", group_id=0) is None
+    assert admission.release_session("s1", group_id=0) is None
+
+    assert _charged_blocks(admission) == 16
+
+
+# ======== Pause and resume ========
+
+
+def _token_capacity(
+    num_blocks: int = 10_000, *, num_state_slots: int | None = None
+) -> KVCacheCapacity:
+    """`num_blocks` KV tokens (page size 1). With `num_state_slots`, GDN states in a pool of
+    their own, 2 per idle session and 5 per running one; else no states."""
+    return KVCacheCapacity(
+        num_blocks=num_blocks,
+        attention_block_sizes=(1,),
+        blocks_per_state=0,
+        num_idle_states=0 if num_state_slots is None else 2,
+        num_running_states=0 if num_state_slots is None else 5,
+        num_state_slots=num_state_slots,
+    )
+
+
+def _idle_sessions(
+    admission: KVRoomAdmission,
+    sizes: list[int],
+    *,
+    group_id: int = 0,
+    validation: bool = False,
+    first_prompt_tokens: int | None = None,
+) -> None:
+    """Place a group with one idle session per size (in tokens), named f"g{group_id}/s{i}".
+    Replies are 0 tokens, so a running call charges its prompt. With `first_prompt_tokens`,
+    each session's first call has that prompt (later groups are charged for it), and its
+    second one its size."""
+    assert (
+        admission.place(group_id, num_sessions=len(sizes), validation=validation)
+        is not None
+    )
+    for i, size in enumerate(sizes):
+        prompts = [size] if first_prompt_tokens is None else [first_prompt_tokens, size]
+        for turn, num_prompt_tokens in enumerate(prompts):
+            request_id = f"g{group_id}/r{i}/{turn}"
+            admission.start_call(
+                request_id,
+                session_id=f"g{group_id}/s{i}",
+                group_id=group_id,
+                num_prompt_tokens=num_prompt_tokens,
+            )
+            admission.end_call(request_id, num_reply_tokens=0)
+
+
+def _seed_first_prompt(admission: KVRoomAdmission, num_tokens: int = 10) -> None:
+    """Run one call of a 1-session training group, so new sessions are charged `num_tokens`."""
+    admission.place(10**6, num_sessions=1, validation=False)
+    admission.start_call(
+        "seed", session_id="seed", group_id=10**6, num_prompt_tokens=num_tokens
+    )
+    admission.end_call("seed", num_reply_tokens=0)
+    admission.release_groups([10**6])
+
+
+def _call_again(
+    admission: KVRoomAdmission, session_ids: list[str], *, num_tokens: int
+) -> None:
+    for session_id in session_ids:
+        admission.start_call(
+            "again", session_id=session_id, group_id=0, num_prompt_tokens=num_tokens
+        )
+        admission.end_call("again", num_reply_tokens=0)
+
+
+def _rebalance(
+    admission: KVRoomAdmission, now: float, *, groups_waiting: bool = False
+) -> list[str]:
+    return admission.rebalance(now=now, groups_waiting=groups_waiting)
+
+
+# 21 idle sessions of 490 - i tokens hold 10,080 > 10,000 tokens.
+_OVER = [490 - i for i in range(21)]
+
+
+def test_pause_drains_to_90_percent_then_resumes_the_longest_paused_up_to_95():
+    admission = _admission(_token_capacity())
+    _idle_sessions(admission, _OVER)
+
+    assert _rebalance(admission, 0.0) == []
+
+    # Pause the 3 smallest (g0/s20, s19, s18): 10,080 - 1,413 = 8,667 <= 90% of 10,000. Then
+    # one paused session fits back under 95%: 8,667 + 472 (s18) = 9,139.
+    assert admission.num_paused_sessions == 2
+    assert admission.charged_kv_fractions() == [pytest.approx(0.9139)]
+    assert (
+        admission.start_call(
+            "next18", session_id="g0/s18", group_id=0, num_prompt_tokens=1
+        )
+        == 0
+    )
+    assert (
+        admission.start_call(
+            "next20", session_id="g0/s20", group_id=0, num_prompt_tokens=500
+        )
+        is None
+    )
+
+
+def test_a_state_pool_over_its_slots_pauses_while_kv_has_room():
+    # 40 state slots, 2 per idle session: 21 idle sessions take 42 (105%), and 210 of 10,000 KV
+    # tokens.
+    admission = _admission(_token_capacity(num_state_slots=40))
+    _idle_sessions(admission, [10] * 21)
+
+    _rebalance(admission, 0.0)
+
+    # 3 pause to reach 36 slots (90%); then one resumes under 38 (95%).
+    assert admission.num_paused_sessions == 2
+    assert admission.charged_state_fractions() == [pytest.approx(0.95)]
+    assert admission.charged_kv_fractions() == [pytest.approx(0.019)]
+
+
+def test_validation_sessions_pause_after_training_sessions():
+    admission = _admission(_token_capacity())
+    _seed_first_prompt(admission)
+    _idle_sessions(admission, [1_000] * 2, group_id=-1, validation=True)
+    _idle_sessions(admission, [420] * 20)
+
+    _rebalance(admission, 0.0)
+
+    # 2,000 + 8,400 = 10,400: 4 training sessions pause to 8,720 (one resumes, 9,140), though
+    # the validation ones are larger.
+    assert admission.num_paused_sessions == 3
+    assert (
+        admission.start_call("v", session_id="g-1/s0", group_id=-1, num_prompt_tokens=1)
+        == 0
+    )
+
+
+def test_the_newest_groups_sessions_pause_first():
+    admission = _admission(_token_capacity())
+    _seed_first_prompt(admission)
+    admission.place(0, num_sessions=11, validation=False)
+    admission.place(1, num_sessions=10, validation=False)
+    # 11 x 460 + 10 x 500 = 10,060 > 10,000; group 1 is newer and its sessions are larger.
+    for group_id, num_sessions, num_tokens in ((0, 11, 460), (1, 10, 500)):
+        for i in range(num_sessions):
+            request_id = f"g{group_id}/r{i}"
+            admission.start_call(
+                request_id,
+                session_id=f"g{group_id}/s{i}",
+                group_id=group_id,
+                num_prompt_tokens=num_tokens,
+            )
+            admission.end_call(request_id, num_reply_tokens=0)
+
+    _rebalance(admission, 0.0)
+
+    # 3 of group 1 pause (8,560 <= 9,000), then one resumes under 9,500: 9,060.
+    assert admission.num_paused_sessions == 2
+    assert admission.charged_kv_fractions() == [pytest.approx(0.906)]
+    assert all(
+        admission.start_call(
+            f"again{i}", session_id=f"g0/s{i}", group_id=0, num_prompt_tokens=1
+        )
+        == 0
+        for i in range(11)
+    )
+
+
+def test_validation_sessions_pause_after_running_training_sessions():
+    admission = _admission(_token_capacity())
+    _seed_first_prompt(admission)
+    _idle_sessions(admission, [1_000] * 2, group_id=-1, validation=True)
+    admission.place(0, num_sessions=18, validation=False)
+    for i in range(18):  # 18 running x 450 + 2,000 = 10,100, over 10,000
+        admission.start_call(
+            f"r{i}", session_id=f"s{i}", group_id=0, num_prompt_tokens=450
+        )
+
+    _rebalance(admission, 0.0)
+
+    # Running training sessions are picked to pause at their turn's end; the idle validation
+    # ones stay.
+    assert admission.num_paused_sessions == 0
+    admission.end_call("r0", num_reply_tokens=0)
+    assert admission.num_paused_sessions == 1
+    assert (
+        admission.start_call("v", session_id="g-1/s0", group_id=-1, num_prompt_tokens=1)
+        == 0
+    )
+
+
+def test_running_sessions_pause_when_their_call_returns():
+    admission = _admission(_token_capacity())
+    admission.place(0, num_sessions=19, validation=False)
+    for i in range(19):  # 19 running x (520 + i) = 10,051, none idle
+        admission.start_call(
+            f"r{i}", session_id=f"s{i}", group_id=0, num_prompt_tokens=520 + i
+        )
+
+    _rebalance(admission, 0.0)
+    assert admission.num_paused_sessions == 0
+
+    # s0 was picked (smallest); it pauses as its call returns, and leaves the charge.
+    admission.end_call("r0", num_reply_tokens=0)
+    assert admission.num_paused_sessions == 1
+    assert admission.charged_kv_fractions() == [pytest.approx(0.9531)]
+
+
+def test_resume_goes_longest_paused_first_and_runs_the_waiting_call():
+    admission = _admission(_token_capacity())
+    _idle_sessions(admission, _OVER)
+    _rebalance(admission, 0.0)  # g0/s19 and s20 stay paused, 9,139
+    assert (
+        admission.start_call(
+            "waiting", session_id="g0/s20", group_id=0, num_prompt_tokens=500
+        )
+        is None
+    )
+
+    # Two releases free 979 tokens: 8,160 + 471 (s19, idle) + 500 (s20, running) = 9,131.
+    admission.release_session("g0/s0", group_id=0)
+    admission.release_session("g0/s1", group_id=0)
+
+    assert _rebalance(admission, 10.0) == ["waiting"]
+    assert admission.num_paused_sessions == 0
+    assert admission.charged_kv_fractions() == [pytest.approx(0.9131)]
+
+
+def test_a_generator_with_paused_sessions_takes_no_new_group():
+    admission = _admission(_token_capacity(), _token_capacity())
+    _idle_sessions(admission, _OVER, first_prompt_tokens=10)
+    # Generator 1 holds a session of 9,300 tokens, fuller than generator 0 will be.
+    _idle_sessions(admission, [9_300], group_id=1, first_prompt_tokens=10)
+    _rebalance(admission, 0.0)  # generator 0: g0/s19 and s20 paused, 9,139
+
+    # A 10-token group fits both (0.9149 and 0.931); generator 0 holds paused sessions.
+    assert admission.place(2, num_sessions=1, validation=False) == 1
+
+
+def test_paused_sessions_that_end_free_their_generator_for_a_group():
+    admission = _admission(_token_capacity())
+    _idle_sessions(admission, _OVER, first_prompt_tokens=10)
+    _rebalance(admission, 0.0)  # g0/s19 and s20 stay paused, 9,139
+    assert admission.place(1, num_sessions=1, validation=False) is None
+
+    # Both rollouts end while paused.
+    admission.release_session("g0/s19", group_id=0)
+    admission.release_session("g0/s20", group_id=0)
+    _rebalance(admission, 1.0)
+
+    assert admission.place(1, num_sessions=1, validation=False) == 0
+
+
+def test_a_generator_with_only_paused_sessions_resumes_one_at_once():
+    admission = _admission(_token_capacity())
+    _idle_sessions(admission, [9_700, 400])
+
+    _rebalance(admission, 0.0)
+
+    # Both pause to drain under 90%. Nothing unpaused is left, so g0/s0 resumes though it is
+    # over 95% alone; g0/s1 then waits.
+    assert admission.num_paused_sessions == 1
+    assert (
+        admission.start_call(
+            "next", session_id="g0/s0", group_id=0, num_prompt_tokens=9_700
+        )
+        == 0
+    )
+
+
+def test_a_session_paused_past_the_bound_swaps_in_for_idle_sessions():
+    admission = _admission(_token_capacity())
+    _idle_sessions(admission, _OVER)
+    _rebalance(admission, 0.0)  # g0/s19 and s20 paused
+    for session_id in ("g0/s19", "g0/s20"):  # their next calls wait
+        assert (
+            admission.start_call(
+                session_id, session_id=session_id, group_id=0, num_prompt_tokens=480
+            )
+            is None
+        )
+    # s0-s4 at 550, s5-s18 at 480: 9,470. A paused session (480 running) doesn't fit under 9,500.
+    unpaused = [f"g0/s{i}" for i in range(19)]
+    _call_again(admission, unpaused[:5], num_tokens=550)
+    _call_again(admission, unpaused[5:], num_tokens=480)
+    for now in (500.0, 1000.0, 1500.0):
+        assert _rebalance(admission, now) == []
+        # Active, so not reclaimed.
+        _call_again(admission, unpaused[:5], num_tokens=550)
+        _call_again(admission, unpaused[5:], num_tokens=480)
+    assert admission.num_paused_sessions == 2
+
+    # Past 1,800 s each swaps in for the smallest idle session, never going over 9,500:
+    # 9,470 - 480 (s5) + 480 (s19, running), then 9,470 - 480 (s6) + 480 (s20).
+    assert _rebalance(admission, 1801.0) == ["g0/s19", "g0/s20"]
+
+    assert admission.num_swaps == 2
+    assert admission.charged_kv_fractions() == [pytest.approx(0.947)]
+    assert (
+        admission.start_call("s5", session_id="g0/s5", group_id=0, num_prompt_tokens=1)
+        is None
+    )
+
+
+def test_a_session_idle_past_the_reclaim_time_holds_back_no_group():
+    admission = _admission(_token_capacity())
+    _idle_sessions(admission, [900] * 10, first_prompt_tokens=10)
+    for i in range(9):  # every session but g0/s9 runs again: 9,000 in all
+        admission.start_call(
+            f"again{i}", session_id=f"g0/s{i}", group_id=0, num_prompt_tokens=900
+        )
+    # 60 x 10 = 600: 9,000 + 600 > 9,500
+    assert admission.place(1, num_sessions=60, validation=False) is None
+
+    # Idle 601 s while a group waits (e.g. nobody released it): it leaves the charge, and the
+    # group fits.
+    _rebalance(admission, 601.0, groups_waiting=True)
+
+    assert admission.charged_kv_fractions() == [pytest.approx(0.81)]
+    assert admission.num_reclaimed_sessions == 1
+    assert admission.place(1, num_sessions=60, validation=False) == 0
+    # Once it calls again, it waits for room like any paused session: one pause, then one resume.
+    assert (
+        admission.start_call(
+            "back", session_id="g0/s9", group_id=0, num_prompt_tokens=900
+        )
+        is None
+    )
+    assert admission.num_paused_sessions == 1
+    assert admission.num_pauses == 1
+    admission.release_groups([1])
+    assert _rebalance(admission, 602.0) == ["back"]
+    assert (admission.num_pauses, admission.num_resumes) == (1, 1)
+
+
+def test_a_paused_session_that_stops_calling_is_reclaimed():
+    admission = _admission(_token_capacity())
+    _idle_sessions(admission, _OVER, first_prompt_tokens=10)
+    _rebalance(admission, 0.0)  # g0/s19 and s20 stay paused, 9,139
+    # The unpaused sessions keep calling; s19 and s20 never call again.
+    for now in (300.0, 601.0):
+        _call_again(admission, [f"g0/s{i}" for i in range(19)], num_tokens=480)
+        _rebalance(admission, now)
+
+    assert admission.num_reclaimed_sessions == 2
+    # Reclaimed sessions hold back no group.
+    assert admission.place(1, num_sessions=1, validation=False) == 0
+    # When s19 calls again, it keeps its place in the resume order: it has waited since its
+    # pause at 0 s.
+    assert (
+        admission.start_call(
+            "back", session_id="g0/s19", group_id=0, num_prompt_tokens=480
+        )
+        is None
+    )
+    assert admission.longest_pause_s() == 601.0
+
+
+def test_a_cancelled_call_picked_to_pause_pauses_its_session():
+    """A resumed call that `rebalance` picks to pause at its turn's end, then is cancelled
+    before it runs, pauses its session as a returned call would."""
+    admission = _admission(_token_capacity(num_blocks=1_000))
+    _idle_sessions(admission, [400, 400, 210])
+    _rebalance(admission, 0.0)  # 1,010 > 1,000: g0/s2 pauses, 800
+    assert (
+        admission.start_call(
+            "s2", session_id="g0/s2", group_id=0, num_prompt_tokens=210
+        )
+        is None
+    )
+    # g0/s0's next prompt is compacted to 100: 500 + 210 fits, so s2 resumes.
+    admission.start_call("s0", session_id="g0/s0", group_id=0, num_prompt_tokens=100)
+    assert _rebalance(admission, 1.0) == ["s2"]
+    admission.end_call("s0", num_reply_tokens=0)
+
+    # All three run, 440 + 400 + 210 = 1,050: s2 is picked to pause when its call ends.
+    admission.start_call("s0b", session_id="g0/s0", group_id=0, num_prompt_tokens=440)
+    admission.start_call("s1", session_id="g0/s1", group_id=0, num_prompt_tokens=400)
+    _rebalance(admission, 2.0)
+    # s2's caller leaves before its call is sent.
+    admission.cancel_call("s2")
+
+    assert admission.num_paused_sessions == 1
+    assert admission.charged_kv_fractions() == [pytest.approx(0.84)]
+
+
+def test_a_cancelled_waiting_call_is_forgotten():
+    admission = _admission(_token_capacity())
+    _idle_sessions(admission, _OVER)
+    _rebalance(admission, 0.0)
+    admission.start_call(
+        "waiting", session_id="g0/s20", group_id=0, num_prompt_tokens=480
+    )
+
+    admission.cancel_call("waiting")
+    admission.release_session("g0/s0", group_id=0)
+    admission.release_session("g0/s1", group_id=0)
+
+    assert _rebalance(admission, 10.0) == []
+    assert admission.num_paused_sessions == 0
