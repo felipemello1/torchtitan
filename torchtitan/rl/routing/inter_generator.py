@@ -137,7 +137,7 @@ class InterGeneratorRouter(Configurable):
 
         Example: ``InterGeneratorRouter.Config(admission=KVRoomAdmission.Config())``. It needs
         generator data parallelism 1 and engines that report ``kv_cache_capacity()`` (SGLang:
-        ``mamba_max_states_per_path`` for linear attention; see its README). Metrics:
+        a ``mamba_max_states_per_path`` cap for linear attention, 1 by default; see its README). Metrics:
         ``admission/groups_waiting``, ``admission/charged_kv_fraction``,
         ``admission/charged_state_fraction`` when GDN states have a pool of their own (SGLang
         with unified memory off), and the pause gauges (``admission/paused_sessions``,

@@ -733,11 +733,12 @@ class SGLangEngine(GenerationEngine):
             skip_server_warmup=True,
             log_level="warning",
         )
-        num_speculative_tokens = self.config.num_speculative_tokens
-        if num_speculative_tokens == 0 and any(
+        has_linear_attention = any(
             isinstance(layer.attention, LinearAttention.Config)
             for layer in model.layers
-        ):
+        )
+        num_speculative_tokens = self.config.num_speculative_tokens
+        if num_speculative_tokens == 0 and has_linear_attention:
             # KV and GDN / KDA states share one pool, so memory one does not use can
             # hold the other (see the README). SGLang builds it for hybrid models only.
             # With drafts, ReplaySSM needs SGLang's separate state pool: the unified
@@ -789,10 +790,7 @@ class SGLangEngine(GenerationEngine):
             cuda_graph_config["prefill"] = {"backend": "breakable"}
             # Attention DP keeps the linear attention extend eager, with no tables
             # (TorchTitanLinearAttnBackend.supports_prefill_graph_extend).
-            if parallelism.data_parallel_degree == 1 and any(
-                isinstance(layer.attention, LinearAttention.Config)
-                for layer in model.layers
-            ):
+            if parallelism.data_parallel_degree == 1 and has_linear_attention:
                 # At most 256 requests per prefill batch; SGLang runs the rest in the next
                 # prefill step. The prefill graphs keep a table row per request, and each
                 # row costs GPU time in every GDN or KDA layer: 1,024 rows add about 3 ms to
@@ -818,6 +816,12 @@ class SGLangEngine(GenerationEngine):
         assert server_kwargs.keys() <= _TORCHTITAN_SERVER_ARGS, (
             server_kwargs.keys() - _TORCHTITAN_SERVER_ARGS
         )
+        if has_linear_attention:
+            # Keep at most 1 GDN / KDA state per prefix-tree path, so admission can count them
+            # (kv_cache_capacity); extra_server_args may set another cap.
+            # TODO: drop once the pin passes SGLang 33731cdde, which derives this cap (1 at its
+            #   default hybrid_cache_checkpoints_level); the pinned SGLang's default is -1, no cap.
+            server_kwargs["mamba_max_states_per_path"] = 1
         server_kwargs.update(self.config.extra_server_args)
         if mooncake_master_address is not None:
             extra_config = json.loads(
@@ -848,7 +852,7 @@ class SGLangEngine(GenerationEngine):
         num_state_slots = get_schedule().max_mamba_cache_size
         # TODO: SGLang has no public field for the slots it sets aside per running request
         #   (its base 3 plus tracking slots), so this calls its private sizing method.
-        #   kv_cache_capacity's running count equals it only at mamba_max_states_per_path 2.
+        #   kv_cache_capacity's running count is 1 more at mamba_max_states_per_path 1 to 3.
         state_slots_per_request = (
             model_runner.kv_cache_configurator._calculate_mamba_ratio()
         )
@@ -918,15 +922,18 @@ class SGLangEngine(GenerationEngine):
                 num_running_states=0,
             )
 
-        # SGLang's soft cap on the states cached per prefix-tree path bounds what an idle
-        # session keeps; -1, its default, keeps every state.
-        num_idle_states = self._scheduler.server_args.mamba_max_states_per_path
-        if num_idle_states == -1:
+        # SGLang's soft cap on the states per prefix-tree path (-1: none) skips forks and states
+        # a call holds (MambaComponent._evict_excess_path_states). So even at 1 an idle session
+        # keeps 3: its last state, the one its last call held, and its group prompt's (a fork, or
+        # held by a sibling's call), which the group shares but each session is charged.
+        states_per_path = self._scheduler.server_args.mamba_max_states_per_path
+        if states_per_path == -1:
             raise ValueError(
                 "Admission counts the linear attention (GDN, KDA) states an idle session "
-                "keeps, but SGLang keeps every state: set extra_server_args="
-                '{"mamba_max_states_per_path": 2}, its soft cap per prefix-tree path'
+                "keeps, but extra_server_args sets mamba_max_states_per_path=-1, which keeps "
+                "every state: leave it unset (the engine caps it at 1) or set a cap"
             )
+        num_idle_states = max(states_per_path, 3)
 
         # A running request takes a live slot and its tracking slots, and its session's cached
         # states stay.

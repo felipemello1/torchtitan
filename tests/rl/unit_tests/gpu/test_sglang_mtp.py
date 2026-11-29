@@ -420,7 +420,6 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
             extra_server_args={
                 "max_total_tokens": cls.MAX_TOTAL_TOKENS,
                 "max_mamba_cache_size": cls.NUM_STATE_SLOTS,
-                "mamba_max_states_per_path": 2,
             },
         ).build(
             model=generator_model,

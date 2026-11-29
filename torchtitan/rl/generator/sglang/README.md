@@ -225,15 +225,17 @@ session's last turn (prompt and reply, without the reply's last token, which has
 no KV yet), rounded down to the 64-token state snapshots of linear attention
 models, when the new prompt starts with that part.
 
-Linear attention models keep every GDN or KDA state SGLang caches, unless
-`extra_server_args` sets `mamba_max_states_per_path`, SGLang's soft cap on the
-states cached per prefix-tree path (it never evicts a path's tail, a fork or a
-locked state). KV room admission (`InterGeneratorRouter.Config.admission`)
-needs that cap to count an idle session's states. At 2, a session keeps about
-2 of its own: its newest prompt's checkpoint and its reply's end. A turn that
-extends the history hits all of it; a turn that rewrites older replies (for
-example, stripped thinking) prefills them again. A sibling that starts after
-another sibling finished a later turn prefills the shared prompt again.
+For linear attention models the engine sets `mamba_max_states_per_path`,
+SGLang's soft cap on the GDN or KDA states cached per prefix-tree path, to 1;
+`extra_server_args` may set another cap. KV room admission
+(`InterGeneratorRouter.Config.admission`) needs a cap to count an idle
+session's states. The cap never evicts a path's tail, a fork or a state a
+running call holds, so at 1 a session keeps up to 3: its reply's end, its last
+prompt's checkpoint, and its group prompt's state while that is a fork or a
+sibling's call holds it. A turn that extends the history hits all of it; a
+turn that rewrites older replies (for example, stripped thinking) prefills them
+again. A sibling that starts after another sibling finished a later turn
+prefills the shared prompt again.
 
 ## Rollout groups
 

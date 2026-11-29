@@ -860,8 +860,6 @@ class TestSGLangBitwiseParityGDN(SGLangBitwiseParityTestBase):
     sync_weights_from_trainer = True
     # Tests 4 and 5 then cover the reset path (retract, flush, continue).
     reset_kv_cache_on_model_state_dict_load = True
-    # Admission counts an idle session's states only with SGLang's cap per prefix-tree path set.
-    extra_server_args = {"mamba_max_states_per_path": 2}
 
     def test_runs_on_unified_memory(self):
         """The engine runs GDN models on SGLang's unified pool, not on separate KV
@@ -873,8 +871,9 @@ class TestSGLangBitwiseParityGDN(SGLangBitwiseParityTestBase):
         )
 
     def test_kv_cache_capacity_needs_the_states_cap(self):
-        """Without SGLang's cap on the states per prefix-tree path (-1, its default),
-        `kv_cache_capacity()` can't bound an idle session's states, so it raises."""
+        """Without SGLang's cap on the states per prefix-tree path (-1, set through
+        extra_server_args), `kv_cache_capacity()` can't bound an idle session's states, so it
+        raises."""
         uncapped = SimpleNamespace(mamba_max_states_per_path=-1)
         with mock.patch.object(self.engine._scheduler, "server_args", uncapped):
             with self.assertRaisesRegex(ValueError, "mamba_max_states_per_path"):
@@ -882,8 +881,8 @@ class TestSGLangBitwiseParityGDN(SGLangBitwiseParityTestBase):
 
     def test_kv_cache_capacity_bounds_what_sglang_holds(self):
         """The GDN states 2 sessions of one group keep stay within `kv_cache_capacity()`'s
-        charge, over 3 turns. Session 0's third prompt rewrites its last reply (as stripped
-        thinking would); session 1's extends its history:
+        charge, over 3 turns. Their group prompt's state is a fork. Session 0's third prompt
+        rewrites its last reply (as stripped thinking would); session 1's extends its history:
 
             idle     states on each session's path <= num_idle_states, a shared one counted on each
             running  state slots in use <= num_running_states per session
@@ -928,10 +927,18 @@ class TestSGLangBitwiseParityGDN(SGLangBitwiseParityTestBase):
         group_id = len(self.prompt_ids)
         # SGLang caches states at multiples of this interval. Replies span 2, so each turn
         # caches one at its prompt's end and one at its reply's end.
-        num_reply_tokens = 2 * scheduler.server_args.mamba_track_interval
-        shared_prompt = self.prompt_ids[0]
-        suffix = shared_prompt[: self.NEXT_TURN_SUFFIX_LENGTH]
-        prompts = [shared_prompt, shared_prompt]
+        track_interval = scheduler.server_args.mamba_track_interval
+        num_reply_tokens = 2 * track_interval
+
+        # The group prompt ends on a cached state and the sessions differ from the next token
+        # on, as sampled replies would, so that state is a fork: mamba_max_states_per_path
+        # never evicts it.
+        first_prompt = self.prompt_ids[0]
+        group_prompt = first_prompt[
+            : len(first_prompt) // track_interval * track_interval
+        ]
+        suffix = first_prompt[: self.NEXT_TURN_SUFFIX_LENGTH]
+        prompts = [group_prompt + suffix[:1], group_prompt + suffix[1:2]]
         for turn in range(3):
             resume_depths = [
                 max(
@@ -976,7 +983,7 @@ class TestSGLangBitwiseParityGDN(SGLangBitwiseParityTestBase):
                 )
             results = [finished[request.request_id] for request in requests]
 
-            # Turn 0's second request may reuse the first one's prompt in the same batch.
+            # Turn 0's second request may reuse the group prompt the first one cached.
             if turn > 0 and dist.get_rank() == 0:
                 self.assertEqual(
                     [result.metrics_inputs.num_cached_tokens for result in results],
@@ -1010,7 +1017,6 @@ class TestSGLangBitwiseParityGDNHiCache(TestSGLangBitwiseParityGDN):
     host memory."""
 
     extra_server_args = {
-        "mamba_max_states_per_path": 2,
         "enable_hierarchical_cache": True,
         "hicache_size": 8,
     }
