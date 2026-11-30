@@ -11,15 +11,32 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+import torch
 from torchtitan.rl.generator.vllm import simple_cpu_offload_connector
 from torchtitan.rl.generator.vllm.simple_cpu_offload_connector import (
     SimpleCPUOffloadConnector,
 )
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+from vllm.v1.core.kv_cache_utils import (
+    get_request_block_hasher,
+    init_none_hash,
+    make_block_hash_with_group_id,
+)
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    KVCacheTensor,
+)
 from vllm.v1.metrics.stats import PrefillStats
-from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadMetadata
+from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import Request
+from vllm.v1.simple_kv_offload.manager import SimpleCPUOffloadScheduler
+from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadWorkerMetadata
 
 
 @pytest.mark.parametrize("finished_hashes", [(b"a", b"z"), (b"z", b"a")])
@@ -217,18 +234,107 @@ def test_broken_chain_counts_a_hole_and_a_missing_gdn_state(hash_block_size):
     assert connector.num_broken_chain_tokens == {"hole": 80, "no_state": 32}
 
 
-def test_store_and_load_counts_add_up_over_steps():
-    connector = _connector(
-        BlockPool(4, True, 16),
-        build_connector_meta=lambda output: SimpleCPUOffloadMetadata(
-            load_gpu_blocks=[1],
-            load_cpu_blocks=[2],
-            store_gpu_blocks=[3, 4],
-            store_cpu_blocks=[5, 6],
-        ),
+def _lazy_cpu_offload(num_gpu_blocks: int, num_cpu_blocks: int):
+    """Our connector over vLLM's real lazy CPU offload manager and a real GPU pool: one attention
+    KV group of 16-token blocks."""
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_gpu_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=num_gpu_blocks * spec.page_size_bytes,
+                layers=["attn"],
+                layer_stride=0,
+                block_stride=spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(["attn"], spec)],
+    )
+    vllm_config = SimpleNamespace(
+        kv_events_config=None,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, world_size=1),
+        model_config=SimpleNamespace(max_model_len=256),
+        max_in_flight_tokens=None,
+        speculative_config=None,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=64),
+    )
+    manager = SimpleCPUOffloadScheduler(
+        vllm_config,
+        kv_cache_config,
+        cpu_capacity_bytes=num_cpu_blocks * spec.page_size_bytes,
+        scheduler_block_size=16,
+        hash_block_size=16,
+        lazy_offload=True,
     )
 
-    connector.build_connector_meta(None)
-    connector.build_connector_meta(None)
+    def init(connector, *_):
+        connector.scheduler_manager = manager
 
-    assert (connector.num_stored_blocks, connector.num_loaded_blocks) == (4, 2)
+    with (
+        patch.object(
+            simple_cpu_offload_connector.VllmSimpleCPUOffloadConnector,
+            "__init__",
+            new=init,
+        ),
+        patch.object(
+            simple_cpu_offload_connector,
+            "get_tp_group",
+            return_value=SimpleNamespace(world_size=1),
+        ),
+    ):
+        connector = SimpleCPUOffloadConnector(Mock(), Mock(), Mock())
+    gpu_pool = BlockPool(num_gpu_blocks, True, 16)
+    connector.bind_gpu_block_pool(gpu_pool)
+    return connector, gpu_pool
+
+
+def _request(request_id: str, num_tokens: int) -> Request:
+    return Request(
+        request_id=request_id,
+        prompt_token_ids=list(range(num_tokens)),
+        sampling_params=SamplingParams(max_tokens=8),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(16, sha256),
+    )
+
+
+def _step_output() -> SimpleNamespace:
+    """The scheduler output fields vLLM's lazy `build_connector_meta` reads."""
+    return SimpleNamespace(preempted_req_ids=set())
+
+
+def test_store_and_load_counts_follow_vllms_lazy_offload():
+    init_none_hash(sha256)
+    connector, gpu_pool = _lazy_cpu_offload(num_gpu_blocks=8, num_cpu_blocks=4)
+    # A finished request's 2 full blocks, hashed, in the GPU free queue.
+    first = _request("first", 33)
+    gpu_blocks = gpu_pool.get_new_blocks(2)
+    for gpu_block, block_hash in zip(gpu_blocks, first.block_hashes):
+        gpu_pool._insert_block_hash(
+            make_block_hash_with_group_id(block_hash, 0), gpu_block, num_tokens=16
+        )
+    gpu_pool.free_blocks(reversed(gpu_blocks))
+
+    # The lazy walk copies both to the CPU; the store completes.
+    store = connector.build_connector_meta(_step_output())
+    connector.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(
+                {store.store_event: 1}
+            )
+        )
+    )
+
+    # The GPU copies go; a prompt with the same 32-token prefix loads them from the CPU.
+    gpu_pool.evict_blocks({gpu_block.block_id for gpu_block in gpu_blocks})
+    second = _request("second", 40)
+    num_cpu_hit_tokens, _ = connector.get_num_new_matched_tokens(second, 0)
+    connector.update_state_after_alloc(
+        second, KVCacheBlocks((gpu_pool.get_new_blocks(3),)), num_cpu_hit_tokens
+    )
+    connector.build_connector_meta(_step_output())
+
+    assert (connector.num_stored_blocks, connector.num_loaded_blocks) == (2, 2)
+    assert connector.num_loaded_tokens == 32

@@ -1174,7 +1174,7 @@ class VLLMEngine(GenerationEngine):
             last step (5 in total), 37 sessions released, reusable history: 8765432 tokens,
             0.42% computed, host-loaded: 1.10% of 9876543 prompt tokens, preemptions: 0
             Session KV after step 12: 52 live sessions; evicted so far: ...
-            CPU KV cache after step 12, so far: 5000 blocks stored, 40 loaded; ...
+            CPU KV cache after step 12, so far, blocks of all KV groups: 5000 stored, 40 loaded; ...
 
         Host-loaded tokens count when a request is admitted, prompt tokens when it finishes.
         """
@@ -1212,9 +1212,10 @@ class VLLMEngine(GenerationEngine):
         connector = self._offload_connector
         if connector is not None:
             logger.info(
-                "CPU KV cache after step %d, so far: %d blocks stored, %d loaded; hashed GPU "
-                "blocks vLLM reused for new KV: %d with a CPU copy, %d without; broken prefix "
-                "chains: %d hole (%d tokens), %d no_state (%d tokens)",
+                "CPU KV cache after step %d, so far, blocks of all KV groups: %d stored, %d "
+                "loaded; hashed GPU blocks vLLM reused for new KV: %d with a CPU copy, %d "
+                "without; broken prefix chains (attention blocks): %d hole (%d tokens), %d "
+                "no_state (%d tokens)",
                 step,
                 connector.num_stored_blocks,
                 connector.num_loaded_blocks,

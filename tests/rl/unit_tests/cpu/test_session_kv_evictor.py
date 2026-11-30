@@ -18,7 +18,7 @@ from torchtitan.rl.generator.engine import KVCacheCapacity
 from torchtitan.rl.generator.vllm.engine import VLLMEngine
 from torchtitan.rl.generator.vllm.session_kv_evictor import VLLMSessionKVEvictor
 from torchtitan.rl.generator.vllm.simple_cpu_offload_connector import (
-    _CPUCopyEvictionCounter,
+    _GPUBlockReuseCounter,
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
@@ -272,7 +272,7 @@ def test_the_evictors_drops_are_not_counted_as_vllm_reusing_hashed_blocks(
 ):
     # The CPU offload connector counts the hashed blocks vLLM reuses with this collector.
     num_reused = {"with_cpu_copy": 0, "without_cpu_copy": 0}
-    manager.block_pool.metrics_collector = _CPUCopyEvictionCounter(
+    manager.block_pool.metrics_collector = _GPUBlockReuseCounter(
         cpu_block_pool=BlockPool(4, True, BLOCK), counts=num_reused
     )
     for session_id, group_id, first_token in (("live", 0, 0), ("ended", 1, 500)):

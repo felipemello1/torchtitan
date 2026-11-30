@@ -41,9 +41,10 @@ class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
 
         num_stored_blocks, num_loaded_blocks      blocks copied to / from the CPU, all KV groups
         num_reused_gpu_blocks[with_cpu_copy|without_cpu_copy]
-                                                  hashed GPU blocks vLLM reused for new KV
-        num_broken_chain_requests[hole|no_state]  prompts whose hit stopped before blocks on
-        num_broken_chain_tokens[hole|no_state]    the CPU (`_count_broken_chain`)
+                                                  hashed GPU blocks vLLM reused for new KV, all KV groups
+        num_broken_chain_requests[hole|no_state]  prompts whose prefix hit stopped before attention blocks
+                                                  the CPU holds (`_count_broken_chain`)
+        num_broken_chain_tokens[hole|no_state]    their tokens, from the hit's end to the last CPU block
     """
 
     def __init__(
@@ -78,10 +79,11 @@ class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
                 "pool's metrics_collector, which vLLM's kv_cache_metrics already uses: turn "
                 "ObservabilityConfig.kv_cache_metrics off"
             )
+
         self._gpu_block_pool = gpu_block_pool
         # TODO: drop this collector once vLLM's SimpleCPU metrics (vllm-project/vllm#57251)
         # count GPU blocks reused without a CPU copy.
-        gpu_block_pool.metrics_collector = _CPUCopyEvictionCounter(
+        gpu_block_pool.metrics_collector = _GPUBlockReuseCounter(
             cpu_block_pool=self.scheduler_manager.cpu_block_pool,
             counts=self.num_reused_gpu_blocks,
         )
@@ -223,7 +225,7 @@ class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
         self.num_broken_chain_tokens[cause] += num_lost_blocks * block_size
 
 
-class _CPUCopyEvictionCounter(KVCacheMetricsCollector):
+class _GPUBlockReuseCounter(KVCacheMetricsCollector):
     """Count hashed GPU blocks the allocator reuses, by whether the CPU cache holds a copy.
 
     vLLM's `BlockPool` calls `on_block_evicted` on each block it hands out, before it drops the
@@ -233,7 +235,7 @@ class _CPUCopyEvictionCounter(KVCacheMetricsCollector):
     Example:
 
         counts = {"with_cpu_copy": 0, "without_cpu_copy": 0}
-        gpu_pool.metrics_collector = _CPUCopyEvictionCounter(cpu_block_pool=cpu_pool, counts=counts)
+        gpu_pool.metrics_collector = _GPUBlockReuseCounter(cpu_block_pool=cpu_pool, counts=counts)
         gpu_pool.get_new_blocks(2)  # reuses a hashed block with a CPU copy and an unhashed one
         # counts -> {"with_cpu_copy": 1, "without_cpu_copy": 0}
     """

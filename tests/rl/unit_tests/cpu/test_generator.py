@@ -625,9 +625,10 @@ def test_log_stats_logs_the_cpu_kv_cache_counters(caplog):
         engine.log_stats(step=3)
 
     assert (
-        "CPU KV cache after step 3, so far: 500 blocks stored, 4 loaded; hashed GPU blocks vLLM "
-        "reused for new KV: 300 with a CPU copy, 20 without; broken prefix chains: 2 hole "
-        "(80 tokens), 1 no_state (32 tokens)" in caplog.text
+        "CPU KV cache after step 3, so far, blocks of all KV groups: 500 stored, 4 loaded; "
+        "hashed GPU blocks vLLM reused for new KV: 300 with a CPU copy, 20 without; broken "
+        "prefix chains (attention blocks): 2 hole (80 tokens), 1 no_state (32 tokens)"
+        in caplog.text
     )
 
 

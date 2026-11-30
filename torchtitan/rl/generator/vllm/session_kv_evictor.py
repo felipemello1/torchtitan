@@ -547,6 +547,7 @@ class VLLMSessionKVEvictor:
                     evicted.append(block)
         # Block id order, so every TP rank leaves the same free queue.
         free_block_queue.prepend_n(sorted(evicted, key=lambda block: block.block_id))
+
         self._block_pool.metrics_collector = metrics_collector
         if live_session:
             self.num_evicted_live_session_blocks += len(evicted)
