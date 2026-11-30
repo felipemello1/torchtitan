@@ -9,6 +9,8 @@
 the generator computes attention with the trainer's kernel whatever the engine. An fp8 KV
 cache instead calls FA4's fp8 forward, which the trainer does not run."""
 
+import functools
+import inspect
 from typing import Any
 
 import torch
@@ -33,6 +35,7 @@ def paged_varlen_attention_out(
     window_size: tuple[int, int],
     enable_gqa: bool,
     return_lse: bool,
+    query_len_in_heads: int = 1,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Causal varlen attention of new query tokens over a paged KV cache, written into ``out``.
 
@@ -51,11 +54,20 @@ def paged_varlen_attention_out(
         window_size: ``(left, right)`` attention window; ``(-1, 0)`` is full causal.
         enable_gqa: Whether ``num_heads`` is a multiple of ``num_kv_heads`` > 1.
         return_lse: Also return the ``(num_heads, num_tokens)`` logsumexp.
+        query_len_in_heads: fp8 single-token rows only: each KV head's query heads hold this
+            many tokens, token-major; token j sees keys up to
+            ``seqused_k - query_len_in_heads + j``. Needs ``fa4_takes_query_len_in_heads``.
 
     Returns:
         The written ``out[:num_tokens]``, and the logsumexp with ``return_lse``.
     """
-    if key_cache.dtype == torch.float8_e4m3fn:
+    is_fp8 = key_cache.dtype == torch.float8_e4m3fn
+    if query_len_in_heads > 1 and not is_fp8:
+        raise ValueError(
+            f"query_len_in_heads={query_len_in_heads} needs an fp8 e4m3 KV cache, got "
+            f"{key_cache.dtype}"
+        )
+    if is_fp8:
         # TODO: call torch's `varlen_attn_out` with fp8 descales once pytorch/pytorch#206590
         # lands; until then, call FA4's private `_flash_attn_fwd` with the arguments torch's FA4
         # bridge passes (torch/nn/attention/_fa4.py).
@@ -82,6 +94,11 @@ def paged_varlen_attention_out(
             num_splits=1 if torch.are_deterministic_algorithms_enabled() else 0,
             return_lse=return_lse,
             out=out,
+            **(
+                {"query_len_in_heads": query_len_in_heads}
+                if query_len_in_heads > 1
+                else {}
+            ),
         )
         return (out, lse) if return_lse else out
 
@@ -132,3 +149,11 @@ def paged_varlen_attention_out(
             seqused_k=seqused_k,
             **extra_kwargs,
         )
+
+
+@functools.cache
+def fa4_takes_query_len_in_heads() -> bool:
+    """Whether FA4's forward hides each packed query token's later keys (`query_len_in_heads`)."""
+    from flash_attn.cute.interface import _flash_attn_fwd
+
+    return "query_len_in_heads" in inspect.signature(_flash_attn_fwd).parameters

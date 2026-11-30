@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from torchtitan.rl.generator.attention.attention import fa4_takes_query_len_in_heads
 from torchtitan.rl.generator.vllm.attention import attention
 from torchtitan.rl.generator.vllm.attention.attention import (
     TorchTitanVarlenInnerAttentionImpl,
@@ -30,7 +31,7 @@ pytestmark = pytest.mark.skipif(
     [
         # 8 rows of 1 + 3 tokens; the 30k row gets KV splits; a padded row (seq_len 0).
         ([4] * 8, [4, 130, 1000, 257, 30_000, 0, 513, 2_048], True, 1),
-        # Fewer than 8 verify rows: one FA4 varlen call.
+        # Fewer than 8 verify rows: one FA4 varlen call, or one SwapAB call for fp8 rows.
         ([4, 4, 4], [130, 30_000, 257], True, 1),
         # A leading 1-token row: FA4's decode call for it, the varlen call for the rest.
         ([1, 4, 4], [257, 130, 30_000], False, 2),
@@ -44,11 +45,16 @@ def test_forward_matches_causal_attention(
 
     vLLM passes max_model_len as max_seq_len when it captures FULL graphs. An fp8 cache holds
     K and V in e4m3 and the query arrives in e4m3, as vLLM writes them with its scales of 1.
-    fp8 verify steps make one varlen call with the step's rows (max_seqlen_q 4) at any row count.
+    fp8 verify steps make one SwapAB call (`query_len_in_heads` 4) at any row count.
     """
     is_fp8 = kv_cache_dtype == "fp8"
-    # 8: the impl's row cutoff (`_MIN_VERIFY_ROWS_ON_DECODE_KERNEL`).
-    takes_decode_kernel = is_uniform_verify and not is_fp8 and len(query_lens) >= 8
+    is_one_call = is_fp8 and is_uniform_verify
+    if is_one_call and not fa4_takes_query_len_in_heads():
+        pytest.skip(
+            "fp8 verify rows need an FA4 whose forward takes query_len_in_heads"
+        )
+    # 8: the impl's row cutoff (`_MIN_VERIFY_ROWS_ON_DECODE_KERNEL`) for bf16 rows.
+    takes_decode_kernel = is_uniform_verify and (is_one_call or len(query_lens) >= 8)
     max_seq_len = 262144  # Qwen3.8-27B's max_model_len
     torch.manual_seed(0)
     device = torch.device("cuda")
@@ -132,9 +138,10 @@ def test_forward_matches_causal_attention(
         impl.forward(layer, query, None, None, stored_cache, metadata, output=output)
     assert verify_rows_as_decode.called == takes_decode_kernel
     assert fa4_calls.call_count == num_fa4_calls
-    if is_fp8 and is_uniform_verify:
-        assert fa4_calls.call_args.kwargs["max_seqlen_q"] == 4
-        assert fa4_calls.call_args.kwargs["cu_seqlens_q"] is metadata.query_start_loc
+    query_lens_in_heads = [
+        call.kwargs.get("query_len_in_heads", 1) for call in fa4_calls.call_args_list
+    ]
+    assert (4 in query_lens_in_heads) == is_one_call
 
     for row, (num_queries, num_keys) in enumerate(zip(query_lens, seq_lens)):
         if num_keys == 0:

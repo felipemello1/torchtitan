@@ -41,6 +41,7 @@ from torchtitan.models.common.attention.gdn import GDN
 from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRuntime
+from torchtitan.rl.generator.attention.attention import fa4_takes_query_len_in_heads
 from torchtitan.rl.generator.engine import (
     GenerationEngine,
     KVCacheCapacity,
@@ -294,6 +295,8 @@ class VLLMEngine(GenerationEngine):
           replays a FULL graph; the drafter replays piecewise graphs (`VLLMCudaGraphConfig.mode`).
         - Prefix-cache hits keep their last KV block (vLLM's `disable_eagle_block_drop`), so a
           turn recomputes only its new tokens.
+        - With `kv_cache_dtype="fp8"`, needs an FA4 whose forward takes `query_len_in_heads`
+          (verify rows run as one SwapAB call).
         - Not supported with `debug.batch_invariant`, generator data parallelism > 1,
           models with a vision encoder or non-CUDA devices. `add_requests` rejects prompts
           under 2 tokens."""
@@ -420,6 +423,16 @@ class VLLMEngine(GenerationEngine):
                 raise ValueError(
                     "kv_cache_dtype='fp8' is untested with MLA attention, but layers "
                     f"{mla_layers[:2]} use it; set kv_cache_dtype='auto'"
+                )
+            if config.num_speculative_tokens > 0 and not fa4_takes_query_len_in_heads():
+                # fp8 verify rows run as one FA4 call with query_len_in_heads (`_verify_rows_as_decode`).
+                # TODO: once a released FA4 takes query_len_in_heads (Dao-AILab/flash-attention#3217),
+                #   raise the FA4 floor pin and drop this check.
+                raise RuntimeError(
+                    f"kv_cache_dtype='fp8' with num_speculative_tokens={config.num_speculative_tokens} "
+                    "needs an FA4 whose forward takes query_len_in_heads (fp8 SwapAB verify rows). "
+                    "Install an FA4 with query_len_in_heads (Dao-AILab/flash-attention#3217), or set "
+                    "num_speculative_tokens=0 or kv_cache_dtype='auto'"
                 )
         if config.num_speculative_tokens > 0 and vision_processor is not None:
             # TODO: vLLM's drafter reads the image token id from the target's config
