@@ -26,6 +26,7 @@ from vllm.config import AttentionConfig
 from vllm.distributed import get_world_group
 from vllm.exceptions import VLLMClientError
 from vllm.inputs import EngineInput
+from vllm.logprobs import FlatLogprobs
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.cache import LRUCache
@@ -471,8 +472,14 @@ class VLLMEngine(GenerationEngine):
             generator_name=generator_name,
         )
         tp_degree = parallelism.tensor_parallel_degree
+        # TP rank 0 logs what all ranks do alike, e.g. an abort, once.
+        self._is_tp_rank_0 = rank % tp_degree == 0
+        self._generator_name = generator_name
+        # Requests aborted for a non-finite logprob: in total, and at the last `log_stats`.
+        self._num_non_finite_aborts = 0
+        self._num_non_finite_aborts_at_last_log = 0
         stat_loggers = None
-        if rank % tp_degree == 0:
+        if self._is_tp_rank_0:
             stat_loggers = self._build_stat_loggers(
                 StatLoggerContext(
                     rank=rank,
@@ -879,8 +886,99 @@ class VLLMEngine(GenerationEngine):
             # still have queued async outputs and KV completions to drain.
         with torch.no_grad():
             request_outputs = self._engine.step()
+
+        finished_requests = []
+        for request_output in request_outputs:
+            completion_output = request_output.outputs[0]
+            # A request can finish in the step that gave it its non-finite logprob.
+            if math.isfinite(completion_output.cumulative_logprob):
+                finished_requests.append(_finished_request(request_output))
+            else:
+                finished_requests.append(
+                    self._aborted_request(
+                        request_output.request_id,
+                        num_tokens=len(completion_output.token_ids),
+                        logprobs=completion_output.logprobs,
+                    )
+                )
+        finished_requests += self._abort_running_requests_with_non_finite_logprobs()
+
         self._session_kv_evictor.after_step()
-        return [_finished_request(request_output) for request_output in request_outputs]
+        return finished_requests
+
+    def _abort_running_requests_with_non_finite_logprobs(self) -> list[FinishedRequest]:
+        """Abort each running request whose summed logprob is NaN or -inf, and return it with finish
+        reason "abort".
+
+        Example: a request whose logits turned NaN samples token 0 at a NaN logprob on every step
+        until its context fills, for hours. NaN stays in the running sum, so it is caught at once:
+
+            running sums:  {"g3/r1-a9f": -812.4, "g7/r0-c21": nan}
+            -> vLLM drops "g7/r0-c21"; returns FinishedRequest(request_id="g7/r0", token_ids=[],
+               finish_reason="abort"), which the caller's `generate` returns
+        """
+        # TODO: find why logprobs turn non-finite: ~40 requests per hour over 16 engines with an fp8 KV
+        # cache and 3 MTP draft tokens (candidates: vllm-project/vllm#62800, #67717). Until then this
+        # check ends such a request at once, so no non-finite logprob leaves the engine.
+        # No collective: every TP rank samples from the same full logits, so all ranks abort the same
+        # requests in the same step (not tested at TP > 1).
+        non_finite_states = [
+            state
+            for state in self._engine.output_processor.request_states.values()
+            # `_build_sampling_params` always asks for logprobs, so every sum starts at 0.0, never None.
+            if not math.isfinite(state.logprobs_processor.cumulative_logprob)
+        ]
+        if not non_finite_states:
+            return []
+
+        # vLLM's in-process abort sends no output: the returned requests answer the waiting calls.
+        # It takes vLLM's internal ids (ours plus a random suffix); the replies use ours.
+        self._engine.abort_request(
+            [state.request_id for state in non_finite_states], internal=True
+        )
+        return [
+            self._aborted_request(
+                state.external_req_id,
+                num_tokens=state.detokenizer.num_output_tokens(),
+                logprobs=state.logprobs_processor.logprobs,
+            )
+            for state in non_finite_states
+        ]
+
+    def _aborted_request(
+        self, request_id: str, *, num_tokens: int, logprobs: FlatLogprobs
+    ) -> FinishedRequest:
+        """Log the abort of a request whose summed logprob is not finite, and return it with finish
+        reason "abort" and no tokens: none of them can train.
+
+        Example log line, the last of 812 generated tokens has the first NaN or -inf logprob:
+            gen3: aborted request g7/r0: the first NaN or -inf logprob is at generated token index
+            811 of 812
+        """
+        self._num_non_finite_aborts += 1
+        if self._is_tp_rank_0:
+            # The sampled token's logprob comes first in each position's entries.
+            position = next(
+                (
+                    position
+                    for position, start in enumerate(logprobs.start_indices)
+                    if not math.isfinite(logprobs.logprobs[start])
+                ),
+                "unknown",
+            )
+            logger.warning(
+                f"{self._generator_name}: aborted request {request_id}: the first NaN or -inf "
+                f"logprob is at generated token index {position} of {num_tokens}"
+            )
+        return FinishedRequest(
+            request_id=request_id,
+            token_ids=[],
+            token_logprobs=[],
+            finish_reason="abort",
+            metrics_inputs=RequestMetricsInputs(
+                num_cached_tokens=None, has_stats=False
+            ),
+        )
 
     def release_sessions(self, session_ids: list[str], group_ids: list[int]) -> None:
         if not session_ids and not group_ids:
@@ -942,6 +1040,18 @@ class VLLMEngine(GenerationEngine):
         )
 
     def log_stats(self, step: int) -> None:
+        num_new_aborts = (
+            self._num_non_finite_aborts - self._num_non_finite_aborts_at_last_log
+        )
+        self._num_non_finite_aborts_at_last_log = self._num_non_finite_aborts
+        logger.info(
+            "%s at step %d: %d requests aborted for a non-finite logprob since the last step "
+            "(%d in total)",
+            self._generator_name,
+            step,
+            num_new_aborts,
+            self._num_non_finite_aborts,
+        )
         logger.info(
             "Session KV at step %d: %d live sessions; evicted so far: %d blocks of ended "
             "sessions and replaced requests, %d blocks live sessions no longer need",
