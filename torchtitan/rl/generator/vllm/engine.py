@@ -15,7 +15,7 @@ import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -91,9 +91,11 @@ def add_extra_vllm_engine_args(
         "max_num_batched_tokens": "Generator.Config.max_num_batched_tokens",
         "max_logprobs": "ScoreCentering.Config.num_topk_logprobs",
         "compilation_config": "VLLMEngine.Config.cuda_graph",
+        "kv_cache_dtype": "VLLMEngine.Config.kv_cache_dtype",
         "kv_transfer_config": "VLLMEngine.Config.kv_offload",
         "seed": "Generator.Config.debug.seed",
         "watermark": "VLLMEngine.Config.watermark",
+        "speculative_config": "VLLMEngine.Config.num_speculative_tokens",
     }
     owned_keys = sorted(
         extra_engine_args.keys()
@@ -137,6 +139,15 @@ def _validate_platform(
         raise ValueError(
             f"debug.batch_invariant is only verified on CUDA, got {device_type}."
         )
+
+    # Only TorchTitanGPUWorker installs TorchTitanEagleProposer. vLLM's own drafter
+    # looks up HF names (`model.embed_tokens`) that TorchTitan's model doesn't have.
+    if config.num_speculative_tokens > 0:
+        raise ValueError(
+            f"num_speculative_tokens={config.num_speculative_tokens} needs CUDA, "
+            f"got {device_type}."
+        )
+
     # TorchTitan's GDN/KDA backend runs Attention Gym's paged linear-attention
     # kernels, which are only verified on CUDA.
     if any(
@@ -144,6 +155,32 @@ def _validate_platform(
     ):
         raise ValueError(
             f"GDN/KDA linear attention is only verified on CUDA, got {device_type}."
+        )
+
+
+def _enable_breakable_cuda_graphs() -> None:
+    """Turn on vLLM's breakable CUDA graphs: piecewise graphs that run attention eagerly,
+    which the MTP drafter replays.
+
+    vLLM makes its attention op a graph break when it imports the op, and only if this
+    variable is set then. Raises if the op was imported before.
+    """
+    # TODO: drop the import check once the pin reaches vLLM v0.33+, where graph breaks are
+    # decided at call time (our pin, vLLM 9f03b510c from 2026-09-13, decides them at import).
+    # Keep the variable until vLLM honors an explicit CompilationConfig.use_breakable_cudagraph
+    # (https://github.com/felipemello1/vllm/issues/3).
+    os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "1"
+    from vllm.compilation import breakable_cudagraph
+    from vllm.model_executor.layers.attention import attention as vllm_attention
+
+    attention_op = vllm_attention.unified_attention_with_output
+    # The wrapper that `eager_break_during_capture` returns is defined in breakable_cudagraph.py.
+    # If vLLM moves it, this check raises on a wrapped op.
+    if attention_op.__code__.co_filename != breakable_cudagraph.__file__:
+        raise RuntimeError(
+            "num_speculative_tokens > 0 with cuda_graph.mode='FULL' needs vLLM's attention "
+            "op to be a graph break, but vLLM imported it before VLLM_USE_BREAKABLE_CUDAGRAPH "
+            "was set: set VLLM_USE_BREAKABLE_CUDAGRAPH=1 at process start"
         )
 
 
@@ -197,6 +234,27 @@ class VLLMEngine(GenerationEngine):
             no request running: admitted at any watermark
         """
 
+        kv_cache_dtype: Literal["auto", "fp8"] = "auto"
+        """KV cache element type:
+
+            "auto"   the model dtype (bf16); attention runs the trainer's kernel
+            "fp8"    e4m3 with scale 1; the query is quantized to e4m3 too, and attention
+                     runs FA4's fp8 forward (varlen attention on the SM100 family only;
+                     vLLM's flex backend refuses fp8)
+
+        fp8 vs auto:
+
+            KV cache full, or long unique contexts   fp8: 2x tokens fit, decode reads half the bytes
+            many requests sharing long prompts       auto: fp8 decode can be slower
+                                                     (see `paged_varlen_attention_out`)
+            trainer-vs-generator logprob gap         fp8: ~2.3x auto's mean abs diff, ~3.5x k3 KL
+            a hybrid model's KV block                fp8: ~2x the tokens per block (Qwen3.8-27B:
+                                                     896 -> 1,664), so prefix-cache hits are coarser
+
+        Ratios from an offline rescoring (Qwen3.8-27B, temperature 1). A run's step-1
+        `bit_wise/logprob_diff/mean` gives its own fp8 floor.
+        """
+
         kv_offload: SimpleCPUKVOffloadConfig | MooncakeStoreKVOffloadConfig | None = (
             None
         )
@@ -214,6 +272,22 @@ class VLLMEngine(GenerationEngine):
         stat_logger: VllmOtelStatLogger.Config | None = None
         """Optional logger instantiated on TP rank 0 to export vLLM metrics."""
 
+        num_speculative_tokens: int = 0
+        """Tokens the checkpoint's MTP head drafts per decode step; 0: off. The target
+        verifies them with rejection sampling, so the output follows the target's
+        distribution and the logprobs are the target's. Example: 3 emits 1 to 4 tokens
+        per step.
+
+        - Drafts: Qwen3.5-architecture MTP heads (vLLM's `Qwen3_5MTP`); others raise.
+        - Weights: the draft shares the target's embedding and lm_head storage, so it sees
+          their updates. Its own layers (`mtp.*`) keep the checkpoint's weights, so
+          acceptance can fall as the policy drifts.
+        - With `cuda_graph.mode="FULL"`, every target step up to the largest capture size
+          replays a FULL graph; the drafter replays piecewise graphs (`VLLMCudaGraphConfig.mode`).
+        - Not supported with `debug.batch_invariant`, generator data parallelism > 1,
+          models with a vision encoder or non-CUDA devices. `add_requests` rejects prompts
+          under 2 tokens."""
+
         @property
         def uses_mooncake_store(self) -> bool:
             return isinstance(self.kv_offload, MooncakeStoreKVOffloadConfig)
@@ -229,7 +303,8 @@ class VLLMEngine(GenerationEngine):
                 "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False",
             }
 
-        def __post_init__(self):
+        def __post_init__(self) -> None:
+            GenerationEngine.Config.__post_init__(self)
             if (
                 isinstance(self.kv_offload, SimpleCPUKVOffloadConfig)
                 and self.extra_engine_args.get("enable_prefix_caching") is False
@@ -237,6 +312,11 @@ class VLLMEngine(GenerationEngine):
                 raise ValueError(
                     "SimpleCPUOffloadConnector requires prefix caching: it saves and "
                     "loads KV blocks by their prefix hashes."
+                )
+
+            if self.num_speculative_tokens < 0:
+                raise ValueError(
+                    f"num_speculative_tokens must be >= 0, got {self.num_speculative_tokens}"
                 )
 
     def __init__(
@@ -277,6 +357,67 @@ class VLLMEngine(GenerationEngine):
                     "KV offload requires reset_kv_cache_on_model_state_dict_load=False: "
                     "asynchronous saves can still hold GPU blocks after requests finish."
                 )
+        if debug.batch_invariant and config.kv_cache_dtype != "auto":
+            raise ValueError(
+                f"debug.batch_invariant needs kv_cache_dtype='auto', got "
+                f"{config.kv_cache_dtype!r}: fp8 attention runs FA4's fp8 forward, which the "
+                "trainer does not run, so generator logprobs can't match the trainer's bitwise"
+            )
+        if config.num_speculative_tokens > 0 and debug.batch_invariant:
+            # TODO: support it once the verify step runs the trainer's kernels.
+            raise ValueError(
+                f"num_speculative_tokens={config.num_speculative_tokens} needs "
+                "debug.batch_invariant=False: the target verifies 1 + k tokens per step "
+                "with kernels the trainer does not run"
+            )
+        if config.num_speculative_tokens > 0 and parallelism.data_parallel_degree > 1:
+            # TODO: support drafts at DP > 1 once tested: a rank's verify graph padded to a peer's size
+            # takes the packed graph (TorchTitanLinearAttentionMetadataBuilder._build_with_drafts), and
+            # idle ranks run dummy batches.
+            raise ValueError(
+                f"num_speculative_tokens={config.num_speculative_tokens} needs "
+                f"data_parallel_degree=1, got {parallelism.data_parallel_degree}: drafts at "
+                "DP > 1 are untested (verify graphs padded to a peer rank's size, idle ranks' "
+                "dummy batches)"
+            )
+        if config.kv_cache_dtype == "fp8":
+            if parallelism.tensor_parallel_degree > 1:
+                # TODO: allow TP > 1 once a TP2 run's fp8 logprobs match TP1's; no run has checked it.
+                raise ValueError(
+                    "kv_cache_dtype='fp8' is untested with tensor parallelism, but "
+                    f"tensor_parallel_degree={parallelism.tensor_parallel_degree}; set "
+                    "tensor_parallel_degree=1 or kv_cache_dtype='auto'"
+                )
+            windowed_layers = [
+                (layer_id, layer.attention.sliding_window_size)
+                for layer_id, layer in enumerate(model.layers)
+                if getattr(layer.attention, "sliding_window_size", None) is not None
+            ]
+            if windowed_layers:
+                # TODO: test fp8 with sliding windows (and gpt-oss's attention sinks), then lift this.
+                raise ValueError(
+                    "kv_cache_dtype='fp8' is untested with sliding-window attention, but "
+                    f"(layer, window) {windowed_layers[:2]} use one; set kv_cache_dtype='auto'"
+                )
+            mla_layers = [
+                layer_id
+                for layer_id, layer in enumerate(model.layers)
+                if hasattr(layer.attention, "qk_nope_head_dim")
+            ]
+            if mla_layers:
+                # TODO: test fp8 with MLA (DeepSeek-V3, Kimi K3), then lift this. Its K and V head dims
+                # differ, and vLLM runs the attention backend TorchTitan passes for it unchecked.
+                raise ValueError(
+                    "kv_cache_dtype='fp8' is untested with MLA attention, but layers "
+                    f"{mla_layers[:2]} use it; set kv_cache_dtype='auto'"
+                )
+        if config.num_speculative_tokens > 0 and vision_processor is not None:
+            # TODO: vLLM's drafter reads the image token id from the target's config
+            # (SpecDecodeBaseProposer.load_model); support vision models once tested.
+            raise ValueError(
+                f"num_speculative_tokens={config.num_speculative_tokens} does not "
+                "support models with a vision encoder yet"
+            )
         validate_ep_token_dispatchers(
             model,
             parallelism=parallelism,
@@ -297,6 +438,9 @@ class VLLMEngine(GenerationEngine):
             batch_invariant=debug.batch_invariant,
             model_state_dict_load_mode=model_state_dict_load_mode,
             vision_processor=vision_processor,
+            # FULL with drafts: the drafter's piecewise graphs (see get_vllm_compilation_config).
+            breakable_cuda_graphs=config.num_speculative_tokens > 0
+            and config.cuda_graph.mode == "FULL",
         )
         self._vision_processor: VisionProcessor | None = (
             vision_processor.build() if vision_processor is not None else None
@@ -359,9 +503,13 @@ class VLLMEngine(GenerationEngine):
         batch_invariant: bool,
         model_state_dict_load_mode: ModelStateDictLoadMode,
         vision_processor: VisionProcessor.Config | None,
+        breakable_cuda_graphs: bool,
     ) -> None:
-        """Process-wide vLLM setup before the engine build: register the TorchTitan model
-        and config parser with vLLM, and select vLLM's model runner."""
+        """Process-wide vLLM setup before the engine build: turn on breakable CUDA graphs if
+        asked, register the TorchTitan model and config parser with vLLM, and select vLLM's
+        model runner."""
+        if breakable_cuda_graphs:
+            _enable_breakable_cuda_graphs()
         register_to_vllm(
             model,
             parallelism=parallelism,
@@ -395,6 +543,7 @@ class VLLMEngine(GenerationEngine):
         """Build the vLLM ``EngineArgs`` (see ``GenerationEngine`` for the arguments;
         ``serves_images``: the engine has a vision processor)."""
         enable_ep = parallelism.expert_parallel_degree > 1
+        attention_backend = vllm_attention_backend(model)
         engine_kwargs = dict(
             # ``model`` is the path to the HF checkpoint directory. The
             # config is sourced from TorchTitan's model config via
@@ -422,7 +571,7 @@ class VLLMEngine(GenerationEngine):
             distributed_executor_backend="external_launcher",
             gpu_memory_utilization=gpu_memory_limit,
             enforce_eager=self.config.cuda_graph.mode == "NONE",
-            attention_config=AttentionConfig(backend=vllm_attention_backend(model)),
+            attention_config=AttentionConfig(backend=attention_backend),
             # Enables RequestOutput.metrics, so generator metrics can be returned
             disable_log_stats=False,
             enable_cumem_allocator=False,
@@ -442,6 +591,11 @@ class VLLMEngine(GenerationEngine):
         if max_num_batched_tokens is not None:
             engine_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
         engine_kwargs["watermark"] = self.config.watermark
+        # TODO: fp8 grows a hybrid model's KV block (Qwen3.8-27B: 896 -> 1,664 tokens), and a
+        # prefix-cache hit ends on a block boundary, so each agent turn recomputes ~400 more
+        # prompt tokens (GB300: 2,053 vs 1,679 per turn). Not measured: whether vLLM's
+        # `prefix_match_unit` or a smaller `mamba_block_size` wins them back.
+        engine_kwargs["kv_cache_dtype"] = self.config.kv_cache_dtype
         # Smaller `priority` runs first and is preempted last; we pass `EngineRequest.group_id`
         # (-1 for all validation), so older groups have higher priority (see its docstring).
         # TODO: validation requests (priority -1) are admitted before training requests, also while a
@@ -480,12 +634,22 @@ class VLLMEngine(GenerationEngine):
         # FA2 requires block_size to be a multiple of 256
         if not has_cuda_capability(9, 0):
             engine_kwargs["block_size"] = 256
+        if self.config.num_speculative_tokens > 0:
+            engine_kwargs["speculative_config"] = {
+                "method": "mtp",
+                "num_speculative_tokens": self.config.num_speculative_tokens,
+                # The draft's attention layer must take the target's page size. vLLM's
+                # own pick (FlashInfer) has no block size in common with CUSTOM's
+                # 128-token pages (FA4 on SM100).
+                "attention_backend": attention_backend,
+            }
         vllm_compilation_config = self.config.cuda_graph.get_vllm_compilation_config(
             max_num_seqs=max_num_seqs,
             max_model_len=model.max_context_length,
             max_num_batched_tokens=max_num_batched_tokens,
             expert_sequence_parallel_size=parallelism.expert_sequence_parallel_size,
             enable_sequence_parallel=parallelism.enable_sequence_parallel,
+            num_speculative_tokens=self.config.num_speculative_tokens,
         )
         if vllm_compilation_config is not None:
             engine_kwargs["compilation_config"] = vllm_compilation_config
@@ -542,15 +706,27 @@ class VLLMEngine(GenerationEngine):
         rejected_requests: list[tuple[str, Exception]] = []
         for request in requests:
             # Rejected, not raised: the request's `generate` call fails and the engine keeps
-            # serving. Both checks run before LLMEngine.add_request registers the request,
+            # serving. These checks run before LLMEngine.add_request registers the request,
             # so a rejection leaves no engine state:
+            #   - a 1-token prompt with drafts (below);
             #   - `_preprocess_images`: no vision processor, or an image file does not decode;
             #   - vLLM's validation (prompt length, sampling params, token ids): render_cmpl
             #     and InputProcessor.process_inputs raise VLLMClientError (not a ValueError
             #     subclass) or ValueError (recheck on a vLLM upgrade).
-            # Both are deterministic and rank 0 broadcasts the same requests to every TP
+            # All are deterministic and rank 0 broadcasts the same requests to every TP
             # rank, so all ranks reject the same ones; otherwise their collectives hang.
             try:
+                # With drafts, vLLM pads a 1-token prompt with placeholder drafts, which GDN's
+                # verify kernels can't run (TorchTitanLinearAttentionMetadataBuilder raises).
+                if (
+                    self.config.num_speculative_tokens > 0
+                    and len(request.prompt.token_ids) < 2
+                ):
+                    raise ValueError(
+                        f"{request.request_id} has a {len(request.prompt.token_ids)}-token "
+                        f"prompt; num_speculative_tokens={self.config.num_speculative_tokens} "
+                        "needs at least 2 tokens"
+                    )
                 sampling_params = _build_sampling_params(request.sampling)
                 if self._coordinate_kv_offload:
                     # shared_request_id is a copy of Titan's request.request_id,
@@ -719,6 +895,9 @@ class VLLMEngine(GenerationEngine):
     ) -> None:
         """Fetch the model state dict into the model's weights one FSDP group at a time, and
         reset the KV cache (and, for image prompts, vLLM's encoder cache) when configured."""
+        # TODO: with num_speculative_tokens > 0, also load a trained MTP head (`mtp.*`)
+        # into the drafter, once Qwen3.5 has an MTP module and loss, e.g. by inheriting
+        # `MTPDecoder` (torchtitan/models/common/mtp.py) as DeepSeek-V3 and V4 do.
         self._get_model().model_state_dict_loader.load(fetch)
         if self._reset_kv_cache_on_model_state_dict_load:
             # Always reset running requests too: the only reason to reset is a strict
