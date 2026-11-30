@@ -424,6 +424,12 @@ class VLLMEngine(GenerationEngine):
                     "kv_cache_dtype='fp8' is untested with MLA attention, but layers "
                     f"{mla_layers[:2]} use it; set kv_cache_dtype='auto'"
                 )
+            import flash_attn.cute
+
+            # Once per generator process: an FA4 copy earlier on PYTHONPATH replaces the venv's.
+            logger.info(
+                f"fp8 KV cache: flash_attn.cute from {flash_attn.cute.__file__}"
+            )
             if config.num_speculative_tokens > 0 and not fa4_takes_query_len_in_heads():
                 # fp8 verify rows run as one FA4 call with query_len_in_heads (`_verify_rows_as_decode`).
                 # TODO: once a released FA4 takes query_len_in_heads (Dao-AILab/flash-attention#3217),
