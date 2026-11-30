@@ -67,6 +67,7 @@ from torchtitan.rl.generator.vllm.registry import (
     register_to_vllm,
     TORCHTITAN_CONFIG_FORMAT,
     TORCHTITAN_WORKER_CLS,
+    vllm_block_size,
     VLLM_MODEL_NAME,
 )
 from torchtitan.tools import utils
@@ -191,6 +192,22 @@ def _set_generator_determinism(debug) -> None:
         torch.manual_seed(debug.seed)
 
 
+def _clear_dtensor_sharding_caches() -> None:
+    """Clear DTensor's sharding-propagation caches before building a generator.
+
+    The caches match meshes by equality, not identity. A process that already built
+    other meshes (the trainer here, or an earlier test's engine) holds equal but
+    separate mesh objects, and the generator's params can pick them up:
+      trainer mesh in this test      -> fully_shard fails its mesh identity check
+      an earlier test's engine mesh  -> its process groups are gone after vLLM's
+                                        shutdown, so DTensor collectives fail
+    No production impact: production builds one generator per process.
+    """
+    # TODO: Revisit DTensor sharding-propagation cache semantics on pytorch side
+    torch._C._clear_DTensor_sharding_propagator_cache()
+    DTensor._op_dispatcher.sharding_propagator.propagate_op_sharding.cache_clear()
+
+
 def build_inference_engine(config: Controller.Config) -> LLMEngine:
     """Create a vLLM LLMEngine with torchtitan model from the RL config."""
     gen_config = config.generator
@@ -239,10 +256,9 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         disable_log_stats=True,
     )
 
-    from torchtitan.tools.utils import has_cuda_capability
-
-    if not has_cuda_capability(9, 0) and not use_flex:
-        engine_kwargs["block_size"] = 256  # set blocksize to be 256 to align with FA2
+    block_size = vllm_block_size(gen_config.model)
+    if block_size is not None:
+        engine_kwargs["block_size"] = block_size
 
     engine_kwargs["max_model_len"] = gen_config.model.max_context_length
     max_num_seqs = config.max_num_seqs_per_generator_dp_rank
@@ -252,7 +268,6 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         max_num_seqs=max_num_seqs,
         max_model_len=gen_config.model.max_context_length,
         expert_sequence_parallel_size=expert_sequence_parallel_size,
-        enable_sequence_parallel=gen_config.parallelism.enable_sequence_parallel,
     )
     if vllm_compilation_config is not None:
         engine_kwargs["compilation_config"] = vllm_compilation_config
@@ -671,17 +686,7 @@ class BitwiseParityTestBase(unittest.TestCase):
 
         cls.model, cls.device, cls.parallelism_context = build_trainer_model(config)
 
-        # Workaround: Clear the DTensor sharding-propagation caches here since
-        # this test puts both the trainer and the generator in the same process
-        # and builds equal but separate meshes for them. Without this workaround,
-        # the generator's FSDP params pick up the trainer's mesh objects and
-        # fail fully_shard's mesh identity check. This error happens only in
-        # this specific test setup, no production impact.
-        #
-        # TODO: Revisit DTensor sharding-propagation cache semantics on pytorch side
-        torch._C._clear_DTensor_sharding_propagator_cache()
-        DTensor._op_dispatcher.sharding_propagator.propagate_op_sharding.cache_clear()
-
+        _clear_dtensor_sharding_caches()
         cls.engine = build_inference_engine(config)
         if cls.sync_weights_from_trainer:
             _sync_trainer_weights_to_vllm(cls.model, cls.engine)
