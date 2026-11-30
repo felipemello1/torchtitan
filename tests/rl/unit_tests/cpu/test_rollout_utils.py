@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 from renderers import PlaceholderRange
@@ -556,6 +558,59 @@ def test_build_from_group_drops_a_group_left_with_one_scored_rollout() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("rewards", "expected_shares"),
+    [
+        ([1.0, 1.0], (1.0, 1.0, 0.0, 0.0)),
+        ([0.0, 0.0], (1.0, 0.0, 1.0, 0.0)),
+        ([0.5, 0.5], (1.0, 0.0, 0.0, 1.0)),
+        ([1.0, 0.0], (0.0, 0.0, 0.0, 0.0)),
+        # None: an ERROR_INFRA rollout, never scored. Fewer than 2 scored rollouts is zero-std too.
+        ([1.0, None], (1.0, 1.0, 0.0, 0.0)),
+        ([None, None], (1.0, 0.0, 0.0, 1.0)),
+    ],
+)
+def test_zero_std_share_splits_by_the_shared_reward(
+    rewards: list[float | None], expected_shares: tuple[float, ...]
+) -> None:
+    rollouts = []
+    for rollout_id, reward in enumerate(rewards):
+        if reward is None:
+            rollout = Rollout(
+                group_id=_GROUP_ID,
+                rollout_id=rollout_id,
+                status=RolloutStatus.ERROR_INFRA,
+            )
+        else:
+            rollout = _scored_rollout(
+                [_turn(prompt_token_ids=[1], completion_token_ids=[2], version=1)],
+                reward=reward,
+                advantage=0.0,
+            )
+            rollout.rollout_id = rollout_id
+        rollouts.append(rollout)
+
+    group = (
+        TrainingSampleBuilder.Config(drop_zero_std_reward_groups=False)
+        .build()
+        .build_from_group(
+            rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=rollouts)
+        )
+    )
+
+    shares = {
+        metric.key: metric.value.value
+        for metric in group.metrics
+        if metric.key.startswith("rollout_reward/group_zero_std")
+    }
+    assert (
+        shares["rollout_reward/group_zero_std_frac"],
+        shares["rollout_reward/group_zero_std_reward_1_frac"],
+        shares["rollout_reward/group_zero_std_reward_0_frac"],
+        shares["rollout_reward/group_zero_std_reward_other_frac"],
+    ) == expected_shares
+
+
 def test_group_filters_preserve_group_id_for_commit() -> None:
     builder = TrainingSampleBuilder.Config().build()
 
@@ -602,3 +657,28 @@ def test_group_filters_preserve_group_id_for_commit() -> None:
     filtered_groups = [failed, untrainable, zero_std, no_valid_tokens]
     assert [group.group_id for group in filtered_groups] == [7, 8, 9, 10]
     assert all(not group.training_samples for group in filtered_groups)
+
+
+def test_topk_rows_follow_loss_tokens_across_turns() -> None:
+    first = replace(
+        _turn(prompt_token_ids=[1, 2], completion_token_ids=[4, 5], version=0),
+        completion_topk_token_ids=np.array([[4, 9], [5, 8]], dtype=np.int32),
+        completion_topk_logprobs=np.array([[-0.1, -2.0], [-0.2, -3.0]], np.float32),
+    )
+    second = replace(
+        _turn(prompt_token_ids=[1, 2, 4, 5, 9], completion_token_ids=[7], version=0),
+        completion_topk_token_ids=np.array([[7, 3]], dtype=np.int32),
+        completion_topk_logprobs=np.array([[-0.3, -1.5]], np.float32),
+    )
+
+    [training_sample] = rollout_to_training_samples(
+        _scored_rollout([first, second], reward=1.0, advantage=0.5)
+    )
+
+    # One row per loss token; the prompt and the env reply (token 9) get none.
+    assert training_sample.token_ids.tolist() == [1, 2, 4, 5, 9, 7]
+    assert training_sample.loss_mask.tolist() == [False, False, True, True, False, True]
+    assert training_sample.topk_token_ids.tolist() == [[4, 9], [5, 8], [7, 3]]
+    np.testing.assert_allclose(
+        training_sample.topk_logprobs, [[-0.1, -2.0], [-0.2, -3.0], [-0.3, -1.5]]
+    )

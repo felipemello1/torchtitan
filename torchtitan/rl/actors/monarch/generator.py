@@ -13,6 +13,7 @@ from monarch.actor import Channel, concurrent_endpoint, context, current_rank
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.config import PrecisionConfig
 from torchtitan.rl.actors.monarch.actor import Actor
+from torchtitan.rl.generator.engine import KVCacheCapacity
 from torchtitan.rl.generator.generator import Generator
 
 from torchtitan.rl.generator.types import SamplingConfig
@@ -32,6 +33,7 @@ class _GeneratorActorEndpoints:
         precision: PrecisionConfig,
         model_path: str,
         max_num_seqs: int,
+        max_num_topk_logprobs: int,
         output_dir: str,
         vision_processor: VisionProcessor.Config | None = None,
         mooncake_master_address: str | None = None,
@@ -41,6 +43,7 @@ class _GeneratorActorEndpoints:
             precision=precision,
             model_path=model_path,
             max_num_seqs=max_num_seqs,
+            max_num_topk_logprobs=max_num_topk_logprobs,
             output_dir=output_dir,
             rank=current_rank().rank,
             generator_name=context().actor_instance.actor_id.actor_name,
@@ -106,6 +109,10 @@ class _GeneratorActorEndpoints:
     @concurrent_endpoint
     async def release_sessions(self, session_ids: list[str]) -> None:
         await super().release_sessions(session_ids)
+
+    @concurrent_endpoint
+    async def kv_cache_capacity(self) -> KVCacheCapacity:
+        return await super().kv_cache_capacity()
 
     @concurrent_endpoint
     async def load_model_state_dict(self, version: int, *, drain: bool) -> None:

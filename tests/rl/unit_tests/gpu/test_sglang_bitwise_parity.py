@@ -26,14 +26,28 @@ Test bitwise parity between the SGLang generator and the TorchTitan trainer.
       logprobs unchanged.
   6. test_prefill_replays_cuda_graphs:
       With prefill CUDA graphs ("breakable" or "full"), a prefill of new prompts
-      replays one, rather than falling back to eager.
+      replays one, rather than falling back to eager, and the finished requests
+      carry the padded and unpadded forward token counts.
   7. test_context_length_limits (TestSGLangBitwiseParityVarlen only):
       As in vLLM, a prompt of max_context_length - 1 tokens runs and stops at
       max_context_length tokens in total, and a prompt of max_context_length
       tokens is rejected.
+  8. test_aborts_request_with_non_finite_logprob (TestSGLangBitwiseParityVarlen only):
+      A running request whose logprobs turn NaN, or the clamped -inf, is aborted
+      early and returns no tokens; the other request of its batch finishes.
+  9. test_a_session_retries_a_non_finite_turn_without_its_cached_kv
+      (TestSGLangBitwiseParityVarlen only): after a non-finite abort, the session's retry
+      reads no cached KV, and a sibling of the same prompt keeps reading it.
+  10. test_a_request_without_a_session_opens_none (TestSGLangBitwiseParityVarlen only):
+      A request without a session id (a late request of a released group) opens
+      no SGLang session.
 
 Debug models with random weights start from the trainer's weights, loaded through the
 same in-place model state dict load.
+
+TestSGLangFp8KVCacheGDNHiCache runs the GDN HiCache tests with an fp8 KV cache at TP 1
+(one process), outside batch-invariant mode: tests 1, 3 and 4 and
+test_trainer_vs_sglang_decode_after_host_load_back compare logprobs within a tolerance.
 
 Runs in the B200 RL CI job.
 Run each class in its own launch, with as many processes as its DP x TP degree (one
@@ -54,6 +68,8 @@ import shutil
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -61,10 +77,13 @@ import torch.distributed as dist
 from torch.distributed.tensor import distribute_tensor, DTensor
 
 from torchtitan.components.checkpointer import CheckpointManager
+from torchtitan.components.loss import compute_logprobs, compute_topk_logprobs
 from torchtitan.config import CommConfig, TORCH_DTYPE_MAP
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import apply_transforms
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.distributed.batch_invariant import set_batch_invariance
+from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.common.dist_moe import DistMoeRuntime
 from torchtitan.models.deepseek_v3 import (
     build_model_config as build_deepseek_v3_model_config,
@@ -73,6 +92,7 @@ from torchtitan.models.kimi_k3 import build_model_config as build_kimi_k3_model_
 from torchtitan.models.muse_glimmer import (
     build_model_config as build_muse_glimmer_model_config,
 )
+from torchtitan.models.qwen3_5 import build_model_config as build_qwen3_5_model_config
 from torchtitan.rl.controller.controller import Controller
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import EngineRequest, FinishedRequest, SamplingConfig
@@ -80,10 +100,12 @@ from torchtitan.rl.rollout.types import Prompt
 from torchtitan.tools.utils import activate_cuda_flash_attention_impl
 from torchtitan_recipes.rl.alphabet_sort import (
     rl_grpo_qwen3_0_6b_varlen_batch_invariant,
+    rl_grpo_qwen3_5_9b_varlen,
 )
 from torchtitan_recipes.rl.model_configs import build_rl_model_configs
 from torchtitan_recipes.tests.rl.alphabet_sort import (
     rl_grpo_kimi_k3_debug_varlen_batch_invariant,
+    rl_grpo_qwen3_5_debug_varlen,
     rl_grpo_qwen3_moe_debug_varlen_batch_invariant,
 )
 
@@ -114,6 +136,10 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
     cuda_graph = "full"
     # SGLangEngine.Config.extra_server_args.
     extra_server_args = {}
+    # SGLangEngine.Config.kv_cache_dtype.
+    kv_cache_dtype = "auto"
+    # SGLangEngine.Config.num_speculative_tokens: MTP drafts per decode step.
+    num_speculative_tokens = 0
     BATCH_SIZE = 5
     PROMPT_LENGTH = 150
     MAX_GEN_TOKENS = 50
@@ -127,6 +153,8 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
     reset_kv_cache_on_model_state_dict_load = False
     # SGLang's chunked prefill budget (Engine max_num_batched_tokens); None: its default.
     max_num_batched_tokens = None
+    # Top-k logprobs per generated token, as score centering requests them.
+    NUM_TOPK_LOGPROBS = 4
 
     @classmethod
     def setUpClass(cls):
@@ -154,7 +182,10 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
         DTensor._op_dispatcher.sharding_propagator.propagate_op_sharding.cache_clear()
 
         cls.engine = SGLangEngine.Config(
-            cuda_graph=cls.cuda_graph, extra_server_args=cls.extra_server_args
+            cuda_graph=cls.cuda_graph,
+            extra_server_args=cls.extra_server_args,
+            kv_cache_dtype=cls.kv_cache_dtype,
+            num_speculative_tokens=cls.num_speculative_tokens,
         ).build(
             model=config.generator.model,
             parallelism=config.generator.parallelism,
@@ -164,6 +195,7 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
             # Leave room for the trainer model in this process.
             gpu_memory_limit=0.5,
             max_num_batched_tokens=cls.max_num_batched_tokens,
+            max_num_topk_logprobs=cls.NUM_TOPK_LOGPROBS,
             checkpointer=(
                 None
                 if cls.sync_weights_from_trainer
@@ -186,7 +218,7 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
             output_dir=tempfile.gettempdir(),
         )
         if cls.sync_weights_from_trainer:
-            _load_trainer_weights(cls.engine, cls.model, cls.precision)
+            load_trainer_weights(cls.engine, cls.model, cls.precision)
         tokenizer = AutoTokenizer.from_pretrained(config.hf_assets_path)
         cls.prompt_ids = make_prompt_tokens(
             cls.BATCH_SIZE, cls.PROMPT_LENGTH, tokenizer
@@ -198,7 +230,11 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
             dist.barrier()
 
     def _generate(
-        self, prompt_ids: list[list[int]], *, load_at_step: int = -1
+        self,
+        prompt_ids: list[list[int]],
+        *,
+        load_at_step: int = -1,
+        num_topk_logprobs: int = 0,
     ) -> list[FinishedRequest]:
         """Sample a completion of each prompt at temperature 1, each with its own seed
         and session, and return the results in prompt order. Equal prompts form one
@@ -216,6 +252,7 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
                     max_tokens=self.MAX_GEN_TOKENS,
                     seed=1000 + i,
                     stop_token_ids=[],
+                    num_topk_logprobs=num_topk_logprobs,
                 ),
                 group_id=prompt_ids.index(ids),
                 routing_session_id=str(i),
@@ -228,7 +265,7 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
         num_steps = 0
         while self.engine.has_unfinished_requests():
             if num_steps == load_at_step:
-                _load_trainer_weights(self.engine, self.model, self.precision)
+                load_trainer_weights(self.engine, self.model, self.precision)
             for result in self.engine.step():
                 finished[result.request_id] = result
             num_steps += 1
@@ -245,8 +282,22 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
             torch.equal(a, b), f"{name}: NOT bitwise identical ({max_delta=:.2e})"
         )
 
+    def _before_trainer_forward(self, sequences: list[list[int]]) -> None:
+        """Hook run before each trainer forward of ``sequences``."""
+
+    def _assert_trainer_logprobs_match(self, name, trainer_logprobs, sglang_logprobs):
+        """SGLang's logprobs of its sampled tokens equal the trainer's, bitwise."""
+        self._assert_bitwise_equal(name, trainer_logprobs, sglang_logprobs)
+
+    def _assert_trainer_topk_logprobs_match(self, name, trainer_topk, sglang_topk):
+        """SGLang's top-k logprobs equal the trainer's, bitwise."""
+        self._assert_bitwise_equal(name, trainer_topk, sglang_topk)
+
     def _trainer_logprobs(self, token_ids):
         """``compute_trainer_prefill_logprobs`` of the trainer model."""
+        self._before_trainer_forward(
+            token_ids if isinstance(token_ids[0], list) else [token_ids]
+        )
         with self.parallelism_context.activate_spmd(), torch.no_grad():
             return compute_trainer_prefill_logprobs(self.model, token_ids, self.device)
 
@@ -263,7 +314,7 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
         trainer_lps = self._trainer_logprobs(sequences)
         if dist.get_rank() == 0:
             for i, (prompt, result) in enumerate(zip(prompt_ids, results)):
-                self._assert_bitwise_equal(
+                self._assert_trainer_logprobs_match(
                     f"seq {i}: trainer prefill vs SGLang decode",
                     trainer_lps[i][len(prompt) - 1 :],
                     result.token_logprobs,
@@ -278,6 +329,86 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
         results = self._check_trainer_vs_sglang_decode(prompt_ids)
         if dist.get_rank() == 0:
             self.assertGreater(results[-1].metrics_inputs.num_cached_tokens, 0)
+
+    def test_trainer_vs_sglang_topk_logprobs(self):
+        """Score centering's top-k logprobs: SGLang's at decode equal the trainer's
+        ``compute_topk_logprobs`` at the same ids, so its coefficients are 0."""
+        results = self._generate(
+            self.prompt_ids, num_topk_logprobs=self.NUM_TOPK_LOGPROBS
+        )
+        sequences = [
+            prompt + result.token_ids
+            for prompt, result in zip(self.prompt_ids, results, strict=True)
+        ]
+        trainer_topk = self._trainer_topk_logprobs(
+            sequences,
+            prompt_lengths=[len(prompt) for prompt in self.prompt_ids],
+            topk_token_ids=[result.topk_token_ids for result in results],
+        )
+        if dist.get_rank() == 0:
+            for i, (result, expected) in enumerate(zip(results, trainer_topk)):
+                self.assertEqual(
+                    result.topk_token_ids.shape,
+                    (len(result.token_ids), self.NUM_TOPK_LOGPROBS),
+                )
+                self._assert_trainer_topk_logprobs_match(
+                    f"seq {i}: trainer prefill vs SGLang decode top-k",
+                    expected,
+                    result.topk_logprobs,
+                )
+
+    def _trainer_topk_logprobs(self, sequences, *, prompt_lengths, topk_token_ids):
+        """The trainer's ``compute_topk_logprobs`` of ``topk_token_ids`` at each
+        completion position, from one packed prefill of ``sequences``."""
+        self._before_trainer_forward(sequences)
+        with self.parallelism_context.activate_spmd(), torch.no_grad():
+            packed = torch.cat(
+                [torch.tensor(ids, device=self.device) for ids in sequences]
+            )
+            positions = torch.cat(
+                [torch.arange(len(ids), device=self.device) for ids in sequences]
+            )
+            logits = self.model(
+                packed,
+                attention_metadata=self.model._get_attention_metadata(positions),
+                positions=positions,
+            )
+            # Position p predicts token p + 1: a completion's rows start at prompt - 1.
+            packed_token_ids = torch.zeros(
+                packed.shape[0], self.NUM_TOPK_LOGPROBS, dtype=torch.int64
+            )
+            starts = []
+            offset = 0
+            for ids, prompt_length, rows in zip(
+                sequences, prompt_lengths, topk_token_ids, strict=True
+            ):
+                start = offset + prompt_length - 1
+                packed_token_ids[start : start + len(rows)] = torch.from_numpy(rows)
+                starts.append((start, len(rows)))
+                offset += len(ids)
+            # Each position's next token (0 past a sequence's end, never read).
+            labels = torch.cat(
+                [torch.tensor(ids[1:] + [0], device=self.device) for ids in sequences]
+            )
+            tp_group = spmd_mesh_group("tp")
+            vocab_size = self.model.config.lm_head.out_features
+            temperature = torch.ones(packed.shape[0], device=self.device)
+            logprobs = compute_topk_logprobs(
+                logits,
+                packed_token_ids.to(self.device),
+                labels=labels,
+                label_logprobs=compute_logprobs(
+                    logits,
+                    labels,
+                    vocab_parallel_group=tp_group,
+                    global_vocab_size=vocab_size,
+                    temperature=temperature,
+                ),
+                vocab_parallel_group=tp_group,
+                global_vocab_size=vocab_size,
+                temperature=temperature,
+            )
+            return [logprobs[start : start + length] for start, length in starts]
 
     def test_sglang_decode_batch_invariance(self):
         (single,) = self._generate(self.prompt_ids[:1])
@@ -333,11 +464,68 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
 
         backend.replay = counting_replay
         try:
-            # Prompts no earlier test cached, so prefill runs over all of them.
-            self._generate([prompt[::-1] for prompt in self.prompt_ids])
+            # Prompts no earlier test cached, so prefill runs over all of them. Three
+            # requests: their decode batches of 3 rows replay the 4-row graph (decode
+            # capture sizes at BATCH_SIZE 5: 1, 2, 4, 5).
+            prompt_ids = [prompt[::-1] for prompt in self.prompt_ids[:3]]
+            results = self._generate(prompt_ids)
         finally:
             backend.replay = replay
         self.assertGreater(num_replays, 0)
+
+        # Finished requests carry the forwards' token counts, padding included.
+        num_unpadded_tokens = sum(
+            result.metrics_inputs.num_engine_unpadded_tokens for result in results
+        )
+        num_padded_tokens = sum(
+            result.metrics_inputs.num_engine_padded_tokens for result in results
+        )
+        self.assertGreaterEqual(
+            num_unpadded_tokens, sum(len(prompt) for prompt in prompt_ids)
+        )
+        self.assertGreater(num_padded_tokens, num_unpadded_tokens)
+
+    def test_prefill_graphs_capture_linear_extend(self):
+        """Prefill graph replays run the GDN or KDA extend inside the graph: no linear
+        attention layer breaks the graph to run it eagerly."""
+        model_runner = self.engine._scheduler.tp_worker.model_runner
+        # Only hybrid models have a linear attention backend.
+        linear_backend = getattr(model_runner.attn_backend, "linear_attn_backend", None)
+        if (
+            self.cuda_graph != "breakable"
+            or linear_backend is None
+            or not linear_backend.supports_prefill_graph_extend()
+        ):
+            self.skipTest("no linear attention extend in breakable prefill graphs")
+        graph_backend = model_runner.prefill_cuda_graph_runner.backend
+        replay, forward_extend = graph_backend.replay, linear_backend.forward_extend
+        num_replays = num_eager_extends_in_replays = 0
+        in_replay = False
+
+        def counting_replay(*args, **kwargs):
+            nonlocal num_replays, in_replay
+            num_replays += 1
+            in_replay = True
+            try:
+                return replay(*args, **kwargs)
+            finally:
+                in_replay = False
+
+        def counting_forward_extend(*args, **kwargs):
+            nonlocal num_eager_extends_in_replays
+            num_eager_extends_in_replays += in_replay
+            return forward_extend(*args, **kwargs)
+
+        graph_backend.replay = counting_replay
+        linear_backend.forward_extend = counting_forward_extend
+        try:
+            # Prompts no other test caches, so prefill runs over all of them.
+            self._generate([prompt[::2] for prompt in self.prompt_ids])
+        finally:
+            graph_backend.replay = replay
+            linear_backend.forward_extend = forward_extend
+        self.assertGreater(num_replays, 0)
+        self.assertEqual(num_eager_extends_in_replays, 0)
 
     def test_trainer_vs_sglang_decode_after_model_state_dict_load(self):
         # Runs last (unittest orders tests by name): it changes both models' weights.
@@ -348,12 +536,12 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
         self.assertFalse(
             torch.equal(self._trainer_logprobs(self.prompt_ids[0]), logprobs_before)
         )
-        _load_trainer_weights(self.engine, self.model, self.precision)
+        load_trainer_weights(self.engine, self.model, self.precision)
         type(self).policy_version += 1
         self._check_trainer_vs_sglang_decode(self.prompt_ids)
 
 
-def _load_trainer_weights(engine, model, precision) -> None:
+def load_trainer_weights(engine, model, precision) -> None:
     """Load the trainer model's weights into the engine, as a model state dict load."""
     trainer_state_dict = model.state_dict()
     # The trainer sends parameters in the generator's compute dtype, and buffers and
@@ -416,6 +604,188 @@ class TestSGLangBitwiseParityVarlen(SGLangBitwiseParityTestBase):
             [result.request_id for result in finished], [requests[0].request_id]
         )
         self.assertEqual(len(finished[0].token_ids), 1)
+
+    def test_aborts_request_with_non_finite_logprob(self):
+        # NaN, and bfloat16's min: of the values SGLang clamps a -inf logprob to (with
+        # bfloat16 or float32 logits), the one nearest the floor.
+        for poison in (float("nan"), torch.finfo(torch.bfloat16).min):
+            with self.subTest(poison=poison):
+                ns = time.monotonic_ns()
+                self._check_aborts_request_with_logprob(
+                    poison, request_ids=(f"{ns}-poisoned-0", f"{ns}-poisoned-1")
+                )
+
+    def test_abort_spares_request_whose_id_extends_the_aborted_one(self):
+        # SGLang aborts every request whose id starts with the given one.
+        ns = time.monotonic_ns()
+        self._check_aborts_request_with_logprob(
+            float("nan"), request_ids=(f"{ns}/request=1", f"{ns}/request=10")
+        )
+
+    def _check_aborts_request_with_logprob(
+        self, poison: float, *, request_ids: tuple[str, str]
+    ) -> None:
+        """Two requests; the first one's first increment from SGLang (after
+        SGLANG_FORCE_STREAM_INTERVAL tokens) ends in `poison`, standing in for bad
+        logits. It returns "abort" with no tokens; the other one finishes. The first
+        one stops early, unless the other's id extends its id: then it waits for it."""
+        max_tokens = 200
+        requests = [
+            EngineRequest(
+                request_id=request_id,
+                prompt=Prompt(token_ids=self.prompt_ids[i]),
+                sampling=SamplingConfig(
+                    temperature=1.0, max_tokens=max_tokens, stop_token_ids=[]
+                ),
+                group_id=i,
+                routing_session_id=f"poisoned-{request_id}",
+                arrival_time=time.time(),
+            )
+            for i, request_id in enumerate(request_ids)
+        ]
+        for request in requests:
+            request.min_policy_version = self.policy_version
+        poisoned_id = requests[0].request_id
+        collector = self.engine._output_collector
+        receive_tokens = collector._receive_tokens
+        num_tokens_sent = {}
+
+        def poisoning_receive_tokens(output):
+            for i, request_id in enumerate(output.rids):
+                if request_id != poisoned_id:
+                    continue
+                increment = list(output.output_token_logprobs_val[i])
+                if not num_tokens_sent:
+                    increment[-1] = poison
+                    output.output_token_logprobs_val[i] = increment
+                num_tokens_sent[request_id] = num_tokens_sent.get(request_id, 0) + len(
+                    increment
+                )
+            receive_tokens(output)
+
+        collector._receive_tokens = poisoning_receive_tokens
+        try:
+            self.assertEqual(self.engine.add_requests(requests), [])
+            finished = {}
+            while self.engine.has_unfinished_requests():
+                for result in self.engine.step():
+                    self.assertNotIn(result.request_id, finished)
+                    finished[result.request_id] = result
+        finally:
+            collector._receive_tokens = receive_tokens
+        poisoned, healthy = (finished[request.request_id] for request in requests)
+        self.assertEqual(poisoned.finish_reason, "abort")
+        self.assertEqual((poisoned.token_ids, poisoned.token_logprobs), ([], []))
+        if not requests[1].request_id.startswith(poisoned_id):
+            # Aborted while running: SGLang stopped it long before max_tokens.
+            self.assertLess(num_tokens_sent[poisoned_id], max_tokens // 2)
+        self.assertNotEqual(healthy.finish_reason, "abort")
+        self.assertGreater(len(healthy.token_ids), 0)
+
+    def test_a_session_retries_a_non_finite_turn_without_its_cached_kv(self):
+        """Two GRPO siblings send the same prompt; the first one's first output turns NaN.
+        Then each sends the prompt again in its session (a retry):
+
+            turn 0   poisoned: "abort"           clean: finishes
+            turn 1   poisoned: 0 cached tokens   clean: the prompt's KV cached
+        """
+        ns = time.monotonic_ns()
+        session_ids = (f"{ns}/poisoned", f"{ns}/clean")
+        poisoned_id = f"{session_ids[0]}/turn=0"
+
+        def run_turn(turn: int) -> dict[str, FinishedRequest]:
+            requests = []
+            for session_id in session_ids:
+                request = EngineRequest(
+                    request_id=f"{session_id}/turn={turn}",
+                    prompt=Prompt(token_ids=self.prompt_ids[0]),
+                    sampling=SamplingConfig(
+                        temperature=1.0,
+                        max_tokens=self.MAX_GEN_TOKENS,
+                        stop_token_ids=[],
+                    ),
+                    group_id=0,
+                    routing_session_id=session_id,
+                    arrival_time=time.time(),
+                )
+                request.min_policy_version = self.policy_version
+                requests.append(request)
+            self.assertEqual(self.engine.add_requests(requests), [])
+            finished = {}
+            while self.engine.has_unfinished_requests():
+                for result in self.engine.step():
+                    finished[result.request_id.rsplit("/", 1)[0]] = result
+            return finished
+
+        collector = self.engine._output_collector
+        receive_tokens = collector._receive_tokens
+
+        def poisoning_receive_tokens(output):
+            for i, request_id in enumerate(output.rids):
+                if request_id == poisoned_id:
+                    increment = list(output.output_token_logprobs_val[i])
+                    increment[-1] = float("nan")
+                    output.output_token_logprobs_val[i] = increment
+            receive_tokens(output)
+
+        collector._receive_tokens = poisoning_receive_tokens
+        try:
+            first = run_turn(0)
+        finally:
+            collector._receive_tokens = receive_tokens
+        self.assertEqual(first[session_ids[0]].finish_reason, "abort")
+        self.assertNotEqual(first[session_ids[1]].finish_reason, "abort")
+
+        retry = run_turn(1)
+        poisoned, clean = (retry[session_id] for session_id in session_ids)
+        self.assertNotEqual(poisoned.finish_reason, "abort")
+        self.assertEqual(poisoned.metrics_inputs.num_cached_tokens, 0)
+        self.assertGreater(
+            clean.metrics_inputs.num_cached_tokens, len(self.prompt_ids[0]) // 2
+        )
+        self.engine.release_sessions(list(session_ids), [])
+
+    def test_a_request_without_a_session_opens_none(self):
+        """The engine loop sends a late request of a released group without a session id.
+        SGLang opens no session for it, and the engine keeps none for the group's release:
+
+            routing_session_id "late/0"   SGLang opens "late/0"; the group's release closes it
+            routing_session_id None       no session
+        """
+        # Used by no other test.
+        group_id = 10**6
+
+        def open_session_ids() -> set[str]:
+            return set(
+                self.engine._scheduler.tree_cache.session_refs._session_generations
+            )
+
+        def run(request_id: str, routing_session_id: str | None) -> None:
+            request = EngineRequest(
+                request_id=request_id,
+                prompt=Prompt(token_ids=self.prompt_ids[0]),
+                sampling=SamplingConfig(
+                    temperature=1.0, max_tokens=4, seed=7, stop_token_ids=[]
+                ),
+                group_id=group_id,
+                routing_session_id=routing_session_id,
+                arrival_time=time.time(),
+            )
+            request.min_policy_version = self.policy_version
+            self.assertEqual(self.engine.add_requests([request]), [])
+            while self.engine.has_unfinished_requests():
+                self.engine.step()
+
+        run("live", "late/0")
+        self.assertIn("late/0", open_session_ids())
+        self.assertEqual(self.engine._group_sessions[group_id], {"late/0"})
+        self.engine.release_sessions([], [group_id])
+        self.assertNotIn("late/0", open_session_ids())
+
+        num_open_sessions = len(open_session_ids())
+        run("late", None)
+        self.assertEqual(len(open_session_ids()), num_open_sessions)
+        self.assertNotIn(group_id, self.engine._group_sessions)
 
 
 def _qwen3_moe_debug_tp2_ep2_config() -> Controller.Config:
@@ -500,12 +870,156 @@ class TestSGLangBitwiseParityGDN(SGLangBitwiseParityTestBase):
             self.engine._scheduler.token_to_kv_pool_allocator, ChainAllocator
         )
 
+    def test_kv_cache_capacity_needs_the_states_cap(self):
+        """Without SGLang's cap on the states per prefix-tree path (-1, set through
+        extra_server_args), `kv_cache_capacity()` can't bound an idle session's states, so it
+        raises."""
+        uncapped = SimpleNamespace(mamba_max_states_per_path=-1)
+        with mock.patch.object(self.engine._scheduler, "server_args", uncapped):
+            with self.assertRaisesRegex(ValueError, "mamba_max_states_per_path"):
+                self.engine.kv_cache_capacity()
 
+    def test_kv_cache_capacity_bounds_what_sglang_holds(self):
+        """The GDN states 2 sessions of one group keep stay within `kv_cache_capacity()`'s
+        charge, over 3 turns. Their group prompt's state is a fork. Session 0's third prompt
+        rewrites its last reply (as stripped thinking would); session 1's extends its history:
+
+            idle     states on each session's path <= num_idle_states, a shared one counted on each
+            running  state slots in use <= num_running_states per session
+            turn 1+  each turn resumes from the deepest state on its prompt's path
+        """
+        from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+        capacity = self.engine.kv_cache_capacity()
+        scheduler = self.engine._scheduler
+        tree_cache = scheduler.tree_cache
+        state_slots = scheduler.token_to_kv_pool_allocator.state_slots
+
+        def state_paths() -> list[tuple[int, ...]]:
+            """The tokens from the root to each tree node holding a GDN state on the GPU."""
+            paths, stack = [], [(tree_cache.tree_core.root_node, ())]
+            while stack:
+                node, path = stack.pop()
+                for child in node.children.values():
+                    child_path = path + tuple(child.key.token_ids)
+                    if child.component_data[ComponentType.MAMBA].value is not None:
+                        paths.append(child_path)
+                    stack.append((child, child_path))
+            return paths
+
+        def is_on(state_path: tuple[int, ...], token_ids: list[int]) -> bool:
+            return tuple(token_ids[: len(state_path)]) == state_path
+
+        def wait_for_host_backups() -> None:
+            # HiCache: the per-path cap skips states whose host backup is pending.
+            with scheduler.device_module.StreamContext(scheduler.schedule_stream):
+                tree_cache.writing_check(write_back=True)
+
+        # Start from an empty tree, so only this test's sessions hold states.
+        wait_for_host_backups()
+        with scheduler.device_module.StreamContext(scheduler.schedule_stream):
+            tree_cache.evict(EvictParams(num_tokens=10**9, mamba_num=10**9))
+        self.assertEqual(tree_cache.total_size(), (0, 0))
+        num_slots_before = state_slots.size - state_slots.available_size()
+
+        # Other tests' group ids are prompt indices.
+        group_id = len(self.prompt_ids)
+        # SGLang caches states at multiples of this interval. Replies span 2, so each turn
+        # caches one at its prompt's end and one at its reply's end.
+        track_interval = scheduler.server_args.mamba_track_interval
+        num_reply_tokens = 2 * track_interval
+
+        # The group prompt ends on a cached state and the sessions differ from the next token
+        # on, as sampled replies would, so that state is a fork: mamba_max_states_per_path
+        # never evicts it.
+        first_prompt = self.prompt_ids[0]
+        group_prompt = first_prompt[
+            : len(first_prompt) // track_interval * track_interval
+        ]
+        suffix = first_prompt[: self.NEXT_TURN_SUFFIX_LENGTH]
+        prompts = [group_prompt + suffix[:1], group_prompt + suffix[1:2]]
+        for turn in range(3):
+            resume_depths = [
+                max(
+                    (len(path) for path in state_paths() if is_on(path, prompt)),
+                    default=0,
+                )
+                for prompt in prompts
+            ]
+            requests = []
+            for i, prompt in enumerate(prompts):
+                request = EngineRequest(
+                    request_id=f"capacity-{turn}-{i}",
+                    prompt=Prompt(token_ids=prompt),
+                    sampling=SamplingConfig(
+                        temperature=1.0,
+                        max_tokens=num_reply_tokens,
+                        seed=2000 + 10 * turn + i,
+                        stop_token_ids=[],
+                    ),
+                    group_id=group_id,
+                    routing_session_id=f"capacity/{i}",
+                    arrival_time=time.time(),
+                )
+                request.min_policy_version = self.policy_version
+                requests.append(request)
+            self.assertEqual(self.engine.add_requests(requests), [])
+
+            # While the calls run. A rewritten reply's old branch lies on no prompt's
+            # path, and the charge doesn't count it.
+            finished = {}
+            while self.engine.has_unfinished_requests():
+                for result in self.engine.step():
+                    finished[result.request_id] = result
+                num_off_path = sum(
+                    not any(is_on(path, prompt) for prompt in prompts)
+                    for path in state_paths()
+                )
+                num_slots = state_slots.size - state_slots.available_size()
+                self.assertLessEqual(
+                    num_slots - num_slots_before - num_off_path,
+                    len(prompts) * capacity.num_running_states,
+                )
+            results = [finished[request.request_id] for request in requests]
+
+            # Turn 0's second request may reuse the group prompt the first one cached.
+            if turn > 0 and dist.get_rank() == 0:
+                self.assertEqual(
+                    [result.metrics_inputs.num_cached_tokens for result in results],
+                    resume_depths,
+                )
+
+            # Idle between turns.
+            histories = [
+                prompt + result.token_ids
+                for prompt, result in zip(prompts, results, strict=True)
+            ]
+            wait_for_host_backups()
+            paths = state_paths()
+            for history in histories:
+                self.assertLessEqual(
+                    sum(is_on(path, history) for path in paths),
+                    capacity.num_idle_states,
+                )
+
+            # Session 0's third prompt keeps half of its last reply.
+            if turn == 1:
+                last_reply = results[0].token_ids
+                histories[0] = prompts[0] + last_reply[: len(last_reply) // 2]
+            prompts = [history + suffix for history in histories]
+        self.engine.release_sessions([], [group_id])
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class TestSGLangBitwiseParityGDNHiCache(TestSGLangBitwiseParityGDN):
     """``TestSGLangBitwiseParityGDN`` with HiCache backing KV and GDN states up to
     host memory."""
 
-    extra_server_args = {"enable_hierarchical_cache": True, "hicache_size": 8}
+    extra_server_args = {
+        "enable_hierarchical_cache": True,
+        "hicache_size": 8,
+    }
 
     def test_trainer_vs_sglang_decode_after_host_load_back(self):
         """Test 3 with the previous turns evicted from GPU memory, so the next turns
@@ -524,24 +1038,154 @@ class TestSGLangBitwiseParityGDNHiCache(TestSGLangBitwiseParityGDN):
             prompt + result.token_ids + prompt[: self.NEXT_TURN_SUFFIX_LENGTH]
             for prompt, result in zip(self.prompt_ids, results, strict=True)
         ]
-        # SGLang's request objects, for how many cached tokens came from the host.
-        admitted = []
-        admit = self.engine._output_collector.admit
-
-        def record_admit(req, arrival_time):
-            admitted.append(req)
-            admit(req, arrival_time)
-
-        self.engine._output_collector.admit = record_admit
-        try:
-            next_results = self._check_trainer_vs_sglang_decode(next_prompt_ids)
-        finally:
-            self.engine._output_collector.admit = admit
+        next_results = self._check_trainer_vs_sglang_decode(next_prompt_ids)
         if dist.get_rank() == 0:
-            for prompt, req, result in zip(self.prompt_ids, admitted, next_results):
+            for prompt, result in zip(self.prompt_ids, next_results, strict=True):
                 num_cached_tokens = result.metrics_inputs.num_cached_tokens
                 self.assertGreater(num_cached_tokens, len(prompt))
-                self.assertEqual(req.cached_tokens_host, num_cached_tokens)
+                # Every cached token came back from host memory.
+                self.assertEqual(
+                    result.metrics_inputs.num_external_cached_tokens, num_cached_tokens
+                )
+
+
+def _qwen3_5_debug_tp1_config() -> Controller.Config:
+    """The Qwen3.5 debug recipe at TP 1 on both sides, outside batch-invariant mode."""
+    config = rl_grpo_qwen3_5_debug_varlen()
+    trainer_parallelism = ParallelismConfig()
+    generator_parallelism = InferenceParallelismConfig()
+    trainer_model, generator_model = build_rl_model_configs(
+        build_qwen3_5_model_config,
+        "debugmodel",
+        seq_len=config.trainer.model.max_context_length,
+        attn_backend="varlen",
+        trainer_parallelism=trainer_parallelism,
+        generator_parallelism=generator_parallelism,
+    )
+    config.trainer = dataclasses.replace(
+        config.trainer, model=trainer_model, parallelism=trainer_parallelism
+    )
+    config.generator = dataclasses.replace(
+        config.generator, model=generator_model, parallelism=generator_parallelism
+    )
+    return config
+
+
+class TestSGLangFp8KVCacheGDNHiCache(TestSGLangBitwiseParityGDNHiCache):
+    """``TestSGLangBitwiseParityGDNHiCache`` with an fp8 KV cache, on one GPU: a smoke test
+    of SGLang's fp8 path (the pool dtype, the q cast, HiCache's copies of fp8 KV).
+
+    fp8 runs outside batch-invariant mode, and attention runs FA4's fp8 forward, which the
+    trainer does not run: SGLang's logprobs match the trainer's within a tolerance, and
+    SGLang's own results may change with the batch. The bound catches garbage KV, not a
+    wrong scale: this random-weight model's attention is flat, so a k descale of 2 gives
+    about 5e-3. test_sglang_fp8_attention.py checks the kernel's numerics.
+    """
+
+    config_fn = staticmethod(_qwen3_5_debug_tp1_config)
+    kv_cache_dtype = "fp8"
+    # The bound on the mean |trainer - SGLang| logprob of a sequence's sampled tokens; fp8
+    # gives about 2e-3 on this model.
+    MAX_MEAN_ABS_DIFF = 0.01
+    # The same bound on a sequence's top-k logprobs; fp8 gives about 2e-3 there too.
+    MAX_MEAN_ABS_TOPK_DIFF = 0.01
+
+    def test_runs_on_fp8_kv_pool(self):
+        model_runner = self.engine._scheduler.tp_worker.model_runner
+        self.assertEqual(model_runner.kv_cache_dtype, torch.float8_e4m3fn)
+
+    def test_sglang_decode_batch_invariance(self):
+        self.skipTest("fp8 runs outside batch-invariant mode")
+
+    def test_sglang_decode_across_model_state_dict_load(self):
+        self.skipTest(
+            "fp8 runs outside batch-invariant mode: recomputed KV may change the tokens"
+        )
+
+    def _assert_trainer_logprobs_match(self, name, trainer_logprobs, sglang_logprobs):
+        self._assert_mean_abs_diff_below(
+            name, trainer_logprobs, sglang_logprobs, bound=self.MAX_MEAN_ABS_DIFF
+        )
+
+    def _assert_trainer_topk_logprobs_match(self, name, trainer_topk, sglang_topk):
+        self._assert_mean_abs_diff_below(
+            name, trainer_topk, sglang_topk, bound=self.MAX_MEAN_ABS_TOPK_DIFF
+        )
+
+    def _assert_mean_abs_diff_below(
+        self, name, trainer_logprobs, sglang_logprobs, *, bound
+    ):
+        trainer_logprobs = torch.as_tensor(trainer_logprobs, dtype=torch.float32).cpu()
+        sglang_logprobs = torch.as_tensor(sglang_logprobs, dtype=torch.float32).cpu()
+        self.assertEqual(trainer_logprobs.shape, sglang_logprobs.shape, name)
+        abs_diff = (trainer_logprobs - sglang_logprobs).abs()
+        print(
+            f"  {name}: mean |diff| {abs_diff.mean().item():.2e}, "
+            f"max {abs_diff.max().item():.2e}"
+        )
+        self.assertLess(abs_diff.mean().item(), bound, name)
+
+
+MTP_MODEL_ENV = "TORCHTITAN_QWEN3_5_0_8B_HF_PATH"
+
+
+def _qwen3_5_0_8b_tp1_config() -> Controller.Config:
+    """Qwen3.5-0.8B's checkpoint (``TORCHTITAN_QWEN3_5_0_8B_HF_PATH``), whose mtp.* weights
+    the drafts use, at TP 1 on both sides, outside batch-invariant mode."""
+    config = rl_grpo_qwen3_5_9b_varlen()
+    trainer_parallelism = ParallelismConfig(data_parallel_shard_degree=1)
+    generator_parallelism = InferenceParallelismConfig()
+    trainer_model, generator_model = build_rl_model_configs(
+        build_qwen3_5_model_config,
+        "0.8B",
+        seq_len=4096,
+        attn_backend="varlen",
+        trainer_parallelism=trainer_parallelism,
+        generator_parallelism=generator_parallelism,
+    )
+    config.hf_assets_path = os.environ[MTP_MODEL_ENV]
+    config.trainer = dataclasses.replace(
+        config.trainer, model=trainer_model, parallelism=trainer_parallelism
+    )
+    config.generator = dataclasses.replace(
+        config.generator, model=generator_model, parallelism=generator_parallelism
+    )
+    return config
+
+
+@unittest.skipUnless(MTP_MODEL_ENV in os.environ, f"set {MTP_MODEL_ENV}")
+class TestSGLangMTPFp8KVCacheGDNHiCache(TestSGLangFp8KVCacheGDNHiCache):
+    """``TestSGLangFp8KVCacheGDNHiCache`` with 3 MTP drafts per decode step, on
+    Qwen3.5-0.8B's checkpoint: HiCache backs up the drafter's KV with the model's
+    (SGLang's packed MTP host pool), and a host load-back resumes the drafts.
+
+    Drafts change the decode kernels (SGLang's verify kernels), so logprobs match the
+    trainer's within a tolerance, as in test_sglang_mtp.py.
+    """
+
+    config_fn = staticmethod(_qwen3_5_0_8b_tp1_config)
+    num_speculative_tokens = 3
+    # The checkpoint's weights on both sides.
+    sync_weights_from_trainer = False
+    # SGLang splits hicache_size between the host KV and state pools by their GPU pools'
+    # bytes, and a node whose state finds no host slot is not backed up at all. Both GPU
+    # pools are cut, so 8 GB gives ~370 host state slots (2 with SGLang's own sizes).
+    extra_server_args = {
+        **TestSGLangFp8KVCacheGDNHiCache.extra_server_args,
+        "max_mamba_cache_size": 32,
+        "max_total_tokens": 8192,
+    }
+    # A prefill chunk below the cut pool: `kv_cache_capacity()` leaves one out.
+    max_num_batched_tokens = 2048
+    # fp8 KV on this checkpoint: most sequences give ~5e-4, one of 5 up to 0.077, with
+    # drafts on or off.
+    MAX_MEAN_ABS_DIFF = 0.15
+    # Measured 0.145 with drafts, 0.143 without: the low-probability entries round apart.
+    # It guards against top-k read from wrong KV: a broken host load-back or draft verify.
+    MAX_MEAN_ABS_TOPK_DIFF = 0.3
+
+    def test_runs_on_unified_memory(self):
+        self.skipTest("with drafts, the engine runs SGLang's separate state pool")
 
 
 def _debug_model_config(
@@ -745,8 +1389,7 @@ class TestSGLangBitwiseParityDistMoE(SGLangBitwiseParityTestBase):
             pp_schedule=None,
         )
 
-    def _trainer_logprobs(self, token_ids):
-        sequences = token_ids if isinstance(token_ids[0], list) else [token_ids]
+    def _before_trainer_forward(self, sequences: list[list[int]]) -> None:
         num_tokens = sum(len(sequence) for sequence in sequences)
         # Every EP rank passes the same count. With DP, the EP group spans the DP
         # ranks, whose batches can differ in size: take the largest.
@@ -757,7 +1400,6 @@ class TestSGLangBitwiseParityDistMoE(SGLangBitwiseParityTestBase):
         self.trainer_dist_moe_runtime.set_num_local_input_tokens_per_call(
             int(num_local_tokens.item())
         )
-        return super()._trainer_logprobs(token_ids)
 
 
 class TestSGLangBitwiseParityDistMoEDPEP(

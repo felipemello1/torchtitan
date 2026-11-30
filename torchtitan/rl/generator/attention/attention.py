@@ -6,8 +6,11 @@
 
 """Paged-KV varlen attention through PyTorch's FlashAttention, the kernel the trainer's
 ``VarlenInnerAttention`` runs. Every engine's TorchTitan attention backend calls it, so
-the generator computes attention with the trainer's kernel whatever the engine."""
+the generator computes attention with the trainer's kernel whatever the engine. An fp8 KV
+cache instead calls FA4's fp8 forward, which the trainer does not run."""
 
+import functools
+import inspect
 from typing import Any
 
 import torch
@@ -32,13 +35,15 @@ def paged_varlen_attention_out(
     window_size: tuple[int, int],
     enable_gqa: bool,
     return_lse: bool,
+    query_len_in_heads: int = 1,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Causal varlen attention of new query tokens over a paged KV cache, written into ``out``.
 
     Args:
         out: ``(num_tokens, num_heads, value_head_dim)`` output buffer.
-        query: ``(num_tokens, num_heads, head_dim)``.
-        key_cache: ``(num_pages, page_size, num_kv_heads, head_dim)``.
+        query: ``(num_tokens, num_heads, head_dim)``, fp8 e4m3 with an fp8 cache.
+        key_cache: ``(num_pages, page_size, num_kv_heads, head_dim)``. An fp8 e4m3 cache runs
+            FA4's fp8 forward (SM100 family only), with every dequantization scale 1.
         value_cache: ``(num_pages, page_size, num_kv_heads, value_head_dim)``.
         cu_seqlens_q: ``(batch + 1,)`` int32 offsets of each sequence's query tokens.
         max_seqlen_q: Upper bound on any sequence's query tokens.
@@ -49,10 +54,54 @@ def paged_varlen_attention_out(
         window_size: ``(left, right)`` attention window; ``(-1, 0)`` is full causal.
         enable_gqa: Whether ``num_heads`` is a multiple of ``num_kv_heads`` > 1.
         return_lse: Also return the ``(num_heads, num_tokens)`` logsumexp.
+        query_len_in_heads: fp8 single-token rows only: each KV head's query heads hold this
+            many tokens, token-major; token j sees keys up to
+            ``seqused_k - query_len_in_heads + j``. Needs ``fa4_takes_query_len_in_heads``.
 
     Returns:
         The written ``out[:num_tokens]``, and the logsumexp with ``return_lse``.
     """
+    is_fp8 = key_cache.dtype == torch.float8_e4m3fn
+    if query_len_in_heads > 1 and not is_fp8:
+        raise ValueError(
+            f"query_len_in_heads={query_len_in_heads} needs an fp8 e4m3 KV cache, got "
+            f"{key_cache.dtype}"
+        )
+    if is_fp8:
+        # TODO: call torch's `varlen_attn_out` with fp8 descales once pytorch/pytorch#206590
+        # lands; until then, call FA4's private `_flash_attn_fwd` with the arguments torch's FA4
+        # bridge passes (torch/nn/attention/_fa4.py).
+        # TODO: raise the FA4 floor to the first release with fp8 SwapAB token mode
+        # (Dao-AILab/flash-attention#3217). On 4.0.0b40, fp8 rows run the standard kernel
+        # (decode on shared prefix pages: 1.2x slower than bf16 SwapAB).
+        from flash_attn.cute.interface import _flash_attn_fwd
+
+        window_left, window_right = window_size
+        out, lse, *_ = _flash_attn_fwd(
+            query,
+            key_cache,
+            value_cache,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            seqused_k=seqused_k.contiguous(),
+            page_table=block_table,
+            softmax_scale=scale,
+            causal=window_size == (-1, 0),
+            window_size_left=None if window_left == -1 else window_left,
+            window_size_right=None if window_right == -1 else window_right,
+            # 0: FA4 picks the KV splits; 1: no splits, deterministic.
+            num_splits=1 if torch.are_deterministic_algorithms_enabled() else 0,
+            return_lse=return_lse,
+            out=out,
+            **(
+                {"query_len_in_heads": query_len_in_heads}
+                if query_len_in_heads > 1
+                else {}
+            ),
+        )
+        return (out, lse) if return_lse else out
+
     # FA3 and FA4 infer key lengths from block_table + seqused_k for paged
     # KV. FA4 explicitly rejects page_table together with cu_seqlens_k.
     # FA2 requires cu_seqlens_k to be explicitly set.
@@ -100,3 +149,11 @@ def paged_varlen_attention_out(
             seqused_k=seqused_k,
             **extra_kwargs,
         )
+
+
+@functools.cache
+def fa4_takes_query_len_in_heads() -> bool:
+    """Whether FA4's forward hides each packed query token's later keys (`query_len_in_heads`)."""
+    from flash_attn.cute.interface import _flash_attn_fwd
+
+    return "query_len_in_heads" in inspect.signature(_flash_attn_fwd).parameters

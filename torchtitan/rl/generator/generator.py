@@ -30,7 +30,11 @@ from torchtitan.models.common.dist_moe import DistMoeRuntime
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.rl.generator.dispatcher import RequestDispatcher
-from torchtitan.rl.generator.engine import GenerationEngine, ModelStateDictLoadMode
+from torchtitan.rl.generator.engine import (
+    GenerationEngine,
+    KVCacheCapacity,
+    ModelStateDictLoadMode,
+)
 from torchtitan.rl.generator.engine_loop import EngineLoop, EngineLoopThread
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import EngineRequest, SamplingConfig
@@ -85,6 +89,7 @@ class Generator(Configurable):
         model_path: Path to the HF model checkpoint.
         max_num_seqs: The engine's upper bound on concurrently scheduled sequences (it may admit
             fewer if KV is tight).
+        max_num_topk_logprobs: The most top-k logprobs a request may ask for; 0 for none.
         output_dir: Structured-logger output directory.
         open_result_channel: Opens the asynchronous channel used to fan in
             completions from nonzero data-parallel replicas to rank 0. It must
@@ -156,7 +161,8 @@ class Generator(Configurable):
         max_engine_steps_between_decisions: int = 16
         """Controls how many `engine.step()` calls the `engine_loop` performs before processing a new decision.
         Every generation call is queued for execution by the `engine_loop`. A higher value enables buffering
-        of more requests to avoid a prefill between every engine decode step, which is inefficient."""
+        of more requests to avoid a prefill between every engine decode step, which is inefficient.
+        A queued hot-swap model state dict load ends a burst early."""
 
         reset_kv_cache_on_model_state_dict_load: bool = False
         """Reset cached and running-request KV after each model state dict load.
@@ -222,6 +228,7 @@ class Generator(Configurable):
         precision: PrecisionConfig,
         model_path: str,
         max_num_seqs: int,
+        max_num_topk_logprobs: int,
         output_dir: str,
         rank: int | None = None,
         generator_name: str = "generator",
@@ -264,6 +271,7 @@ class Generator(Configurable):
                     precision=precision,
                     gpu_memory_limit=config.gpu_memory_limit,
                     max_num_batched_tokens=config.max_num_batched_tokens,
+                    max_num_topk_logprobs=max_num_topk_logprobs,
                     checkpointer=config.checkpointer,
                     dist_moe_runtime=config.dist_moe_runtime,
                     debug=config.debug,
@@ -442,16 +450,19 @@ class Generator(Configurable):
         )
 
     async def release_groups(self, group_ids: list[int]) -> None:
-        """Drop the pinned cache salts and the held KV of finished rollout groups.
+        """Drop the pinned cache salts and the cached KV of finished rollout groups.
 
         Args:
             group_ids: Groups with no more generation calls.
         """
         self._engine_loop.release_groups(group_ids)
 
+    async def kv_cache_capacity(self) -> KVCacheCapacity:
+        """Return the engine's KV cache capacity, for the router's admission (rank 0)."""
+        return self._engine_loop.kv_cache_capacity()
+
     async def release_sessions(self, session_ids: list[str]) -> None:
-        """Release the held KV of sessions whose rollout ended (rank 0; a no-op unless the
-        engine holds session KV).
+        """Release the cached KV of sessions whose rollout ended (rank 0).
 
         Args:
             session_ids: Routing session ids with no more generation calls.
@@ -518,6 +529,10 @@ class Generator(Configurable):
 
         A no-op with ``model_state_dict_load_mode="gpu_fetch"``: the load reads the weights.
         """
+        # TODO: requests vLLM admits from its waiting queue during this prefetch prefill on the
+        #   old weights, one policy version older than needed. Pausing that queue on every TP rank
+        #   meanwhile (vLLM's PauseState.PAUSED_NEW) stops it; needs an engine method, an engine
+        #   loop decision and an SGLang path.
         if self.config.model_state_dict_load_mode == "gpu_fetch":
             return
         if self._model_state_dict_transport is not None:

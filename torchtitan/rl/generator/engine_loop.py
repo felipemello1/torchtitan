@@ -23,13 +23,17 @@ import torch.distributed as dist
 
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.generator.dispatcher import RequestDispatcher
-from torchtitan.rl.generator.engine import GenerationEngine
+from torchtitan.rl.generator.engine import GenerationEngine, KVCacheCapacity
 from torchtitan.rl.generator.types import EngineRequest
 from torchtitan.rl.rollout.types import Completion
 
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+
+# Released groups the engine loop remembers, so that a late request of one starts no session. A
+# late request arrives seconds after its group's release; 4,096 groups span far longer.
+NUM_RELEASED_GROUP_IDS_KEPT = 4096
 
 
 class EngineLoopThread:
@@ -103,9 +107,8 @@ class EngineLoop:
     Threading: the engine and everything the loop touches (queue, replies, dispatcher) live on
     the engine loop thread, whose event loop is `event_loop`. `generate` and `load_model_state_dict`
     run on the caller's event loop and reach the loop only through the thread-safe queue and the
-    `concurrent.futures.Future`s it resolves. `release_groups` is an exception: it pops cache-salt
-    pins directly; each pop, like the loop's `setdefault`, is a single dict operation, atomic
-    under the GIL.
+    `concurrent.futures.Future`s it resolves. `load_model_state_dict`'s write of the bool
+    `_rank0_hot_swap_load_queued` is the exception: a single assignment, atomic under the GIL.
 
     A model state dict load rides the same loop: `load_model_state_dict` puts a
     `ModelStateDictLoadMessage` on the queue, which rank 0 turns into a
@@ -119,6 +122,14 @@ class EngineLoop:
         decision: STEP, admit nothing    # ... until r0 finishes
         decision: LOAD_MODEL_STATE_DICT
         decision: STEP, admit [r1]       # under the new weights
+
+    A hot-swap load doesn't wait for the running burst: after every engine step, rank 0 checks for
+    one and ends the burst. With more than one rank, rank 0 broadcasts that check after every step,
+    so every rank runs the same number of steps. How long a queued load waits before it is applied:
+
+        hot swap, engine stepping   -> at most one engine step (until the current or the next one ends)
+        drain, engine stepping      -> until the last admitted request finishes (bursts stay full)
+        engine idle                 -> no wait
 
     The load fills the engine's weights through `fetch_model_state_dict`: with
     ``model_state_dict_load_mode="cpu_prefetch"`` a local copy from the pinned CPU buffers the
@@ -158,9 +169,6 @@ class EngineLoop:
         self._reset_kv_cache_on_model_state_dict_load = (
             reset_kv_cache_on_model_state_dict_load
         )
-        # Read once: the engine is released on exit, and only the engine loop thread uses it.
-        self._holds_session_kv = engine.holds_session_kv
-
         self.policy_version = 0
         # RANK 0: group id -> min policy version the group is pinned to, set at the
         # group's first admission and used as its prefix cache salt. Unused with
@@ -170,6 +178,8 @@ class EngineLoop:
         # a group makes no more generation calls, so entries live until it calls
         # `release_groups`.
         self._group_min_policy_versions: dict[int, int] = {}
+        # RANK 0: recently released groups, oldest first (dict order).
+        self._released_group_ids: dict[int, None] = {}
 
         # Rank 0: messages `generate` and `load_model_state_dict` put; the loop takes them off to decide.
         self._queue = EngineLoopQueue(event_loop)
@@ -179,6 +189,9 @@ class EngineLoop:
         self._future: concurrent.futures.Future[None] | None = None
         # RANK 0: raised after broadcasting CLOSE so peers leave their collective first.
         self._rank0_result_drain_failure: Exception | None = None
+        # RANK 0: set when a hot-swap load is queued, cleared when the loop takes it off the queue.
+        # While set, the running burst ends after its current engine step.
+        self._rank0_hot_swap_load_queued = False
 
     def start(self) -> None:
         """Start the loop on the engine loop thread (one-time, idempotent)."""
@@ -208,29 +221,39 @@ class EngineLoop:
         """RANK 0: queue a model state dict load for `version` and wait until the loop has applied
         it. Loads queued together are applied once, at the highest version. With `drain`, the
         loop first finishes every admitted request and holds back new ones until the load is
-        applied."""
+        applied. Without it, the load waits for at most one engine step."""
         self._rank0_check_running("load_model_state_dict")
         reply: concurrent.futures.Future[None] = concurrent.futures.Future()
+        if not drain:
+            # Set before the put. Set after it, the flag could outlive the load: the loop could take
+            # the load off the queue first, and every later burst would end after one step.
+            self._rank0_hot_swap_load_queued = True
         self._queue.put(
             ModelStateDictLoadMessage(version=version, drain=drain, reply=reply)
         )
         await asyncio.wrap_future(reply)
 
     def release_groups(self, group_ids: list[int]) -> None:
-        """RANK 0: drop the pinned cache salts of finished rollout groups."""
-        # A pop can land partway through `_decide_next_action`'s stamping loop, so requests of a
-        # released group in one batch can get different versions. If every batch must see one
-        # consistent snapshot of the pins, send releases through the queue instead.
-        for group_id in group_ids:
-            self._group_min_policy_versions.pop(group_id, None)
-        if self._holds_session_kv and self._rank == 0:
-            self._queue.put(SessionReleaseMessage(group_ids=group_ids))
+        """RANK 0: drop the pinned cache salts and release the cached KV of finished rollout groups."""
+        # The loop drops the pins and marks later requests of these groups late, in queue order.
+        # Once the queue closes (shutdown or a crash), nothing is left to release.
+        if self._rank == 0:
+            self._queue.put(
+                SessionReleaseMessage(group_ids=group_ids), drop_if_closed=True
+            )
 
     def release_sessions(self, session_ids: list[str]) -> None:
-        """RANK 0: release the held KV of sessions whose rollout ended (a no-op unless the
-        engine holds session KV)."""
-        if self._holds_session_kv and self._rank == 0:
-            self._queue.put(SessionReleaseMessage(session_ids=session_ids))
+        """RANK 0: release the cached KV of sessions whose rollout ended."""
+        if self._rank == 0:
+            self._queue.put(
+                SessionReleaseMessage(session_ids=session_ids), drop_if_closed=True
+            )
+
+    def kv_cache_capacity(self) -> KVCacheCapacity:
+        """RANK 0: the engine's KV cache capacity (``GenerationEngine.kv_cache_capacity``)."""
+        if self._engine is None:
+            raise RuntimeError("the engine loop has released its engine")
+        return self._engine.kv_cache_capacity()
 
     def log_engine_stats(self, step: int) -> None:
         """Log the engine's per-step stats, if it has any (rank 0)."""
@@ -282,7 +305,8 @@ class EngineLoop:
         release the dispatcher and the engine.
 
         `_decide_next_action` is consulted once every `max_engine_steps_between_decisions` steps (a burst),
-        so new requests buffer and prefill together instead of on every step.
+        so new requests buffer and prefill together instead of on every step. A queued hot-swap load ends
+        a burst early.
 
         Example:
             max_engine_steps_between_decisions = 16
@@ -304,6 +328,7 @@ class EngineLoop:
         try:
             # One-time dispatcher setup before the loop starts.
             self._request_dispatcher.setup(self._rank0_result_drain_failed)
+            num_ranks = dist.get_world_size(self._broadcast_group)
             while True:
                 # Rank 0 decides next decision; followers pass None and learn from the broadcast.
                 decision = (
@@ -398,6 +423,19 @@ class EngineLoop:
                         )
                         await asyncio.sleep(0)  # let pending generate() calls enqueue
 
+                        # A queued hot-swap load ends the burst. With more than one rank, rank 0
+                        # broadcasts its check, so every rank stops after the same step.
+                        stop_burst = self._rank0_hot_swap_load_queued
+                        if num_ranks > 1:
+                            stop_flag = torch.tensor([int(stop_burst)])
+                            # A blocking call is fine: every rank arrives right after the same engine step.
+                            dist.broadcast(
+                                stop_flag, src=0, group=self._broadcast_group
+                            )
+                            stop_burst = bool(stop_flag.item())
+                        if stop_burst:
+                            break
+
         except Exception as exc:
             logger.exception("engine loop crashed; failing all outstanding replies")
             if self._rank == 0:
@@ -465,6 +503,13 @@ class EngineLoop:
         while not self._queue.empty():
             messages.append(self._queue.get_nowait())
 
+        # A hot-swap load is off the queue now (even a cancelled one), so bursts run full again.
+        if any(
+            isinstance(message, ModelStateDictLoadMessage) and not message.drain
+            for message in messages
+        ):
+            self._rank0_hot_swap_load_queued = False
+
         released_session_ids: list[str] = []
         released_group_ids: list[int] = []
         for message in messages:
@@ -479,6 +524,11 @@ class EngineLoop:
             if isinstance(message, SessionReleaseMessage):
                 released_session_ids.extend(message.session_ids)
                 released_group_ids.extend(message.group_ids)
+                for group_id in message.group_ids:
+                    self._group_min_policy_versions.pop(group_id, None)
+                    self._released_group_ids[group_id] = None
+                while len(self._released_group_ids) > NUM_RELEASED_GROUP_IDS_KEPT:
+                    del self._released_group_ids[next(iter(self._released_group_ids))]
                 continue
             # Skip a call its caller already cancelled; once running, the reply ignores cancellation, so only
             # the loop resolves it.
@@ -521,7 +571,13 @@ class EngineLoop:
         else:
             # `LoopAction.STEP`: admit whatever is pending (may be empty -> just keep stepping in-flight work).
             for request in pending_engine_requests:
-                if self._reset_kv_cache_on_model_state_dict_load:
+                if request.group_id in self._released_group_ids:
+                    # A late request of a released group (an abandoned attempt still in transit):
+                    # no session and no pin, which nothing would release. Group ids are used once,
+                    # so a released id only comes back with a late request.
+                    request.routing_session_id = None
+                    request.min_policy_version = self.policy_version
+                elif self._reset_kv_cache_on_model_state_dict_load:
                     # Each load resets all KV, so requests need no pin or salt.
                     request.min_policy_version = self.policy_version
                 else:
@@ -625,7 +681,7 @@ class CloseMessage:
 
 @dataclass(kw_only=True, slots=True)
 class SessionReleaseMessage:
-    """Sessions (and every session of groups) whose held KV the engine loop releases; no reply."""
+    """Sessions (and every session of groups) whose cached KV the engine loop releases; no reply."""
 
     session_ids: list[str] = field(default_factory=list)
     group_ids: list[int] = field(default_factory=list)
@@ -669,10 +725,13 @@ class EngineLoopQueue:
         """Whether `close` has been called."""
         return self._closed_reason is not None
 
-    def put(self, message: EngineLoopMessage) -> None:
-        """Enqueue `message`; it lands on the next iteration of `event_loop`. Raises once closed."""
+    def put(self, message: EngineLoopMessage, *, drop_if_closed: bool = False) -> None:
+        """Enqueue `message`; it lands on the next iteration of `event_loop`. Once closed, raises,
+        or drops `message` if `drop_if_closed`."""
         with self._lock:
             if self._closed_reason is not None:
+                if drop_if_closed:
+                    return
                 raise RuntimeError(self._closed_reason)
             # asyncio.Queue is not thread-safe, so hand the put to the loop that owns it.
             self._event_loop.call_soon_threadsafe(self._queue.put_nowait, message)
@@ -729,4 +788,4 @@ class LoopDecision:
 
     released_session_ids: list[str] = field(default_factory=list)
     released_group_ids: list[int] = field(default_factory=list)
-    # sessions (and groups) whose held KV every rank releases before acting (session_kv_holder)
+    # sessions (and groups) whose cached KV every rank releases before acting

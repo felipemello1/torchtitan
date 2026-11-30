@@ -315,17 +315,21 @@ def test_session_releases_ride_the_load_or_step_decision(runner, load) -> None:
     assert (decision.released_session_ids, decision.released_group_ids) == (["s0"], [3])
 
 
-def test_session_releases_are_queued_only_when_the_engine_holds_session_kv(
-    runner,
-) -> None:
-    for holds_session_kv in (False, True):
-        engine = _FakeEngine()
-        engine.holds_session_kv = holds_session_kv
-        engine_loop = _bare_loop(event_loop=runner.get_loop(), engine=engine)
-        engine_loop.release_sessions(["s0"])
-        engine_loop.release_groups([3])
-        runner.run(asyncio.sleep(0))  # `put` lands on the next loop iteration
-        assert engine_loop._queue.empty() is not holds_session_kv
+def test_session_releases_are_queued_and_dropped_once_the_queue_closes(runner) -> None:
+    engine_loop = _bare_loop(event_loop=runner.get_loop())
+    engine_loop.release_sessions(["s0"])
+    engine_loop.release_groups([3])
+    runner.run(asyncio.sleep(0))  # `put` lands on the next loop iteration
+    released = [engine_loop._queue.get_nowait() for _ in range(2)]
+    assert [(message.session_ids, message.group_ids) for message in released] == [
+        (["s0"], []),
+        ([], [3]),
+    ]
+
+    # Shutdown: a rollout that ends after the generator closed must not raise.
+    engine_loop._queue.close(CloseMessage(), reason="generator is closed")
+    engine_loop.release_sessions(["s1"])
+    engine_loop.release_groups([4])
 
 
 def test_load_takes_precedence_over_queued_requests(runner) -> None:
@@ -414,6 +418,8 @@ def test_calls_cancelled_on_the_queue_are_skipped(runner) -> None:
     message, load = _message(_request()), _load(5)
     for call in (message, load):
         call.reply.cancel()
+    # Set as `load_model_state_dict` sets it for this hot-swap load.
+    engine_loop._rank0_hot_swap_load_queued = True
     pending_engine_requests: list[EngineRequest] = []
     pending_load_messages: list[ModelStateDictLoadMessage] = []
     decision = _decide(
@@ -427,6 +433,8 @@ def test_calls_cancelled_on_the_queue_are_skipped(runner) -> None:
     assert decision.action is LoopAction.STEP and decision.requests_per_dp_rank == [[]]
     assert pending_engine_requests == [] and pending_load_messages == []
     assert engine_loop._request_dispatcher._rank0_outstanding_generations == {}
+    # The cancelled load still clears it, or every later burst would stop after one step.
+    assert not engine_loop._rank0_hot_swap_load_queued
 
 
 def test_duplicate_request_id_is_fatal(runner) -> None:
@@ -572,7 +580,7 @@ def test_step_with_kv_reset_uses_current_version_without_pins(runner) -> None:
     assert engine_loop._group_min_policy_versions == {}
 
 
-def test_release_groups_drops_pins(runner) -> None:
+def test_a_late_request_of_a_released_group_gets_no_session_and_no_pin(runner) -> None:
     engine_loop = _bare_loop(event_loop=runner.get_loop())
     engine_loop.policy_version = 3
     _admit(runner, engine_loop, _request("t0", group_id=1, routing_session_id="s0"))
@@ -580,13 +588,19 @@ def test_release_groups_drops_pins(runner) -> None:
 
     # Releasing a group this generator never served is a no-op.
     engine_loop.release_groups([1, 9])
-
-    assert engine_loop._group_min_policy_versions == {2: 3}
     engine_loop.policy_version = 4
-    assert (
-        _admit(runner, engine_loop, _request("t2", group_id=1, routing_session_id="s0"))
-        == 4
-    )
+    # A late request (an abandoned attempt still in transit) runs at the current version.
+    late = _request("t2", group_id=1, routing_session_id="s0")
+    assert _admit(runner, engine_loop, late) == 4
+    assert late.routing_session_id is None
+    assert engine_loop._group_min_policy_versions == {2: 3}
+
+    # Queued before its group's release, in the same decision: late too, since every rank
+    # releases before it admits.
+    late = _request("t3", group_id=2, routing_session_id="s1")
+    _decide(runner, engine_loop, [], late, SessionReleaseMessage(group_ids=[2]))
+    assert (late.routing_session_id, late.min_policy_version) == (None, 4)
+    assert engine_loop._group_min_policy_versions == {}
 
 
 # --- engine loop thread ---
@@ -616,8 +630,6 @@ def _finished(request_id: str) -> FinishedRequest:
 class _FakeEngine:
     """Every step finishes all admitted requests. `step_hook` runs inside each step;
     `threads` records which threads admitted and stepped, and `shutdowns` which shut it down."""
-
-    holds_session_kv = False
 
     def __init__(self, step_hook: Callable[[], None] = lambda: None):
         self.step_hook = step_hook
@@ -721,6 +733,7 @@ def engine_thread(monkeypatch):
     """Returns a function that builds an engine loop around `engine`, with its engine loop thread
     running; stops those threads afterwards."""
     # Rank 0 is the only rank, so the decision broadcast and the load's all-reduce are no-ops.
+    monkeypatch.setattr(engine_loop_module.dist, "get_world_size", lambda group: 1)
     monkeypatch.setattr(
         engine_loop_module.dist, "broadcast_object_list", lambda *a, **k: None
     )
@@ -961,9 +974,10 @@ def test_generate_endpoint_queues_a_request_with_the_default_sampling(
         assert (request.group_id, request.routing_session_id) == (4, "s1")
 
         await generator.release_groups([4])
-        assert generator._engine_loop._group_min_policy_versions == {}
         await asyncio.wait_for(generator.close(), _TIMEOUT_S)
         await asyncio.wait_for(waiting, _TIMEOUT_S)
+        # The loop drops the pin when it takes the release, before the close behind it.
+        assert generator._engine_loop._group_min_policy_versions == {}
 
     asyncio.run(run())
 
@@ -1181,6 +1195,57 @@ def test_draining_load_applies_after_admitted_requests_and_before_held_back_ones
         await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("num_ranks", "first_stop_flags_sent"), [(1, []), (2, [0, 0, 1, 0])]
+)
+def test_hot_swap_load_ends_the_burst_after_the_current_engine_step(
+    engine_thread, monkeypatch, num_ranks: int, first_stop_flags_sent: list[int]
+) -> None:
+    # With 2 ranks, rank 0 broadcasts its stop check after every engine step.
+    stop_flags_sent: list[int] = []
+    monkeypatch.setattr(
+        engine_loop_module.dist, "get_world_size", lambda group: num_ranks
+    )
+    monkeypatch.setattr(
+        engine_loop_module.dist,
+        "broadcast",
+        lambda tensor, **kwargs: stop_flags_sent.append(int(tensor.item())),
+    )
+    events: list[str] = []
+    gate = _StepGate()
+
+    def step_hook() -> None:
+        events.append("step")
+        if events.count("step") == 3:
+            gate()
+
+    engine = _HeldEngine(step_hook)
+    engine.load_model_state_dict = lambda fetch: events.append("load")
+
+    async def run() -> None:
+        engine_loop = engine_thread(engine)
+        engine_loop.start()
+        first = _generate(engine_loop, "r0")
+
+        # Queue the load while the third engine step runs.
+        assert await asyncio.to_thread(gate.entered.wait, _TIMEOUT_S)
+        load = asyncio.create_task(engine_loop.load_model_state_dict(4, drain=False))
+        await asyncio.sleep(0)  # the load is on the queue
+        events.append("load queued")
+        gate.release()
+        await asyncio.wait_for(load, _TIMEOUT_S)
+
+        engine.finish.set()
+        await asyncio.wait_for(first, _TIMEOUT_S)
+        await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+
+    asyncio.run(run())
+    # No engine step runs between queueing the load and applying it.
+    assert events[:5] == ["step", "step", "step", "load queued", "load"]
+    # With 2 ranks, rank 0 sends stop after the third step only; the load resets it for the fourth.
+    assert stop_flags_sent[:4] == first_stop_flags_sent
 
 
 def test_loads_queued_during_a_load_are_applied_together_after_it(
@@ -1438,13 +1503,21 @@ def test_follower_applies_broadcast_decisions_on_the_engine_thread(
     monkeypatch.setattr(
         engine_loop_module.dist, "broadcast_object_list", broadcast_object_list
     )
-    reads: list[threading.Thread] = []
+    monkeypatch.setattr(engine_loop_module.dist, "get_world_size", lambda group: 2)
+    stop_flags = iter([0, 1])
 
-    async def load_pre_hook():
-        reads.append(threading.current_thread())
+    def broadcast(tensor, **kwargs):
+        # A follower receives rank 0's stop check after every engine step.
+        tensor.fill_(next(stop_flags))
+
+    monkeypatch.setattr(engine_loop_module.dist, "broadcast", broadcast)
+    loads: list[threading.Thread] = []
 
     async def run() -> None:
-        engine = _loading_engine(monkeypatch, load_pre_hook)
+        engine = _HeldEngine()
+        engine.load_model_state_dict = lambda fetch: loads.append(
+            threading.current_thread()
+        )
         stepped: list[list[str]] = []
         engine.step_hook = lambda: stepped.append(list(engine.running))
         # TP rank 1 of a DP=1, TP=2 generator.
@@ -1455,9 +1528,10 @@ def test_follower_applies_broadcast_decisions_on_the_engine_thread(
 
         # The broadcast CLOSE ends the loop; a follower's close only waits for that.
         await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
-        assert stepped == [["r0"]]
+        # r0 never finishes, so the burst stops after the second step, as rank 0 broadcast.
+        assert stepped == [["r0"], ["r0"]]
         assert engine.threads == {engine_loop.engine_thread.thread}
-        assert reads == [engine_loop.engine_thread.thread]
+        assert loads == [engine_loop.engine_thread.thread]
         assert engine_loop.policy_version == 4
         # Every rank releases the sessions rank 0 decided, before acting on the decision.
         assert engine.released_sessions == [([], []), (["s0"], [3])]

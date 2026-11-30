@@ -13,21 +13,37 @@ import itertools
 import json
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import numpy as np
 import pytest
 import torch
-from torchtitan.rl.controller.controller import Controller, ValidationConfig
+from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.controller import controller as controller_module
+from torchtitan.rl.controller.adaptive_demand import (
+    estimate_next_unavailable_upper_bound,
+    mean_age_ceiling,
+    prediction_multiplier,
+    smooth_demand_toward_needed,
+    StallDrivenDemand,
+)
+from torchtitan.rl.controller.controller import (
+    _AcquireGroupError,
+    AsyncLoopConfig,
+    Controller,
+    ValidationConfig,
+)
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
     compute_policy_age_metrics,
     MetricsTimer,
 )
 from torchtitan.rl.controller.work_buffer import (
+    AdaptiveRolloutGroupWorkBuffer,
     RolloutGroupWork,
     RolloutGroupWorkBuffer,
 )
+from torchtitan.rl.generator.engine import KVCacheCapacity
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
@@ -38,8 +54,11 @@ from torchtitan.rl.rollout.types import (
     RolloutTurn,
     RolloutTurnID,
 )
+from torchtitan.rl.routing.admission import KVRoomAdmission
+from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 
 from torchtitan.rl.trainer.batcher import Batcher
+from torchtitan.rl.trainer.trainer import MirroredState
 from torchtitan.rl.trainer.training_sample_builder import (
     TrainingSample,
     TrainingSampleGroup,
@@ -65,23 +84,69 @@ def test_controller_config_maybe_log(tmp_path, caplog) -> None:
 
 
 def _controller_config_with_groups(
-    *, num_groups: int, group_size: int, rollouts_per_worker: int = 128
+    *,
+    num_groups: int,
+    group_size: int,
+    rollouts_per_worker: int = 128,
+    target_offpolicy_steps: int = 0,
+    max_concurrent_rollout_groups: int | None = None,
 ) -> Controller.Config:
-    """A CI recipe with `num_groups` training groups of `group_size` in flight."""
+    """A CI recipe with `(target_offpolicy_steps + 1) * num_groups` active slots of `group_size` rollouts."""
     from torchtitan_recipes.tests.rl.alphabet_sort import rl_grpo_qwen3_5_debug_varlen
 
     config = rl_grpo_qwen3_5_debug_varlen(seq_len=128)
     async_loop = dataclasses.replace(
         config.async_loop,
-        target_offpolicy_steps=0,
+        target_offpolicy_steps=target_offpolicy_steps,
         num_prompts_per_train_step=num_groups,
         num_samples_per_prompt=group_size,
+        max_concurrent_rollout_groups=max_concurrent_rollout_groups,
     )
     rollouter = dataclasses.replace(
         config.rollouter, rollouts_per_worker=rollouts_per_worker
     )
     # `replace` reruns `__post_init__`, so the group-size check runs.
     return dataclasses.replace(config, async_loop=async_loop, rollouter=rollouter)
+
+
+@pytest.mark.parametrize(
+    "max_concurrent_rollout_groups, expected_rollouts",
+    [
+        # 180 active slots x 16
+        (None, 2_880),
+        # 8 concurrent groups x 16
+        (8, 128),
+    ],
+)
+def test_max_rollouts_in_flight_counts_only_the_concurrent_groups(
+    max_concurrent_rollout_groups, expected_rollouts
+) -> None:
+    # S = 8, P = 20: 180 active slots
+    config = _controller_config_with_groups(
+        num_groups=20,
+        group_size=16,
+        target_offpolicy_steps=8,
+        max_concurrent_rollout_groups=max_concurrent_rollout_groups,
+    )
+    assert config.async_loop.max_rollouts_in_flight == expected_rollouts
+
+
+def test_a_concurrent_group_cap_above_the_active_slots_raises() -> None:
+    # S = 8, P = 32: 288 active slots
+    with pytest.raises(ValueError, match=r"\[1, \(S \+ 1\) \* P = 288\], got 289"):
+        AsyncLoopConfig(
+            num_prompts_per_train_step=32,
+            target_offpolicy_steps=8,
+            max_concurrent_rollout_groups=289,
+        )
+    # The adaptive buffer's slots follow its demand, so its loops may outnumber (S + 1) * P.
+    config = AsyncLoopConfig(
+        num_prompts_per_train_step=32,
+        target_offpolicy_steps=8,
+        max_concurrent_rollout_groups=289,
+        group_buffer=AdaptiveRolloutGroupWorkBuffer.Config(),
+    )
+    assert config.num_concurrent_rollout_groups == 289
 
 
 # rollouts_per_worker=0 must raise this ValueError too: `Rollouter.setup_async` divides by it.
@@ -137,9 +202,14 @@ def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
     controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
     controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
     controller.generator_router = SimpleNamespace(
-        release_groups=SimpleNamespace(call_one=AsyncMock())
+        acquire_group=SimpleNamespace(call_one=AsyncMock()),
+        release_groups=SimpleNamespace(call_one=AsyncMock()),
     )
-    group_buffer = SimpleNamespace(claim_next=claim_next, finalize_work=finalize_work)
+    group_buffer = SimpleNamespace(
+        claim_next=claim_next,
+        track_generation=lambda work, task: None,
+        finalize_work=finalize_work,
+    )
 
     asyncio.run(
         controller._rollout_loop(
@@ -221,6 +291,7 @@ def _build_batcher(
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
     )
 
 
@@ -338,6 +409,7 @@ def test_dp_assignment_avoids_all_padding_ranks_when_possible() -> None:
         dp_degree=2,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
     )
     batch, group_is_trainable = batcher.add_training_samples(
         training_sample_group=_trainable_group(0, num_samples=5)
@@ -365,6 +437,7 @@ def test_batcher_uses_flat_rank_capacity_and_reports_padding() -> None:
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
     )
     batch, group_is_trainable = batcher.add_training_samples(
         training_sample_group=_variable_length_group(
@@ -393,6 +466,7 @@ def test_flat_rank_packing_preserves_padding_mask() -> None:
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
     )
     batch, _ = batcher.add_training_samples(
         training_sample_group=_variable_length_group(0, token_lengths=[4])
@@ -422,6 +496,7 @@ def test_batcher_balances_packing_across_dp_ranks() -> None:
         dp_degree=2,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
     )
     batch, group_is_trainable = batcher.add_training_samples(
         training_sample_group=_variable_length_group(
@@ -446,6 +521,7 @@ def test_batcher_fills_new_bin_from_multiple_heaviest_bins() -> None:
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
     )
     samples = _variable_length_group(
         0,
@@ -467,6 +543,7 @@ def test_batcher_pads_when_no_bin_can_donate_a_sample() -> None:
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
     )
     samples = _variable_length_group(0, token_lengths=[6, 6]).training_samples
     bins = [[samples[0]], [samples[1]]]
@@ -484,6 +561,7 @@ def test_batcher_splits_sorts_and_zigzags_by_attention_workload() -> None:
         dp_degree=2,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
     )
     samples = _variable_length_group(
         0,
@@ -511,6 +589,7 @@ def test_batcher_zigzags_workloads_across_dp_ranks() -> None:
         dp_degree=2,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
     )
     samples = _variable_length_group(
         0,
@@ -537,6 +616,7 @@ def test_batcher_reports_padding_when_document_limit_blocks_greedy_order() -> No
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
     )
     batch, _ = batcher.add_training_samples(
         training_sample_group=_variable_length_group(
@@ -552,6 +632,8 @@ def test_batcher_reports_padding_when_document_limit_blocks_greedy_order() -> No
         for ((microbatch,),) in batch.microbatch_groups
     )
     assert _metric_value(batch, "train_batch/padding_frac") == pytest.approx(4 / 9)
+    # 18 token slots, 8 of them padding.
+    assert _metric_value(batch, "train_batch/num_tokens") == 10
 
 
 def test_document_limit_applies_to_each_local_microbatch() -> None:
@@ -564,6 +646,7 @@ def test_document_limit_applies_to_each_local_microbatch() -> None:
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
     )
     batch, group_is_trainable = batcher.add_training_samples(
         training_sample_group=_trainable_group(0, num_samples=5)
@@ -588,6 +671,7 @@ def test_document_limit_can_be_smaller_than_rows_per_microbatch() -> None:
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
     )
     batch, _ = batcher.add_training_samples(
         training_sample_group=_trainable_group(0, num_samples=2)
@@ -608,6 +692,7 @@ def test_batcher_filters_training_samples_longer_than_context() -> None:
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
     )
     sample = _training_sample(group_id=0, rollout_id=0)
     sample.token_ids = np.arange(6)
@@ -696,7 +781,7 @@ def test_take_finalized_does_not_release_active_slot() -> None:
             raise RuntimeError("buffer closed unexpectedly")
         await buffer.add_work(RolloutGroupWork(group_id=0, sample=object()))
         await buffer.finalize_work(RolloutGroup(group_id=0, rollouts=[]))
-        await buffer.take_finalized()
+        await buffer.take_finalized(consuming_policy_version=0)
 
         waiter = asyncio.create_task(buffer.wait_for_slot())
         await asyncio.sleep(0)
@@ -720,6 +805,7 @@ def test_untrainable_group_releases_before_training() -> None:
             dp_degree=1,
             pad_id=0,
             temperature=1.0,
+            num_topk_logprobs=0,
         )
 
         if not await buffer.wait_for_slot():
@@ -826,11 +912,11 @@ def test_windowed_fifo_takes_within_anchored_window() -> None:
         for group_id in (1, 2, 3, 4):
             await _finalize(buffer, group_id)
 
-        assert (await buffer.take_finalized()).group_id == 1
-        assert (await buffer.take_finalized()).group_id == 2
-        assert (await buffer.take_finalized()).group_id == 3
+        assert (await buffer.take_finalized(consuming_policy_version=0)).group_id == 1
+        assert (await buffer.take_finalized(consuming_policy_version=0)).group_id == 2
+        assert (await buffer.take_finalized(consuming_policy_version=0)).group_id == 3
 
-        taker = asyncio.create_task(buffer.take_finalized())
+        taker = asyncio.create_task(buffer.take_finalized(consuming_policy_version=0))
         await asyncio.sleep(0)
         assert not taker.done()  # g4 is finalized but outside the anchored window
 
@@ -838,7 +924,7 @@ def test_windowed_fifo_takes_within_anchored_window() -> None:
         await asyncio.sleep(0)
         assert taker.done()
         assert taker.result().group_id == 0
-        assert (await buffer.take_finalized()).group_id == 4
+        assert (await buffer.take_finalized(consuming_policy_version=0)).group_id == 4
 
     asyncio.run(run())
 
@@ -856,13 +942,15 @@ def test_no_window_takes_oldest_ready_group_past_a_stuck_head() -> None:
 
         # A full batch of P=4 is taken oldest-ready first, without waiting on g0.
         for expected_group_id in (1, 2, 3, 4):
-            taker = asyncio.create_task(buffer.take_finalized())
+            taker = asyncio.create_task(
+                buffer.take_finalized(consuming_policy_version=0)
+            )
             await asyncio.sleep(0)
             assert taker.done()
             assert taker.result().group_id == expected_group_id
 
         # The remaining wait is for generation (nothing finalized), not for the head g0.
-        taker = asyncio.create_task(buffer.take_finalized())
+        taker = asyncio.create_task(buffer.take_finalized(consuming_policy_version=0))
         await asyncio.sleep(0)
         assert not taker.done()
         await buffer.claim_next()  # g5 -> CLAIMED
@@ -887,22 +975,30 @@ def _run_with_generator_watcher(
     watcher,
     *,
     trainer_loop=_block_forever,
+    rollout_loop=_block_forever,
     validate=None,
     validation=None,
     on_close=None,
+    max_active_rollout_groups=1,
+    num_concurrent_rollout_groups=1,
+    group_buffer=None,
+    start_step=0,
+    restored_buffer_state=None,
 ) -> Controller:
     """Run Controller.run with stub loops: `watcher` waits on the engine loops, `trainer_loop` trains, the rest block."""
     controller = object.__new__(Controller)
     controller.config = SimpleNamespace(
         async_loop=SimpleNamespace(
             num_training_steps=1,
-            max_active_rollout_groups=1,
+            max_active_rollout_groups=max_active_rollout_groups,
+            num_concurrent_rollout_groups=num_concurrent_rollout_groups,
             window_size=None,
             target_offpolicy_steps=0,
             windowed_fifo_batches=None,
             max_offpolicy_steps=None,
             num_prompts_per_train_step=1,
-            group_buffer=SimpleNamespace(
+            group_buffer=group_buffer
+            or SimpleNamespace(
                 build=lambda **kwargs: SimpleNamespace(
                     close=AsyncMock(side_effect=on_close)
                 )
@@ -913,7 +1009,8 @@ def _run_with_generator_watcher(
             training=SimpleNamespace(num_tokens_per_microbatch_per_dp_rank=8)
         ),
     )
-    controller.start_step = 0
+    controller.start_step = start_step
+    controller._restored_buffer_state = restored_buffer_state
     controller._validation_tasks = []
     controller._model_state_dict_pull_tasks = []
     controller._has_pending_validation = False
@@ -931,13 +1028,35 @@ def _run_with_generator_watcher(
             validate=validate or AsyncMock(return_value=[]),
             _make_generate_fn=lambda self: None,
             _data_input_loop=_block_forever,
-            _rollout_loop=_block_forever,
+            _rollout_loop=rollout_loop,
             _batcher_loop=_block_forever,
             _trainer_loop=trainer_loop,
         ),
     ):
         asyncio.run(asyncio.wait_for(controller.run(), timeout=10))
     return controller
+
+
+def test_run_starts_one_rollout_loop_per_concurrent_group() -> None:
+    # 18 active slots (S = 8, P = 2), 3 of them may roll out at once
+    started_loops = []
+
+    async def rollout_loop(self, **kwargs) -> None:
+        started_loops.append(asyncio.current_task().get_name())
+        await asyncio.Event().wait()
+
+    _run_with_generator_watcher(
+        _block_forever,
+        trainer_loop=_train_one_step,
+        rollout_loop=rollout_loop,
+        max_active_rollout_groups=18,
+        num_concurrent_rollout_groups=3,
+    )
+    assert sorted(started_loops) == [
+        "rollout_loop_0",
+        "rollout_loop_1",
+        "rollout_loop_2",
+    ]
 
 
 def test_run_fails_when_an_engine_loop_crashes() -> None:
@@ -1093,15 +1212,18 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
         raise RuntimeError("generator failed")
 
     generate_call = AsyncMock(side_effect=generate_call)
-    reserve = AsyncMock(
-        return_value=SimpleNamespace(generate=SimpleNamespace(call_one=generate_call))
-    )
+    reserve = AsyncMock(return_value=1)
     release = Mock()
     controller = object.__new__(Controller)
     controller.generator_router = SimpleNamespace(
         reserve=SimpleNamespace(call_one=reserve),
         release_reservation=SimpleNamespace(broadcast=release),
     )
+    # `reserve` replies with an index into the handles the controller keeps.
+    controller._rank0_generators = [
+        SimpleNamespace(generate=SimpleNamespace(call_one=AsyncMock())),
+        SimpleNamespace(generate=SimpleNamespace(call_one=generate_call)),
+    ]
     generate = controller._make_generate_fn()
     prompt = Prompt(token_ids=[1, 2])
 
@@ -1111,7 +1233,9 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
         )
 
     # The session reaches both routing layers: the router and the generator's DP routing.
-    reserve.assert_awaited_once_with("r0", routing_session_id="s0")
+    reserve.assert_awaited_once_with(
+        "r0", routing_session_id="s0", group_id=0, num_prompt_tokens=2
+    )
     generate_call.assert_awaited_once_with(
         prompt,
         request_id="r0",
@@ -1119,7 +1243,173 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
         routing_session_id="s0",
         sampling_config=None,
     )
-    release.assert_called_once_with("r0")
+    # The call raised, so admission records no reply tokens.
+    release.assert_called_once_with("r0", num_reply_tokens=0)
+
+
+def test_generate_fn_cancels_a_reserve_its_caller_left() -> None:
+    """A caller cancelled while admission holds its call tells the router, which drops the
+    parked call (or the reservation made after a resume)."""
+
+    async def reserve(*args, **kwargs) -> None:
+        await asyncio.Event().wait()  # the session stays paused
+
+    cancel_reserve = Mock()
+    controller = object.__new__(Controller)
+    controller.generator_router = SimpleNamespace(
+        reserve=SimpleNamespace(call_one=reserve),
+        cancel_reserve=SimpleNamespace(broadcast=cancel_reserve),
+    )
+    controller._rank0_generators = []
+    generate = controller._make_generate_fn()
+
+    async def main() -> None:
+        call = asyncio.create_task(
+            generate(
+                Prompt(token_ids=[1, 2]),
+                request_id="r0",
+                group_id=0,
+                routing_session_id="s0",
+            )
+        )
+        await asyncio.sleep(0)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    asyncio.run(main())
+    cancel_reserve.assert_called_once_with("r0")
+
+
+class _GeneratorEndpoint:
+    def __init__(self, value=None):
+        self.value = value
+
+    async def call(self, *args, **kwargs):
+        return self.value
+
+    async def call_one(self, *args, **kwargs):
+        return self.value
+
+
+async def _router_with_a_paused_session() -> InterGeneratorRouter:
+    """An admission router over one generator of 1,000 KV tokens and 100 GDN state slots (2 per
+    idle session, 5 per running one): idle sessions of 400, 400 and 210 tokens hold 1,010, so a
+    tick pauses g0/s2."""
+    generator = SimpleNamespace(
+        kv_cache_capacity=_GeneratorEndpoint(
+            KVCacheCapacity(
+                num_blocks=1_000,
+                attention_block_sizes=(1,),
+                blocks_per_state=0,
+                num_idle_states=2,
+                num_running_states=5,
+                num_state_slots=100,
+            )
+        ),
+        start_engine_loop=_GeneratorEndpoint(),
+        release_sessions=_GeneratorEndpoint(),
+        release_groups=_GeneratorEndpoint(),
+        close=_GeneratorEndpoint(),
+    )
+    router = InterGeneratorRouter(
+        InterGeneratorRouter.Config(admission=KVRoomAdmission.Config()),
+        generators=[ServiceHandle(all_ranks=generator, rank0=generator)],
+    )
+    await router.start_engine_loop()
+    await router.acquire_group(0, num_sessions=3, validation=False)
+    for i, num_tokens in enumerate([400, 400, 210]):
+        await router.reserve(
+            f"r{i}",
+            routing_session_id=f"g0/s{i}",
+            group_id=0,
+            num_prompt_tokens=num_tokens,
+        )
+        router.release_reservation(f"r{i}", num_reply_tokens=0)
+    router._admission_tick()
+    assert router._admission.num_paused_sessions == 1
+    return router
+
+
+def _controller_over(router: InterGeneratorRouter) -> Controller:
+    """A controller whose router handle acts as Monarch's: a caller's cancel doesn't reach the
+    endpoint's task."""
+
+    async def reserve(*args, **kwargs):
+        return await asyncio.shield(
+            asyncio.ensure_future(router.reserve(*args, **kwargs))
+        )
+
+    controller = object.__new__(Controller)
+    controller.generator_router = SimpleNamespace(
+        reserve=SimpleNamespace(call_one=reserve),
+        cancel_reserve=SimpleNamespace(broadcast=router.cancel_reserve),
+        release_reservation=SimpleNamespace(broadcast=router.release_reservation),
+        release_groups=SimpleNamespace(call_one=router.release_groups),
+    )
+    controller._rank0_generators = router.rank0_generators()
+    return controller
+
+
+def test_a_cancelled_rollout_leaves_no_charge_for_its_parked_call() -> None:
+    """The adaptive buffer cancels a group whose call waits for its paused session
+    (`Rollouter.cancel_group` cancels the rollout's task): the router drops the call."""
+
+    async def main() -> None:
+        router = await _router_with_a_paused_session()
+        generate = _controller_over(router)._make_generate_fn()
+        call = asyncio.create_task(
+            generate(
+                Prompt(token_ids=[1] * 300),
+                request_id="next",
+                group_id=0,
+                routing_session_id="g0/s2",
+            )
+        )
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert list(router._parked_calls) == ["next"]
+
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert router._parked_calls == {}
+        assert router._reservations == {}
+
+        # A release resumes g0/s2 idle: 2 + 2 state slots, where a running call would add 5.
+        await router.release_session("g0/s0", group_id=0)
+        assert router._admission.num_paused_sessions == 0
+        assert router._admission.charged_state_fractions() == [pytest.approx(0.04)]
+        await router.close_generators()
+
+    asyncio.run(main())
+
+
+def test_a_shutdown_fails_parked_calls_and_returns() -> None:
+    async def main() -> None:
+        router = await _router_with_a_paused_session()
+        controller = _controller_over(router)
+        call = asyncio.create_task(
+            controller._make_generate_fn()(
+                Prompt(token_ids=[1] * 300),
+                request_id="next",
+                group_id=0,
+                routing_session_id="g0/s2",
+            )
+        )
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        await controller._release_groups_at_shutdown([0])
+
+        with pytest.raises(RuntimeError, match="released while call 'next' waited"):
+            await asyncio.wait_for(call, timeout=5)
+        assert router._parked_calls == {}
+        await router.close_generators()
+
+    asyncio.run(main())
 
 
 def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:
@@ -1156,7 +1446,8 @@ def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:
     controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
     release_groups = AsyncMock()
     controller.generator_router = SimpleNamespace(
-        release_groups=SimpleNamespace(call_one=release_groups)
+        acquire_group=SimpleNamespace(call_one=AsyncMock()),
+        release_groups=SimpleNamespace(call_one=release_groups),
     )
 
     async def run_two_validations() -> list[m.Metric]:
@@ -1216,15 +1507,20 @@ def test_validate_rolls_out_each_prompt_n_times(
     controller.config = SimpleNamespace(
         async_loop=SimpleNamespace(
             validation=ValidationConfig(
-                steps=2, num_samples_per_prompt=num_samples_per_prompt
+                steps=2,
+                num_samples_per_prompt=num_samples_per_prompt,
+                top_p=0.95,
+                top_k=20,
             )
         )
     )
     controller._sampling = SamplingConfig(temperature=0.8, seed=7, stop_token_ids=[1])
     controller._validation_group_ids = itertools.count(start=-1, step=-1)
     controller.generator_router = SimpleNamespace(
-        release_groups=SimpleNamespace(call_one=AsyncMock())
+        acquire_group=SimpleNamespace(call_one=AsyncMock()),
+        release_groups=SimpleNamespace(call_one=AsyncMock()),
     )
+    controller._rank0_generators = []
     controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
     run_group_rollouts = AsyncMock(
         side_effect=[
@@ -1241,7 +1537,15 @@ def test_validate_rolls_out_each_prompt_n_times(
 
     calls = run_group_rollouts.call_args_list
     assert [call.kwargs["group_size"] for call in calls] == [num_samples_per_prompt] * 2
-    expected_sampling = SamplingConfig(temperature=1.0, seed=7, stop_token_ids=[1])
+    # Validation's own temperature, top_p and top_k; the trainer never scores these tokens.
+    expected_sampling = SamplingConfig(
+        temperature=1.0,
+        top_p=0.95,
+        top_k=20,
+        seed=7,
+        stop_token_ids=[1],
+        scored_by_trainer=False,
+    )
     assert [call.kwargs["sampling"] for call in calls] == [expected_sampling] * 2
     aggregated = m.MetricsProcessor._aggregate_metrics(metrics)
     assert aggregated["validation_reward/_mean"] == expected_mean
@@ -1256,6 +1560,10 @@ def test_validation_config_rejects_bad_sampling() -> None:
         ValidationConfig(num_samples_per_prompt=0)
     with pytest.raises(ValueError, match="greedy"):
         ValidationConfig(temperature=0.0, num_samples_per_prompt=4)
+    with pytest.raises(ValueError, match="top_p"):
+        ValidationConfig(top_p=0.0)
+    with pytest.raises(ValueError, match="top_k"):
+        ValidationConfig(top_k=0)
 
 
 def test_run_cancels_the_in_flight_pull_when_the_trainer_loop_fails() -> None:
@@ -1278,3 +1586,1082 @@ def test_run_cancels_the_in_flight_pull_when_the_trainer_loop_fails() -> None:
         )
 
     assert events == []
+
+
+@pytest.mark.parametrize(
+    "cancel_while, release_hangs",
+    [("acquiring", False), ("running", False), ("running", True)],
+)
+def test_rollout_loop_acquires_before_the_group_and_releases_it_on_a_shutdown_cancel(
+    cancel_while: str, release_hangs: bool, monkeypatch, caplog
+) -> None:
+    """A group acquires KV room before its envs start. A shutdown cancel releases it, so the
+    validation after training doesn't wait behind it; a release that hangs ends after the
+    bound, and the loop still ends cancelled."""
+    monkeypatch.setattr(controller_module, "_SHUTDOWN_RELEASE_TIMEOUT_S", 0.05)
+    events = []
+
+    async def run() -> None:
+        cancel_point = asyncio.Event()
+
+        async def acquire_group(group_id, *, num_sessions, validation):
+            events.append(("acquire", group_id, num_sessions, validation))
+            if cancel_while == "acquiring":
+                cancel_point.set()
+                await asyncio.Event().wait()
+
+        async def run_group_rollouts(*, group_id, **kwargs):
+            events.append(("run", group_id))
+            cancel_point.set()
+            await asyncio.Event().wait()
+
+        async def release_groups(group_ids):
+            events.append(("release", group_ids))
+            if release_hangs:
+                await asyncio.Event().wait()
+
+        claims = [SimpleNamespace(sample="prompt", group_id=7)]
+
+        async def claim_next():
+            if claims:
+                return claims.pop()
+            await asyncio.Event().wait()
+
+        controller = object.__new__(Controller)
+        controller.config = SimpleNamespace(
+            async_loop=SimpleNamespace(num_samples_per_prompt=2)
+        )
+        controller._sampling = SamplingConfig()
+        controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
+        controller.generator_router = SimpleNamespace(
+            acquire_group=SimpleNamespace(call_one=acquire_group),
+            release_groups=SimpleNamespace(call_one=release_groups),
+        )
+        loop = asyncio.create_task(
+            controller._rollout_loop(
+                group_buffer=SimpleNamespace(
+                    claim_next=claim_next,
+                    track_generation=lambda work, task: None,
+                    release_cancelled=AsyncMock(),
+                ),
+                generate_fn=None,
+                release_session_fn=None,
+            )
+        )
+        await cancel_point.wait()
+        loop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(run())
+
+    ran = [("run", 7)] if cancel_while == "running" else []
+    assert events == [("acquire", 7, 2, False), *ran, ("release", [7])]
+    assert ("at shutdown failed" in caplog.text) == release_hangs
+
+
+def test_validation_acquires_each_group_and_releases_them_when_cancelled() -> None:
+    """Each validation group acquires KV room, ahead of training groups. A cancelled validation
+    releases its groups, so the validation after training doesn't wait behind them."""
+    acquired, released = [], []
+
+    async def run() -> None:
+        both_running = asyncio.Event()
+
+        async def acquire_group(group_id, *, num_sessions, validation):
+            acquired.append((group_id, num_sessions, validation))
+
+        async def run_group_rollouts(*, group_id, **kwargs):
+            if len(acquired) == 2:
+                both_running.set()
+            await asyncio.Event().wait()
+
+        async def release_groups(group_ids):
+            released.append(group_ids)
+
+        controller = object.__new__(Controller)
+        controller._validation_group_ids = itertools.count(start=-1, step=-1)
+        controller._make_generate_fn = lambda: None
+        controller._make_release_session_fn = lambda: None
+        controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
+        controller.generator_router = SimpleNamespace(
+            acquire_group=SimpleNamespace(call_one=acquire_group),
+            release_groups=SimpleNamespace(call_one=release_groups),
+        )
+        validation = asyncio.create_task(
+            controller._collect_validation_rollouts(
+                samples=["a", "b"],
+                sampling=SamplingConfig(),
+                num_samples_per_prompt=2,
+                step=0,
+            )
+        )
+        await both_running.wait()
+        validation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await validation
+
+    asyncio.run(run())
+
+    assert acquired == [(-1, 2, True), (-2, 2, True)]
+    assert released == [[-1, -2]]
+
+
+def test_fixed_buffer_ignores_the_adaptive_hooks() -> None:
+    """The default buffer takes and meters the same with the adaptive buffer's hooks called."""
+    config = AsyncLoopConfig(
+        num_prompts_per_train_step=4, target_offpolicy_steps=1, windowed_fifo_batches=1
+    )
+    assert type(config.group_buffer) is RolloutGroupWorkBuffer.Config
+    assert config.num_concurrent_rollout_groups == config.max_active_rollout_groups == 8
+    assert config.max_offpolicy_steps == 2
+
+    async def run(*, with_hooks: bool) -> list:
+        buffer = _buffer(capacity=8, window_size=4)
+        for group_id in range(8):
+            await _admit(buffer, group_id)
+        for _ in range(8):
+            await buffer.claim_next()
+        for group_id in (3, 1, 2, 5, 0, 7):
+            await _finalize(buffer, group_id)
+        log = []
+        for version in range(2):
+            if with_hooks:
+                await buffer.record_step_start(trainer_policy_version=version)
+            for _ in range(3):
+                group = await buffer.take_finalized(consuming_policy_version=version)
+                log.append(group.group_id)
+            if with_hooks:
+                assert buffer.pop_dropped_group_ids() == []
+            await buffer.release_active_groups(3, reason="trained")
+            log.append({metric.key: metric.value.value for metric in buffer.metrics()})
+        return log
+
+    log = asyncio.run(run(with_hooks=True))
+    assert log == asyncio.run(run(with_hooks=False))
+    assert [entry for entry in log if isinstance(entry, int)] == [0, 1, 2, 3, 5, 7]
+
+
+def _adaptive_buffer(
+    *,
+    num_prompts: int,
+    max_offpolicy_steps: int | None = 4,
+    generation_capacity: int = 64,
+    **kwargs,
+) -> AdaptiveRolloutGroupWorkBuffer:
+    return AdaptiveRolloutGroupWorkBuffer.Config(
+        max_offpolicy_steps=max_offpolicy_steps
+    ).build(
+        num_prompts_per_train_step=num_prompts,
+        generation_capacity=generation_capacity,
+        **kwargs,
+    )
+
+
+def _buffer_metric(buffer: RolloutGroupWorkBuffer, key: str) -> float:
+    return next(metric.value.value for metric in buffer.metrics() if metric.key == key)
+
+
+def test_stall_driven_demand_quantile_uses_every_point_of_the_lookback() -> None:
+    history = [44, 46, 41, 48, 45, 47, 50, 43, 46, 45]
+    # mean 45.5, sd 2.55, Student-t prediction multiplier for 10 samples at 95% = 1.92 -> 50.4 -> 51 (above the max seen)
+    assert (
+        estimate_next_unavailable_upper_bound(history=history, probability=0.95) == 51
+    )
+    assert (
+        estimate_next_unavailable_upper_bound(history=[45, 45, 45], probability=0.95)
+        == 45
+    )
+    assert estimate_next_unavailable_upper_bound(history=[24], probability=0.95) == 24
+    assert round(prediction_multiplier(samples=10, probability=0.95), 3) == 1.923
+    assert round(prediction_multiplier(samples=1000, probability=0.95), 2) == 1.65
+    assert mean_age_ceiling(
+        num_prompts_per_train_step=8,
+        mean_age_limit=4,
+        groups_generating=40,
+        untrainable_share=0.36,
+    ) == pytest.approx(54.4)
+    # half the gap, the same up and down, rounded away from the current value
+    assert (
+        smooth_demand_toward_needed(
+            current_demand=64, demand_needed=59, damping_factor=0.5
+        )
+        == 61
+    )
+    assert (
+        smooth_demand_toward_needed(
+            current_demand=64, demand_needed=73, damping_factor=0.5
+        )
+        == 69
+    )
+    assert (
+        smooth_demand_toward_needed(
+            current_demand=64, demand_needed=65, damping_factor=0.5
+        )
+        == 65
+    )
+
+
+def test_stall_driven_demand_starts_at_three_batches_and_moves_half_the_gap() -> None:
+    demand = StallDrivenDemand(num_prompts_per_train_step=8, max_offpolicy_steps=10)
+    assert demand.demand == 24
+    # nothing ready: unavailable 24, one sample -> quantile 24, needed 8 + 24 + 1 = 33, half the gap up: 24 + 5
+    assert (
+        demand.observe(step=1, ready=0, generating=24, completed=0, trainable=0) == 29
+    )
+    assert demand.state == "ok"
+    # a full shelf: unavailable max(0, 29 - 40) = 0; history [24, 0] -> mean 12, sd 17, two samples give a wide
+    # margin (t = 7.5): quantile 128 -> needed 137. The ceiling at the max caps it: 10 x 8 + 8 + mean(24, 0) x
+    # (1 - 40 / 40) = 88. Half the gap up from 29: 29 + 30
+    assert (
+        demand.observe(step=2, ready=40, generating=0, completed=40, trainable=40) == 59
+    )
+    assert demand.state == "age-limited"
+
+
+def test_adaptive_buffer_aims_for_ready_batches_at_a_step_start() -> None:
+    async def run() -> None:
+        buffer = AdaptiveRolloutGroupWorkBuffer.Config(ready_batches=1.5).build(
+            num_prompts_per_train_step=8, generation_capacity=64
+        )
+        # nothing ready: unavailable 24, needed ceil(1.5 x 8) + 24 + 1 = 37 (1 batch: 33), half the gap up: 24 + 7
+        await buffer.record_step_start(trainer_policy_version=0)
+        assert _buffer_metric(buffer, "rollout_buffer/demand_target_groups") == 31
+
+    asyncio.run(run())
+    with pytest.raises(ValueError, match="ready_batches must be >= 1, got 0.5"):
+        AdaptiveRolloutGroupWorkBuffer.Config(ready_batches=0.5)
+
+    # 1.1 x 50 = 55 groups, though the float product is 55.00000000000001 (a plain ceil gives 56):
+    # needed 55 + 50 + 1 = 106, half the gap up from 50: 78
+    demand = StallDrivenDemand(
+        num_prompts_per_train_step=50, ready_batches=1.1, start_batches=1
+    )
+    assert (
+        demand.observe(step=1, ready=0, generating=50, completed=0, trainable=0) == 78
+    )
+
+
+def test_adaptive_buffer_resumes_its_demand_from_the_trainer_checkpoint() -> None:
+    """A buffer restored through the trainer checkpoint's `MirroredState` skips the step start right after the
+    restart, then moves its demand as if the run had not stopped."""
+
+    async def run() -> None:
+        buffer = _adaptive_buffer(num_prompts=8, max_offpolicy_steps=10)
+        for _ in range(3):
+            await buffer.record_step_start(trainer_policy_version=0)
+        saved = MirroredState()
+        saved.value = {"group_buffer": buffer.state_dict()}
+        loaded = MirroredState()
+        loaded.load_state_dict(saved.state_dict())
+
+        resumed = _adaptive_buffer(num_prompts=8, max_offpolicy_steps=10)
+        resumed.load_state_dict(loaded.loaded["group_buffer"])
+        # The restored demand, 62, caps the slots before any group is admitted
+        assert _buffer_metric(resumed, "rollout_buffer/available_active_slots") == 62
+
+        # The first step start after the restart is not recorded: its empty shelf measures the restart. Recording
+        # it (unavailable 62) would raise the demand to 75.
+        await resumed.record_step_start(trainer_policy_version=0)
+        assert _buffer_metric(resumed, "rollout_buffer/demand_target_groups") == 62
+
+        # Then it moves as the buffer that never stopped: the history [24, 29, 45] takes 62 -> 75 in both.
+        # Restoring the demand alone, with an empty history, would give 67.
+        for step_buffer in (buffer, resumed):
+            await step_buffer.record_step_start(trainer_policy_version=0)
+        assert [
+            _buffer_metric(step_buffer, "rollout_buffer/demand_target_groups")
+            for step_buffer in (buffer, resumed)
+        ] == [75, 75]
+
+        # The fixed buffer's checkpoint state, {}: the start demand, 3 batches of 8
+        fresh = _adaptive_buffer(num_prompts=8, max_offpolicy_steps=10)
+        fresh.load_state_dict({})
+        assert _buffer_metric(fresh, "rollout_buffer/available_active_slots") == 24
+
+    asyncio.run(run())
+
+
+def _setup_async_with_resume_state(resume_state, *, generator_router) -> Controller:
+    """Run Controller.setup_async with fake actors; the trainer returns `resume_state` as its restored state."""
+    trainer = MagicMock()
+    trainer.rank0.get_policy_version.call_one = AsyncMock(return_value=4)
+    trainer.rank0.get_resume_state.call_one = AsyncMock(return_value=resume_state)
+    trainer.all_ranks.push_model_state_dict.call = AsyncMock()
+    actor_system = MagicMock(
+        provision=AsyncMock(),
+        spawn_trainer=AsyncMock(return_value=trainer),
+        spawn_generator_router=AsyncMock(return_value=generator_router),
+        spawn_batcher=AsyncMock(),
+        initialize_torchstore=AsyncMock(),
+    )
+    controller = object.__new__(Controller)
+    controller.config = MagicMock(
+        max_num_seqs_per_generator_dp_rank=8,
+        num_rollout_workers=1,
+        model_state_dict_transport=None,
+    )
+    controller.config.trainer.parallelism.data_parallel_shard_degree = 1
+    controller.config.trainer.parallelism.data_parallel_replicate_degree = 1
+    controller.config.trainer.parallelism.pipeline_parallel_degree = 1
+    controller.config.rollouter.rollouts_per_worker = 8
+    controller.config.generator.engine.uses_mooncake_store = False
+    controller.tokenizer = SimpleNamespace(eos_id=0)
+    controller._sampling = SamplingConfig()
+    controller._rollouter = MagicMock(setup_async=AsyncMock())
+    controller._build_actor_system = AsyncMock(return_value=actor_system)
+    asyncio.run(controller.setup_async())
+    return controller
+
+
+def test_setup_keeps_the_buffer_state_and_refuses_a_resume_state_without_it() -> None:
+    """setup_async keeps the saved buffer state for run(). A resume state without it (a checkpoint saved before the
+    buffer saved its state) fails before any engine loop starts."""
+
+    def fake_generator_router() -> MagicMock:
+        generator_router = MagicMock()
+        generator_router.rank0_generators.call_one = AsyncMock(return_value=[])
+        generator_router.start_engine_loop.call_one = AsyncMock()
+        generator_router.pull_model_state_dict.call_one = AsyncMock()
+        return generator_router
+
+    controller = _setup_async_with_resume_state(
+        {"step": 4, "group_buffer": {"demand": 40}},
+        generator_router=fake_generator_router(),
+    )
+    assert controller._restored_buffer_state == {"demand": 40}
+    controller = _setup_async_with_resume_state(
+        None, generator_router=fake_generator_router()
+    )
+    assert controller._restored_buffer_state is None
+
+    generator_router = fake_generator_router()
+    with pytest.raises(ValueError, match="no 'group_buffer' key"):
+        _setup_async_with_resume_state(
+            {"dataloader": {}, "curriculum": {}, "step": 4},
+            generator_router=generator_router,
+        )
+    generator_router.start_engine_loop.call_one.assert_not_awaited()
+
+
+def test_stall_driven_demand_moves_down_one_group_per_step() -> None:
+    for damping_factor in (0.5, 1.0):
+        demand = StallDrivenDemand(
+            num_prompts_per_train_step=8, start_batches=8, damping_factor=damping_factor
+        )
+        # a full shelf: unavailable 0 -> needed 8 + 0 + 1 = 9; one group down from 64, whatever the damping
+        assert (
+            demand.observe(step=1, ready=64, generating=0, completed=64, trainable=64)
+            == 63
+        )
+        assert demand.state == "ok"
+
+
+def test_stall_driven_demand_above_the_ceiling_moves_down_half_the_gap() -> None:
+    # ceiling with a max of 1: 1 x 8 + 8 + generating x untrainable share = 16 + 0 in both cases below
+    # nothing ready: needed 8 + 64 + 1 = 73, capped at 16; half the gap down: 64 - 24
+    demand = StallDrivenDemand(
+        num_prompts_per_train_step=8, max_offpolicy_steps=1, start_batches=8
+    )
+    assert demand.observe(step=1, ready=0, generating=0, completed=0, trainable=0) == 40
+    assert demand.state == "age-limited"
+    # a full shelf: needed 8 + 4 + 1 = 13 is under the ceiling, but demand 64 is above it; half the gap down too
+    demand = StallDrivenDemand(
+        num_prompts_per_train_step=8, max_offpolicy_steps=1, start_batches=8
+    )
+    assert (
+        demand.observe(step=1, ready=60, generating=4, completed=60, trainable=60) == 40
+    )
+    assert demand.state == "age-limited"
+
+
+def test_stall_driven_demand_is_capped_by_the_mean_age_ceiling() -> None:
+    # target 4 with 40 generating and 36% rejected: ceiling 4 x 8 + 8 + 40 x 0.36 = 54.4 -> 54
+    demand = StallDrivenDemand(
+        num_prompts_per_train_step=8, max_offpolicy_steps=10, target_offpolicy_steps=4
+    )
+    path = [
+        demand.observe(step=step, ready=0, generating=40, completed=25, trainable=16)
+        for step in range(1, 9)
+    ]
+    assert path == [29, 42, 48, 51, 53, 54, 54, 54]
+    assert demand.state == "age-limited"
+    # no target: the same ceiling is applied at max_offpolicy_steps
+    demand = StallDrivenDemand(num_prompts_per_train_step=8, max_offpolicy_steps=4)
+    path = [
+        demand.observe(step=step, ready=0, generating=40, completed=25, trainable=16)
+        for step in range(1, 9)
+    ]
+    assert path == [29, 42, 48, 51, 53, 54, 54, 54]
+    assert demand.state == "age-limited"
+    # a ceiling that stops binding is reported: once the lookback holds only step starts with a full shelf
+    # (unavailable 0), the need falls to P + 0 + 1 = 9 and the state returns to "ok"
+    for step in range(9, 21):
+        demand.observe(step=step, ready=100, generating=0, completed=8, trainable=8)
+    assert demand.state == "ok"
+
+
+def test_stall_driven_demand_without_a_max_has_no_ceiling_and_drops_nothing() -> None:
+    demand = StallDrivenDemand(num_prompts_per_train_step=2, max_offpolicy_steps=None)
+    for step in range(1, 11):
+        demand.observe(step=step, ready=0, generating=6, completed=0, trainable=0)
+    # with a max of 1 the ceiling would have held it at 8
+    assert demand.demand > 8 and demand.state == "ok"
+
+    async def run() -> None:
+        buffer = _adaptive_buffer(
+            num_prompts=2, max_offpolicy_steps=None, generation_capacity=4
+        )
+        await _admit(buffer, 0)
+        await buffer.claim_next()  # g0 generates under version 0
+        await _finalize(buffer, 0)
+        # 50 versions old: kept
+        selected = await buffer.take_finalized(consuming_policy_version=50)
+        assert selected is not None and selected.group_id == 0
+        assert _buffer_metric(buffer, "rollout_buffer/dropped_too_old") == 0
+
+    asyncio.run(run())
+    with pytest.raises(ValueError, match="target_offpolicy_steps"):
+        AdaptiveRolloutGroupWorkBuffer.Config(
+            max_offpolicy_steps=None, target_offpolicy_steps=0
+        )
+    # a target without a max is allowed: the ceiling holds the mean age, nothing is dropped
+    config = AsyncLoopConfig(
+        group_buffer=AdaptiveRolloutGroupWorkBuffer.Config(
+            max_offpolicy_steps=None, target_offpolicy_steps=3
+        )
+    )
+    assert config.max_offpolicy_steps is None
+
+
+def test_adaptive_buffer_takes_oldest_finalized_and_lets_slow_groups_keep_their_slot() -> None:
+    async def run() -> None:
+        buffer = _adaptive_buffer(num_prompts=2, generation_capacity=4)
+        for group_id in range(4):
+            await _admit(buffer, group_id)
+        for _ in range(4):
+            await buffer.claim_next()
+        await _finalize(buffer, 2)
+        await _finalize(buffer, 1)
+
+        # g0 is still CLAIMED: the batcher gets g1 then g2 without waiting for it
+        assert (await buffer.take_finalized(consuming_policy_version=0)).group_id == 1
+        assert (await buffer.take_finalized(consuming_policy_version=0)).group_id == 2
+        taker = asyncio.create_task(buffer.take_finalized(consuming_policy_version=0))
+        await asyncio.sleep(0)
+        assert not taker.done()
+
+        await _finalize(buffer, 0)
+        assert (await taker).group_id == 0
+        # taking never frees a slot: 4 admitted -> 4 still active
+        assert _buffer_metric(buffer, "rollout_buffer/active_slots_in_use_peak") == 4
+
+    asyncio.run(run())
+
+
+def test_adaptive_buffer_drops_groups_past_max_offpolicy_steps() -> None:
+    async def run() -> None:
+        buffer = _adaptive_buffer(
+            num_prompts=2, max_offpolicy_steps=1, generation_capacity=4
+        )
+        for group_id in range(4):
+            await _admit(buffer, group_id)
+        for _ in range(4):
+            await buffer.claim_next()  # g0..g3 generate under version 0
+
+        # Step 1 trains g2 and g3 at version 0; the pull of version 1 releases their slots
+        for group_id in (2, 3):
+            await _finalize(buffer, group_id)
+            await buffer.take_finalized(consuming_policy_version=0)
+        await buffer.release_active_groups(2, reason="trained")
+        await _admit(buffer, 4)
+        await buffer.claim_next()  # g4 generates under version 1
+
+        # The trainer starts step 2 (version 1); g0 and g1 finish
+        await buffer.record_step_start(trainer_policy_version=1)
+        await _finalize(buffer, 1)
+        await _finalize(buffer, 0)
+        # Finalization alone cannot know whether the batcher is assembling the
+        # current or prefetched batch, so it must not guess the consume version.
+        assert _buffer_metric(buffer, "rollout_buffer/num_groups_finalized") == 2
+
+        # The batch being assembled trains at version 2: g0 and g1 would be 2 old -> dropped; g4 is 1 old
+        await _finalize(buffer, 4)
+        selected = await buffer.take_finalized(consuming_policy_version=2)
+        assert selected is not None
+        assert selected.group_id == 4
+        metrics = {metric.key: metric.value.value for metric in buffer.metrics()}
+        assert metrics["rollout_buffer/dropped_too_old"] == 2
+        # The controller commits dropped ids once, so the dataloader does not replay them
+        assert buffer.pop_dropped_group_ids() == [0, 1]
+        assert buffer.pop_dropped_group_ids() == []
+        # Dropped slots are free at once: 5 admitted, 2 trained, 2 dropped -> 1 active
+        assert metrics["rollout_buffer/available_active_slots"] == (
+            metrics["rollout_buffer/demand_target_groups"] - 1
+        )
+
+    asyncio.run(run())
+
+
+def test_adaptive_buffer_cancels_claimed_groups_past_max_offpolicy_steps() -> None:
+    async def run() -> None:
+        buffer = _adaptive_buffer(
+            num_prompts=1, max_offpolicy_steps=1, generation_capacity=4
+        )
+        for group_id in range(3):
+            await _admit(buffer, group_id)
+        works = [await buffer.claim_next() for _ in range(3)]  # g0..g2 under version 0
+        hung = asyncio.create_task(asyncio.sleep(3600))
+        buffer.track_generation(works[0], hung)
+
+        # Step 1 trains g2 at version 0; the pull of version 1 releases its slot
+        await _finalize(buffer, 2)
+        assert (await buffer.take_finalized(consuming_policy_version=0)).group_id == 2
+        await buffer.release_active_groups(1, reason="trained")
+
+        # The batch for version 1 makes g0/g1 1 old: still trainable, nothing cancelled
+        taker = asyncio.create_task(buffer.take_finalized(consuming_policy_version=1))
+        await asyncio.sleep(0)
+        assert not hung.cancelled()
+        await _finalize(buffer, 1)
+        assert (await taker).group_id == 1
+
+        # The batch for version 2 makes g0 2 old: it can never train, so it is cancelled mid-generation
+        taker = asyncio.create_task(buffer.take_finalized(consuming_policy_version=2))
+        with pytest.raises(asyncio.CancelledError):
+            await hung
+        metrics = {metric.key: metric.value.value for metric in buffer.metrics()}
+        assert metrics["rollout_buffer/cancelled_too_old"] == 1
+        assert metrics["rollout_buffer/dropped_too_old"] == 0
+        # Counted as dropped at once: the dataloader commits it at the next optimizer step
+        assert buffer.pop_dropped_group_ids() == [0]
+        # Its slot stays charged until the rollout loop has stopped it on its worker and releases it
+        assert metrics["rollout_buffer/num_groups_claimed"] == 1
+        available = metrics["rollout_buffer/available_active_slots"]
+        await buffer.release_cancelled(0)
+        assert _buffer_metric(buffer, "rollout_buffer/num_groups_claimed") == 0
+        assert (
+            _buffer_metric(buffer, "rollout_buffer/available_active_slots")
+            == available + 1
+        )
+        await buffer.close()
+        assert await taker is None
+
+    asyncio.run(run())
+
+
+def test_adaptive_buffer_cancel_counts_like_a_finalized_too_old_drop() -> None:
+    """A group cancelled while generating moves the demand counters exactly as the same group would if it
+    finished and were dropped too old, so the demand ceiling's untrainable share does not change."""
+
+    async def counters(*, finish_first: bool) -> tuple:
+        buffer = _adaptive_buffer(
+            num_prompts=1, max_offpolicy_steps=1, generation_capacity=4
+        )
+        for group_id in range(2):
+            await _admit(buffer, group_id)
+        work0, _ = [await buffer.claim_next() for _ in range(2)]  # under version 0
+        buffer.track_generation(work0, asyncio.create_task(asyncio.sleep(3600)))
+        await _finalize(buffer, 1)
+        if finish_first:
+            await _finalize(buffer, 0)
+        # The batch for version 2: g0 is 2 old (dropped or cancelled); g1 is too, so nothing is returned
+        taker = asyncio.create_task(buffer.take_finalized(consuming_policy_version=2))
+        await asyncio.sleep(0)
+        if not finish_first:
+            await asyncio.sleep(0)  # let the cancelled task finish
+            await buffer.release_cancelled(0)
+        result = (
+            buffer._completed_since_step_start,
+            buffer._dropped_since_step_start,
+            buffer.pop_dropped_group_ids(),
+            _buffer_metric(buffer, "rollout_buffer/available_active_slots"),
+        )
+        await buffer.close()
+        assert await taker is None
+        return result
+
+    async def run() -> None:
+        dropped = await counters(finish_first=True)
+        cancelled = await counters(finish_first=False)
+        # completed 2, dropped 2 (g0 and g1 both too old), the same committed ids and free slots
+        assert dropped == cancelled
+        assert sorted(dropped[2]) == [0, 1]
+
+    asyncio.run(run())
+
+
+def test_adaptive_buffer_cancel_racing_the_last_rollout_releases_the_slot_once() -> None:
+    async def run() -> None:
+        buffer = _adaptive_buffer(
+            num_prompts=1, max_offpolicy_steps=1, generation_capacity=4
+        )
+        await _admit(buffer, 0)
+        await _admit(buffer, 1)
+        work0 = await buffer.claim_next()  # g0 under version 0
+        # g0's generation already ended, but its result is not stored yet: the cancel is a no-op
+        finished = asyncio.create_task(asyncio.sleep(0))
+        await finished
+        buffer.track_generation(work0, finished)
+        taker = asyncio.create_task(buffer.take_finalized(consuming_policy_version=2))
+        await asyncio.sleep(0)
+        assert _buffer_metric(buffer, "rollout_buffer/cancelled_too_old") == 1
+        available = _buffer_metric(buffer, "rollout_buffer/available_active_slots")
+
+        # The late result is dropped and frees the slot, exactly once
+        assert not await buffer.finalize_work(RolloutGroup(group_id=0, rollouts=[]))
+        assert (
+            _buffer_metric(buffer, "rollout_buffer/available_active_slots")
+            == available + 1
+        )
+        await buffer.release_cancelled(0)  # entry already gone: no second release
+        assert (
+            _buffer_metric(buffer, "rollout_buffer/available_active_slots")
+            == available + 1
+        )
+        # g1 was never claimed (WAITING): never cancelled
+        assert _buffer_metric(buffer, "rollout_buffer/num_groups_waiting") == 1
+        assert buffer.pop_dropped_group_ids() == [0]
+        await buffer.close()
+        assert await taker is None
+
+    asyncio.run(run())
+
+
+def _controller_for_rollout_loops(
+    *, run_group_rollouts, cancel_group, events: list, acquire_group=None
+) -> Controller:
+    async def release_groups(group_ids: list[int]) -> None:
+        events.append(("release_groups", group_ids))
+
+    controller = object.__new__(Controller)
+    controller.config = SimpleNamespace(
+        async_loop=SimpleNamespace(num_samples_per_prompt=2)
+    )
+    controller._sampling = None
+    controller.generator_router = SimpleNamespace(
+        acquire_group=SimpleNamespace(call_one=acquire_group or AsyncMock()),
+        release_groups=SimpleNamespace(call_one=release_groups),
+    )
+    controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
+    controller._rollouter = SimpleNamespace(
+        run_group_rollouts=run_group_rollouts, cancel_group=cancel_group
+    )
+    return controller
+
+
+def test_rollout_loop_stops_a_group_the_buffer_cancels_on_its_worker() -> None:
+    async def run() -> None:
+        buffer = _adaptive_buffer(
+            num_prompts=1, max_offpolicy_steps=1, generation_capacity=4
+        )
+        events = []
+        cancel_drained = asyncio.Event()
+
+        async def run_group_rollouts(*, group_id: int, **kwargs) -> RolloutGroup:
+            # g0 is a slow episode; a cancel stops only this wait, as the rollouter's shield does
+            if group_id == 0:
+                await asyncio.sleep(3600)
+            return RolloutGroup(group_id=group_id, rollouts=[])
+
+        async def cancel_group(group_id: int) -> None:
+            # The rollouter returns once the group's run_group ended on its worker.
+            events.append(("cancel_group", group_id))
+            await cancel_drained.wait()
+
+        controller = _controller_for_rollout_loops(
+            run_group_rollouts=run_group_rollouts,
+            cancel_group=cancel_group,
+            events=events,
+        )
+        loops = [
+            asyncio.create_task(
+                controller._rollout_loop(
+                    group_buffer=buffer, generate_fn=None, release_session_fn=None
+                )
+            )
+            for _ in range(2)
+        ]
+        await _admit(buffer, 0)
+        await _admit(buffer, 1)
+        # g1 finishes and trains at version 0; g0 is slow
+        assert (await buffer.take_finalized(consuming_policy_version=0)).group_id == 1
+        await buffer.release_active_groups(1, reason="trained")
+
+        # The batch for version 2 cancels g0; its slot is held until its worker stopped it
+        taker = asyncio.create_task(buffer.take_finalized(consuming_policy_version=2))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert ("cancel_group", 0) in events
+        assert ("release_groups", [0]) not in events
+        assert _buffer_metric(buffer, "rollout_buffer/num_groups_claimed") == 1
+        cancel_drained.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert _buffer_metric(buffer, "rollout_buffer/num_groups_claimed") == 0
+        assert ("release_groups", [0]) in events
+
+        # Both loops keep serving: g2 is generated and taken
+        await _admit(buffer, 2)
+        assert (await taker).group_id == 2
+        assert not any(loop.done() for loop in loops)
+
+        await buffer.close()
+        await asyncio.gather(*loops)
+
+    asyncio.run(run())
+
+
+def test_rollout_loop_acquires_first_and_releases_a_group_cancelled_while_waiting() -> None:
+    async def run() -> None:
+        buffer = _adaptive_buffer(
+            num_prompts=1, max_offpolicy_steps=1, generation_capacity=4
+        )
+        events = []
+
+        async def acquire_group(group_id: int, **kwargs) -> None:
+            events.append(("acquire_group", group_id))
+            if group_id == 0:
+                await asyncio.sleep(3600)  # no generator has KV room for g0
+
+        async def run_group_rollouts(*, group_id: int, **kwargs) -> RolloutGroup:
+            events.append(("run_group_rollouts", group_id))
+            return RolloutGroup(group_id=group_id, rollouts=[])
+
+        controller = _controller_for_rollout_loops(
+            run_group_rollouts=run_group_rollouts,
+            cancel_group=AsyncMock(),
+            events=events,
+            acquire_group=acquire_group,
+        )
+        loops = [
+            asyncio.create_task(
+                controller._rollout_loop(
+                    group_buffer=buffer, generate_fn=None, release_session_fn=None
+                )
+            )
+            for _ in range(2)
+        ]
+        await _admit(buffer, 0)
+        await _admit(buffer, 1)
+        # g1 is placed, runs and trains at version 0; g0 still waits for room, so it never ran.
+        assert (await buffer.take_finalized(consuming_policy_version=0)).group_id == 1
+        await buffer.release_active_groups(1, reason="trained")
+        assert ("run_group_rollouts", 0) not in events
+
+        # The batch for version 2 cancels g0 while it waits: it is released, and never runs.
+        taker = asyncio.create_task(buffer.take_finalized(consuming_policy_version=2))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert ("release_groups", [0]) in events
+        assert ("run_group_rollouts", 0) not in events
+
+        await _admit(buffer, 2)
+        assert (await taker).group_id == 2
+        await buffer.close()
+        await asyncio.gather(*loops)
+
+    asyncio.run(run())
+
+
+def test_rollout_loop_ends_the_run_when_acquire_group_fails() -> None:
+    """A failed `acquire_group` (e.g. the router's admission tick stopped) ends the loop, which ends the
+    run: no later group could be placed either. It is not dropped as one failed group."""
+
+    async def run() -> None:
+        buffer = _adaptive_buffer(
+            num_prompts=1, max_offpolicy_steps=1, generation_capacity=4
+        )
+        run_group_rollouts = AsyncMock()
+        controller = _controller_for_rollout_loops(
+            run_group_rollouts=run_group_rollouts,
+            cancel_group=AsyncMock(),
+            events=[],
+            acquire_group=AsyncMock(
+                side_effect=RuntimeError("the admission tick task stopped")
+            ),
+        )
+        loop = asyncio.create_task(
+            controller._rollout_loop(
+                group_buffer=buffer, generate_fn=None, release_session_fn=None
+            )
+        )
+        await _admit(buffer, 0)
+
+        with pytest.raises(_AcquireGroupError):
+            await asyncio.wait_for(loop, timeout=5)
+        run_group_rollouts.assert_not_awaited()
+        await buffer.close()
+
+    asyncio.run(run())
+
+
+def test_rollout_loop_propagates_a_cancel_the_buffer_did_not_make() -> None:
+    async def run() -> None:
+        buffer = _adaptive_buffer(
+            num_prompts=1, max_offpolicy_steps=1, generation_capacity=4
+        )
+        events = []
+
+        async def run_group_rollouts(*, group_id: int, **kwargs) -> RolloutGroup:
+            raise asyncio.CancelledError  # e.g. an awaited call cancelled from elsewhere
+
+        controller = _controller_for_rollout_loops(
+            run_group_rollouts=run_group_rollouts,
+            cancel_group=AsyncMock(),
+            events=events,
+        )
+        loop = asyncio.create_task(
+            controller._rollout_loop(
+                group_buffer=buffer, generate_fn=None, release_session_fn=None
+            )
+        )
+        await _admit(buffer, 0)
+        # The loop exits with the CancelledError instead of treating it as a buffer cancel.
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(loop, timeout=5)
+        controller._rollouter.cancel_group.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_rollout_loop_exits_when_shutdown_lands_with_a_buffer_cancel() -> None:
+    async def run() -> None:
+        buffer = _adaptive_buffer(
+            num_prompts=1, max_offpolicy_steps=1, generation_capacity=4
+        )
+        events = []
+        group_started = asyncio.Event()
+
+        async def run_group_rollouts(*, group_id: int, **kwargs) -> RolloutGroup:
+            group_started.set()
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                events.append(("generation_cancelled", group_id))
+                raise
+
+        controller = _controller_for_rollout_loops(
+            run_group_rollouts=run_group_rollouts,
+            cancel_group=AsyncMock(),
+            events=events,
+        )
+        loop = asyncio.create_task(
+            controller._rollout_loop(
+                group_buffer=buffer, generate_fn=None, release_session_fn=None
+            )
+        )
+        await _admit(buffer, 0)
+        await asyncio.wait_for(group_started.wait(), timeout=5)
+
+        # The batch for version 2 cancels g0 (2 versions old, max 1); shutdown cancels the loop before it wakes
+        taker = asyncio.create_task(buffer.take_finalized(consuming_policy_version=2))
+        await asyncio.sleep(0)
+        assert events == []
+        loop.cancel()
+
+        # The loop exits without cancelling g0 on its worker (`Rollouter.close` waits for that call), and
+        # releases g0, so admission frees its KV room for the validation after training.
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(loop, timeout=5)
+        assert events == [("generation_cancelled", 0), ("release_groups", [0])]
+        controller._rollouter.cancel_group.assert_not_awaited()
+
+        await buffer.close()
+        assert await taker is None
+
+    asyncio.run(run())
+
+
+def test_adaptive_buffer_measures_the_shelf_and_moves_demand() -> None:
+    async def run() -> None:
+        # P=4: demand starts at three batches = 12; the shelf is what is finished and not held by the trainer.
+        buffer = _adaptive_buffer(num_prompts=4, generation_capacity=40)
+        assert _buffer_metric(buffer, "rollout_buffer/demand_target_groups") == 12
+        for group_id in range(12):
+            await _admit(buffer, group_id)
+        for _ in range(12):
+            await buffer.claim_next()
+
+        # nothing finished: unavailable 12 -> needed 4 + 12 + 1 = 17 -> half the gap up: 12 + 3
+        await buffer.record_step_start(trainer_policy_version=0)
+        metrics = {metric.key: metric.value.value for metric in buffer.metrics()}
+        assert metrics["rollout_buffer/demand_target_groups"] == 15
+        assert metrics["rollout_buffer/ready_at_step_start"] == 0
+        assert metrics["rollout_buffer/generating_at_step_start"] == 12
+        assert metrics["rollout_buffer/unavailable_at_step_start"] == 12
+        assert metrics["rollout_buffer/demand_age_limited"] == 0
+
+        # ten groups finish; the batcher selects four and the trainer trains them at version 0. The pull
+        # of version 1 has not released them yet, so they leave the shelf
+        for group_id in range(10):
+            await _finalize(buffer, group_id)
+        for _ in range(4):
+            await buffer.take_finalized(consuming_policy_version=0)
+        await buffer.record_step_start(trainer_policy_version=1)
+        metrics = {metric.key: metric.value.value for metric in buffer.metrics()}
+        assert metrics["rollout_buffer/ready_at_step_start"] == 6
+        assert metrics["rollout_buffer/generating_at_step_start"] == 2
+        assert metrics["rollout_buffer/unavailable_at_step_start"] == 9
+        # unavailable 15 - 6 = 9; history [12, 9] -> mean 10.5 + 4.46 x 2.12 -> 20 -> needed 25; ceiling
+        # 4 x 4 + 4 + mean(12, 2) x (1 - 10 / 10) = 20 -> capped at 20 -> half the gap: 15 + 3
+        assert metrics["rollout_buffer/demand_target_groups"] == 18
+        assert metrics["rollout_buffer/demand_age_limited"] == 1
+
+    asyncio.run(run())
+
+
+def test_adaptive_buffer_target_offpolicy_steps_caps_demand() -> None:
+    # P=4, target 5 of max 10: the ceiling is 5 x 4 + 4 + generating x untrainable share
+    buffer = AdaptiveRolloutGroupWorkBuffer.Config(
+        max_offpolicy_steps=10, target_offpolicy_steps=5
+    ).build(num_prompts_per_train_step=4, generation_capacity=40)
+    assert _buffer_metric(buffer, "rollout_buffer/demand_target_groups") == 12
+
+    async def run() -> None:
+        for _ in range(12):
+            # nothing generating, nothing completed
+            await buffer.record_step_start(trainer_policy_version=0)
+        # nothing generating and no completions: ceiling 20 + 4 + 0 = 24, however short the shelf
+        assert _buffer_metric(buffer, "rollout_buffer/demand_target_groups") == 24
+        assert _buffer_metric(buffer, "rollout_buffer/demand_age_limited") == 1
+
+    asyncio.run(run())
+    with pytest.raises(ValueError, match="target_offpolicy_steps"):
+        AdaptiveRolloutGroupWorkBuffer.Config(target_offpolicy_steps=0)
+    with pytest.raises(ValueError, match="target_offpolicy_steps"):
+        AdaptiveRolloutGroupWorkBuffer.Config(
+            max_offpolicy_steps=4, target_offpolicy_steps=5
+        )
+
+
+def test_adaptive_buffer_demand_stays_under_the_mean_age_ceiling() -> None:
+    async def run() -> None:
+        buffer = _adaptive_buffer(
+            num_prompts=2, max_offpolicy_steps=1, generation_capacity=4
+        )
+        for group_id in range(4):
+            await _admit(buffer, group_id)
+        for _ in range(4):
+            await buffer.claim_next()
+        for _ in range(10):
+            await buffer.record_step_start(trainer_policy_version=0)
+        # nothing has completed, so every generating group counts as untrainable: ceiling 1 x 2 + 2 + 4 x 1.0 = 8
+        assert _buffer_metric(buffer, "rollout_buffer/demand_target_groups") == 8
+        # demand has room, generation does not
+        waiter = asyncio.create_task(buffer.wait_for_slot())
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        await buffer.close()
+        assert await waiter is False
+
+    asyncio.run(run())
+
+
+def test_adaptive_buffer_does_not_queue_ahead_of_generation() -> None:
+    async def run() -> None:
+        buffer = _adaptive_buffer(num_prompts=2, generation_capacity=2)
+        await _admit(buffer, 0)
+        await _admit(buffer, 1)
+        await buffer.claim_next()
+        await buffer.claim_next()
+
+        third_slot = asyncio.create_task(buffer.wait_for_slot())
+        await asyncio.sleep(0)
+        assert not third_slot.done()
+
+        # Finalization releases a generation permit without releasing the
+        # group's active demand slot.
+        await _finalize(buffer, 0)
+        assert await third_slot
+        assert (
+            _buffer_metric(buffer, "rollout_buffer/available_generation_permits") == 1
+        )
+        await buffer.close()
+
+    asyncio.run(run())
+
+
+def test_adaptive_buffer_admits_a_granted_slot_after_the_demand_drops() -> None:
+    async def run() -> None:
+        # P=2: demand 6. Five groups finished and none trained: a full shelf.
+        buffer = _adaptive_buffer(num_prompts=2, generation_capacity=8)
+        for group_id in range(5):
+            await _admit(buffer, group_id)
+            await buffer.claim_next()
+            await _finalize(buffer, group_id)
+        assert await buffer.wait_for_slot()
+
+        # While the data input loop reads the sample, a step start lowers the demand:
+        # unavailable 6 - 5 = 1 -> needed 2 + 1 + 1 = 4 -> one group down to 5, which the 5 groups fill.
+        await buffer.record_step_start(trainer_policy_version=0)
+        assert _buffer_metric(buffer, "rollout_buffer/demand_target_groups") == 5
+        # The granted slot is still admitted; the next one waits.
+        await buffer.add_work(RolloutGroupWork(group_id=5, sample=object()))
+        assert _buffer_metric(buffer, "rollout_buffer/active_slots_in_use_peak") == 6
+        waiter = asyncio.create_task(buffer.wait_for_slot())
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        await buffer.close()
+
+    asyncio.run(run())
+
+
+def test_batcher_passes_the_version_that_trains_each_group() -> None:
+    """Batches train in order, one per version, so the batch a group joins sets its consuming version."""
+    # Groups 0, 2, 3, 4 are trainable; group 1 is not and joins no batch's count.
+    trainable = {0: True, 1: False, 2: True, 3: True, 4: True}
+    consuming_policy_versions = []
+
+    class _Buffer:
+        async def take_finalized(self, *, consuming_policy_version):
+            consuming_policy_versions.append(consuming_policy_version)
+            group_id = len(consuming_policy_versions) - 1
+            if group_id == len(trainable):
+                return None
+            return RolloutGroup(group_id=group_id, rollouts=[])
+
+        async def release_active_groups(self, count, *, reason):
+            assert reason == "untrainable_group"
+
+    trainable_seen = []
+
+    async def add_group(*, rollout_group):
+        # A batch of 2 trainable groups, as the batcher actor returns it.
+        if not trainable[rollout_group.group_id]:
+            return None, False
+        trainable_seen.append(rollout_group.group_id)
+        return ("batch" if len(trainable_seen) % 2 == 0 else None), True
+
+    controller = SimpleNamespace(
+        start_step=5,
+        _group_buffer=_Buffer(),
+        batcher=SimpleNamespace(add_group=SimpleNamespace(call_one=add_group)),
+    )
+    queue: asyncio.Queue = asyncio.Queue()
+    asyncio.run(Controller._batcher_loop(controller, training_batch_queue=queue))
+    # [0, 1, 2] trains at version 5, [3, 4] at 6; the last call returns None
+    assert consuming_policy_versions == [5, 5, 5, 6, 6, 7]
+    assert queue.qsize() == 3  # two batches and the None sentinel
+
+
+def test_run_builds_the_adaptive_buffer_with_one_generating_group_per_rollout_loop() -> None:
+    """The adaptive buffer admits at most one generating group per rollout loop, and starts at the resumed version
+    and demand."""
+    saved_demand = StallDrivenDemand(num_prompts_per_train_step=1, start_batches=40)
+    controller = _run_with_generator_watcher(
+        _block_forever,
+        trainer_loop=_train_one_step,
+        num_concurrent_rollout_groups=3,
+        group_buffer=AdaptiveRolloutGroupWorkBuffer.Config(max_offpolicy_steps=8),
+        start_step=5,
+        restored_buffer_state=saved_demand.state_dict(),
+    )
+    buffer = controller._group_buffer
+    assert isinstance(buffer, AdaptiveRolloutGroupWorkBuffer)
+    assert _buffer_metric(buffer, "rollout_buffer/generation_capacity_groups") == 3
+    # Resumed at step 5: a group claimed now is 0 versions old for the first batch, which trains at 5.
+    assert buffer._generator_policy_version == buffer._consuming_policy_version == 5
+    # The saved demand, 40 groups, caps the slots; a fresh start would cap them at 3 batches, 3 groups.
+    assert _buffer_metric(buffer, "rollout_buffer/available_active_slots") == 40

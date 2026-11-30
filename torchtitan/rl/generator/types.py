@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from torchtitan.rl.rollout.types import Prompt
 
 
@@ -22,11 +24,19 @@ class SamplingConfig:
     """Sampling temperature. 0.0 = greedy, higher = more random."""
 
     top_p: float = 1.0
-    """Nucleus sampling threshold. Must be 1.0: the trainer scores tokens over the full vocabulary,
-    so sampling from a truncated nucleus would bias the gradient."""
+    """Nucleus sampling threshold. 1.0 for a request the trainer scores (`scored_by_trainer`): it scores
+    tokens over the full vocabulary, so sampling from a truncated nucleus would bias the gradient."""
+
+    top_k: int = -1
+    """Sample from the k most likely tokens only; -1: all tokens. -1 for a request the trainer scores."""
 
     max_tokens: int = 100
     """Maximum number of tokens to generate per completion."""
+
+    num_topk_logprobs: int = 0
+    """Per generated token, also return the generator's k most likely token ids and their
+    logprobs; 0 returns only the sampled token's logprob. Filled by the controller from the
+    policy loss's ``ScoreCentering.Config`` on training requests; leave 0 in recipes."""
 
     seed: int | None = None
     """Per-request RNG seed. The rollouter offsets this per sample so a group's
@@ -37,14 +47,19 @@ class SamplingConfig:
     generation time: these are the only ids that end a request (the engine's EOS stops
     are off)."""
 
+    scored_by_trainer: bool = True
+    """Whether the trainer scores this request's tokens. Validation requests are not scored, so
+    they may sample with top_p < 1 and top_k."""
+
     def __post_init__(self) -> None:
-        # TODO(mask-replay): to allow top_p < 1, turn on vLLM's `return_sampling_mask` (needs a vLLM
+        # TODO(mask-replay): to train on top_p < 1, turn on vLLM's `return_sampling_mask` (needs a vLLM
         # upgrade, the V2 model runner, top_k > 0 and processed logprobs), carry each token's kept
         # ids next to generator_logprobs, and take the trainer's logsumexp of logits / T over them.
-        if self.top_p < 1.0:
+        if self.scored_by_trainer and (self.top_p < 1.0 or self.top_k != -1):
             raise ValueError(
-                f"top_p must be 1.0, got {self.top_p}: the trainer computes logprobs "
-                "over the full vocabulary."
+                f"top_p must be 1.0 and top_k -1 (no filter) for a request the trainer scores, got "
+                f"top_p={self.top_p}, top_k={self.top_k}: the trainer computes logprobs over the "
+                "full vocabulary."
             )
 
 
@@ -66,7 +81,9 @@ class EngineRequest:
         vLLM admits:                val -1      val -2      g4 turn 2   g7 turn 1   g9 turn 1
                                                             ^ g4 started before g7
     """
-    routing_session_id: str
+    routing_session_id: str | None
+    """The rollout's session: the key for in-mesh DP routing and for the engine's session KV.
+    The engine loop sets None for a late request of a released group: it starts no session."""
     arrival_time: float
     """Rank 0's `time.time()` in `generate`; vLLM breaks priority ties by it and measures TTFT from it.
     All TP ranks pass this one value, so they order ties the same way even if their clocks differ."""
@@ -84,6 +101,9 @@ class RequestMetricsInputs:
 
     num_cached_tokens: int | None
     has_stats: bool
+    # Of `num_cached_tokens`, the tokens loaded from outside GPU memory (a KV offload tier:
+    # host memory or storage); None when the engine reports no such split.
+    num_external_cached_tokens: int | None = None
     queued_ts: float = 0.0
     scheduled_ts: float = 0.0
     first_token_ts: float = 0.0
@@ -91,6 +111,13 @@ class RequestMetricsInputs:
     first_token_latency: float = 0.0
     num_generation_tokens: int = 0
     num_preemptions: int = 0
+    # The whole engine's forward tokens since the previous request that carried them, before
+    # and after CUDA graph padding (not this request's own); set on at most one finished
+    # request per step, else 0.
+    num_engine_unpadded_tokens: int = 0
+    num_engine_padded_tokens: int = 0
+    # Decode steps that verified MTP drafts; 0 without drafts.
+    num_verify_steps: int = 0
 
 
 @dataclass(kw_only=True, slots=True)
@@ -102,3 +129,7 @@ class FinishedRequest:
     token_logprobs: list[float]  # [generated_tokens], of each sampled token
     finish_reason: str | None
     metrics_inputs: RequestMetricsInputs
+    topk_token_ids: np.ndarray | None = None
+    """[generated_tokens, k] int32; None unless `SamplingConfig.num_topk_logprobs` > 0."""
+    topk_logprobs: np.ndarray | None = None
+    """[generated_tokens, k] float32 logprobs of `topk_token_ids`."""
