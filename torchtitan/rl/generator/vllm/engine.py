@@ -1090,6 +1090,11 @@ class VLLMEngine(GenerationEngine):
         if not session_ids and not group_ids:
             return
         released_session_ids, released_group_ids = set(session_ids), set(group_ids)
+        # A request still running when its group is released finishes with no session, so it
+        # adds no last turn or abort count back.
+        for request_id, (session_id, group_id) in list(self._request_sessions.items()):
+            if session_id in released_session_ids or group_id in released_group_ids:
+                del self._request_sessions[request_id]
         for session_id, (group_id, _) in list(self._non_finite_abort_sessions.items()):
             if session_id in released_session_ids or group_id in released_group_ids:
                 del self._non_finite_abort_sessions[session_id]

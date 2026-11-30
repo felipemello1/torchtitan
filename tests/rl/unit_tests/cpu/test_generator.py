@@ -588,6 +588,24 @@ def test_log_stats_counts_the_reusable_history_prefilled_again(caplog):
     assert "1 sessions released, reusable history: 0 tokens" in caplog.text
 
 
+def test_a_request_finishing_after_its_group_release_keeps_no_last_turn():
+    engine = _vllm_engine()
+    engine._session_kv_evictor = Mock()
+    request = _engine_request("r0", min_policy_version=6)
+    request.prompt = Prompt(token_ids=[1, 2, 3, 4, 5, 6])
+    engine.add_requests([request])
+
+    engine.release_sessions([], [3])
+    request_output = _request_output(
+        request_id="r0", outputs=[_sample(token_ids=(7, 8))]
+    )
+    request_output.prompt_token_ids = [1, 2, 3, 4, 5, 6]
+    engine._engine.step = lambda: [request_output]
+    engine.step()
+
+    assert engine._last_turns == {}
+
+
 def test_admission_with_kv_reset_does_not_salt_prompt():
     engine = _vllm_engine(reset_kv_cache_on_model_state_dict_load=True)
     engine._vision_processor = _FakeVisionProcessor()
