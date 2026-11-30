@@ -6,9 +6,14 @@
 
 """TorchTitan-owned vLLM worker and model runner customizations."""
 
+import copy
+import logging
+import types
 from collections.abc import Set
 from contextlib import nullcontext
 
+import torch
+from torch.distributed.tensor import DTensor
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor
 from vllm.utils.math_utils import round_up
@@ -21,6 +26,77 @@ from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.rl.generator.vllm.attention.linear_attention import (
     TorchTitanLinearAttentionBackend,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _local(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor._local_tensor if isinstance(tensor, DTensor) else tensor
+
+
+def _alias_draft_weight(draft_param: torch.nn.Parameter, target_weight, name: str):
+    """Point a draft parameter at the TorchTitan target's weight storage.
+
+    The generator keeps its weights at fixed addresses across model state dict loads
+    (``set_keep_unsharded_storage``), so the draft then sees every weight update.
+    Returns False (draft keeps its own checkpoint copy) when shapes or dtypes differ,
+    e.g. under tensor parallelism, where vLLM pads and shards the vocabulary.
+    """
+    target = _local(target_weight).detach()
+    if target.shape != draft_param.shape or target.dtype != draft_param.dtype:
+        logger.warning(
+            "MTP draft keeps its own %s: draft %s %s, target %s %s",
+            name,
+            tuple(draft_param.shape),
+            draft_param.dtype,
+            tuple(target.shape),
+            target.dtype,
+        )
+        return False
+    draft_param.data = target
+    return True
+
+
+def _torchtitan_draft_vllm_config(proposer):
+    """``SpecDecodeBaseProposer._create_draft_vllm_config`` for a TorchTitan target.
+
+    vLLM builds the draft model with the target's ``VllmConfig``, and MTP drafts such
+    as ``Qwen3_5MTP`` read the HF config from ``vllm_config.model_config``: the
+    checkpoint's for a native target, TorchTitan's HF-shaped stand-in here. Give the
+    draft a shallow copy of the target's ``ModelConfig`` that carries the draft's HF
+    config (the checkpoint's, parsed by ``TorchTitanConfigParser`` for the draft).
+    vLLM's own method already returns a fresh ``VllmConfig``, so the target's stays
+    untouched.
+    """
+    draft_vllm_config = type(proposer)._create_draft_vllm_config(proposer)
+    draft_model_config = proposer.speculative_config.draft_model_config
+    model_config = copy.copy(draft_vllm_config.model_config)
+    model_config.hf_config = draft_model_config.hf_config
+    model_config.hf_text_config = draft_model_config.hf_text_config
+    object.__setattr__(draft_vllm_config, "model_config", model_config)
+    return draft_vllm_config
+
+
+def _share_torchtitan_embeddings(proposer, target_model) -> None:
+    """``SpecDecodeBaseProposer._maybe_share_embeddings`` for a TorchTitan target.
+
+    vLLM looks for ``target.model.embed_tokens``; TorchTitan's decoder calls it
+    ``tok_embeddings``. MTP drafts take the target's embedding (vLLM's rule for MTP).
+    """
+    _alias_draft_weight(
+        proposer.model.model.embed_tokens.weight,
+        target_model.model.tok_embeddings.weight,
+        "embed_tokens",
+    )
+
+
+def _share_torchtitan_lm_head(proposer, target_model) -> None:
+    """``SpecDecodeBaseProposer._maybe_share_lm_head`` for a TorchTitan target."""
+    _alias_draft_weight(
+        proposer.model.lm_head.weight,
+        target_model.model.lm_head.weight,
+        "lm_head",
+    )
 
 
 class TorchTitanCudagraphDispatcher(CudagraphDispatcher):
@@ -105,6 +181,18 @@ class TorchTitanGPUModelRunner(GPUModelRunner):
     """V1 runner with sequence-parallel padding and FULL-graph decode specialization."""
 
     def load_model(self, load_dummy_weights: bool = False) -> None:
+        drafter = getattr(self, "drafter", None)
+        if drafter is not None and hasattr(drafter, "_maybe_share_embeddings"):
+            # vLLM's sharing reads HF-style attribute names from the target model.
+            drafter._create_draft_vllm_config = types.MethodType(
+                _torchtitan_draft_vllm_config, drafter
+            )
+            drafter._maybe_share_embeddings = types.MethodType(
+                _share_torchtitan_embeddings, drafter
+            )
+            drafter._maybe_share_lm_head = types.MethodType(
+                _share_torchtitan_lm_head, drafter
+            )
         super().load_model(load_dummy_weights)
         assert not self.cudagraph_dispatcher.keys_initialized
         self.cudagraph_dispatcher = TorchTitanCudagraphDispatcher(self.vllm_config)

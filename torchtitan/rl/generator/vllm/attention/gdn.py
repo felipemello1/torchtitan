@@ -85,8 +85,14 @@ class VLLMInnerGDN(InnerAttention, MambaBase):
         )
         # vLLM speculative decoding retains one state per draft position and
         # commits the accepted state; Attention Gym currently mutates one slot.
+        # With speculative decoding this layer runs vLLM's own GDN kernels and
+        # metadata instead (see `_forward_speculative`).
         if self.num_speculative_tokens != 0:
-            raise ValueError("Attention Gym GDN does not support speculative decoding.")
+            if is_in_batch_invariant_mode():
+                raise ValueError(
+                    "Speculative decoding is not supported in batch-invariant mode: "
+                    "it runs vLLM's GDN kernels, not the trainer's."
+                )
 
         self.num_k_heads = config.num_k_heads
         self.num_v_heads = config.num_v_heads
@@ -133,6 +139,12 @@ class VLLMInnerGDN(InnerAttention, MambaBase):
         compilation_config.static_forward_context[self.prefix] = self
 
     def get_attn_backend(self) -> type[AttentionBackend]:
+        if self.num_speculative_tokens:
+            # vLLM's runner hands the accepted-token counts and draft masks only to
+            # its own GDN builder, which the speculative path reads.
+            from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+
+            return GDNAttentionBackend
         return TorchTitanLinearAttentionBackend
 
     @property
@@ -193,6 +205,10 @@ class VLLMInnerGDN(InnerAttention, MambaBase):
             return mixed_qkv.new_zeros(output_shape)
         assert isinstance(attn_metadata, dict)
         gdn_metadata = attn_metadata[self.prefix]
+        if self.num_speculative_tokens:
+            return self._forward_speculative(
+                mixed_qkv, a, b, conv_weight, A_log, dt_bias, gdn_metadata
+            )
         assert isinstance(gdn_metadata, TorchTitanLinearAttentionMetadata)
         assert (
             gdn_metadata.spec_sequence_masks is None
@@ -318,6 +334,207 @@ class VLLMInnerGDN(InnerAttention, MambaBase):
             )
             output = torch.cat([output, padding])
         return output
+
+    def _forward_speculative(
+        self,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        conv_weight: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        metadata,
+    ) -> torch.Tensor:
+        """Convolution and recurrence for a speculative-decoding engine, with vLLM's kernels.
+
+        Mirrors vLLM's ``QwenGatedDeltaNetAttention._forward_core`` (vLLM 9f03b51) on
+        TorchTitan's tensors. Requests verifying drafts ("spec" rows: 1 + k tokens each)
+        read their state from the slot of their last accepted token and write one state
+        per draft position, so a rejected draft leaves the committed state intact. Other
+        rows (prefill, chunked prefill) run Attention Gym's chunk kernel, as without
+        speculative decoding; convolutions run vLLM's kernels, which know the wider
+        speculative convolution state.
+        """
+        from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
+            causal_conv1d_fn,
+            causal_conv1d_update,
+        )
+        from vllm.third_party.flash_linear_attention.ops import (
+            fused_sigmoid_gating_delta_rule_update,
+        )
+        from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+        assert isinstance(metadata, GDNAttentionMetadata)
+        num_tokens = mixed_qkv.shape[0]
+        output = mixed_qkv.new_zeros(
+            (num_tokens, self.local_num_v_heads, self.head_v_dim)
+        )
+        num_actual_tokens = metadata.num_actual_tokens
+        if num_actual_tokens == 0:
+            return output
+        # vLLM's conv kernels take the state as (..., dim, width - 1 + k); the SD
+        # layout stores (..., width - 1 + k, dim).
+        conv_state = self.kv_cache[0].transpose(-1, -2)
+        ssm_state = self.kv_cache[1]
+        mixed_qkv = mixed_qkv[:num_actual_tokens]
+        a = a[:num_actual_tokens]
+        b = b[:num_actual_tokens]
+
+        spec_masks = metadata.spec_sequence_masks
+        spec_indices = metadata.spec_state_indices_tensor
+        non_spec_indices = metadata.non_spec_state_indices_tensor
+        has_non_spec = metadata.num_prefills > 0 or metadata.num_decodes > 0
+        if spec_masks is not None and has_non_spec:
+            mixed_qkv_spec = mixed_qkv.index_select(0, metadata.spec_token_indx)
+            a_spec = a.index_select(0, metadata.spec_token_indx)
+            b_spec = b.index_select(0, metadata.spec_token_indx)
+            mixed_qkv_non_spec = mixed_qkv.index_select(0, metadata.non_spec_token_indx)
+            a_non_spec = a.index_select(0, metadata.non_spec_token_indx)
+            b_non_spec = b.index_select(0, metadata.non_spec_token_indx)
+        elif spec_masks is not None:
+            mixed_qkv_spec, a_spec, b_spec = mixed_qkv, a, b
+            mixed_qkv_non_spec = a_non_spec = b_non_spec = None
+        else:
+            mixed_qkv_spec = a_spec = b_spec = None
+            mixed_qkv_non_spec, a_non_spec, b_non_spec = mixed_qkv, a, b
+
+        out_spec = None
+        if spec_masks is not None:
+            assert spec_indices is not None
+            conv_spec = causal_conv1d_update(
+                mixed_qkv_spec,
+                conv_state,
+                conv_weight,
+                None,
+                "silu",
+                conv_state_indices=spec_indices[:, 0][: metadata.num_spec_decodes],
+                num_accepted_tokens=metadata.num_accepted_tokens,
+                query_start_loc=metadata.spec_query_start_loc,
+                max_query_len=spec_indices.size(-1),
+                validate_data=False,
+            )
+            q, k, v = self._split_qkv(conv_spec)
+            out_spec, _ = fused_sigmoid_gating_delta_rule_update(
+                A_log=A_log,
+                a=a_spec,
+                b=b_spec,
+                dt_bias=dt_bias,
+                q=q,
+                k=k,
+                v=v,
+                initial_state=ssm_state,
+                inplace_final_state=True,
+                cu_seqlens=metadata.spec_query_start_loc[: metadata.num_spec_decodes + 1],
+                ssm_state_indices=spec_indices,
+                num_accepted_tokens=metadata.num_accepted_tokens,
+                use_qk_l2norm_in_kernel=True,
+            )
+
+        out_non_spec = None
+        if metadata.num_prefills > 0:
+            # vLLM's builder folds one-token rows into the prefill rows whenever spec rows
+            # exist; without spec rows, decode rows are peeled off below.
+            assert mixed_qkv_non_spec is not None
+            conv_non_spec = causal_conv1d_fn(
+                mixed_qkv_non_spec.transpose(0, 1),
+                conv_weight,
+                None,
+                activation="silu",
+                conv_states=conv_state,
+                has_initial_state=metadata.has_initial_state,
+                cache_indices=non_spec_indices,
+                query_start_loc=metadata.non_spec_query_start_loc,
+                metadata=metadata,
+            ).transpose(0, 1)
+            num_decode_tokens = metadata.num_decode_tokens if spec_masks is None else 0
+            out_decode = None
+            if num_decode_tokens:
+                q, k, v = self._split_qkv(conv_non_spec[:num_decode_tokens])
+                out_decode, _ = fused_sigmoid_gating_delta_rule_update(
+                    A_log=A_log,
+                    a=a_non_spec[:num_decode_tokens],
+                    b=b_non_spec[:num_decode_tokens],
+                    dt_bias=dt_bias,
+                    q=q,
+                    k=k,
+                    v=v,
+                    initial_state=ssm_state,
+                    inplace_final_state=True,
+                    cu_seqlens=metadata.non_spec_query_start_loc[
+                        : metadata.num_decodes + 1
+                    ],
+                    ssm_state_indices=non_spec_indices,
+                    use_qk_l2norm_in_kernel=True,
+                )
+            # Prefill rows run the same Attention Gym chunk kernel as without speculative
+            # decoding (vLLM's FLA chunk kernel does not compile with this Triton).
+            out_prefill = self._forward_gdn(
+                conv_non_spec[num_decode_tokens:],
+                a_non_spec[num_decode_tokens:],
+                b_non_spec[num_decode_tokens:],
+                A_log,
+                dt_bias,
+                metadata.prefill_query_start_loc.contiguous(),
+                # vLLM's slots are a block-table column; Attention Gym wants them packed.
+                metadata.prefill_state_indices.to(torch.int32).contiguous(),
+                metadata.prefill_has_initial_state.contiguous(),
+            ).unsqueeze(0)
+            out_non_spec = (
+                out_prefill
+                if out_decode is None
+                else torch.cat([out_decode, out_prefill], dim=1)
+            )
+        elif metadata.num_decodes > 0:
+            assert mixed_qkv_non_spec is not None
+            conv_non_spec = causal_conv1d_update(
+                mixed_qkv_non_spec,
+                conv_state,
+                conv_weight,
+                None,
+                "silu",
+                conv_state_indices=non_spec_indices[:num_actual_tokens],
+                validate_data=True,
+            )
+            q, k, v = self._split_qkv(conv_non_spec)
+            out_non_spec, _ = fused_sigmoid_gating_delta_rule_update(
+                A_log=A_log,
+                a=a_non_spec,
+                b=b_non_spec,
+                dt_bias=dt_bias,
+                q=q,
+                k=k,
+                v=v,
+                initial_state=ssm_state,
+                inplace_final_state=True,
+                cu_seqlens=metadata.non_spec_query_start_loc[: metadata.num_decodes + 1],
+                ssm_state_indices=non_spec_indices,
+                use_qk_l2norm_in_kernel=True,
+            )
+
+        if out_spec is not None and out_non_spec is not None:
+            merged = output.new_empty((1, num_actual_tokens, *output.shape[1:]))
+            merged.index_copy_(1, metadata.spec_token_indx, out_spec)
+            merged.index_copy_(1, metadata.non_spec_token_indx, out_non_spec)
+            output[:num_actual_tokens] = merged.squeeze(0)
+        elif out_spec is not None:
+            output[:num_actual_tokens] = out_spec.squeeze(0)
+        elif out_non_spec is not None:
+            output[:num_actual_tokens] = out_non_spec.squeeze(0)
+        return output
+
+    def _split_qkv(
+        self, mixed_qkv: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Split packed ``[T, q|k|v]`` channels into contiguous ``(1, T, heads, dim)``."""
+        q_dim = self.local_num_k_heads * self.head_k_dim
+        v_dim = self.local_num_v_heads * self.head_v_dim
+        q, k, v = torch.split(mixed_qkv, [q_dim, q_dim, v_dim], dim=-1)
+        num_tokens = mixed_qkv.shape[0]
+        return (
+            q.contiguous().view(1, num_tokens, -1, self.head_k_dim),
+            k.contiguous().view(1, num_tokens, -1, self.head_k_dim),
+            v.contiguous().view(1, num_tokens, -1, self.head_v_dim),
+        )
 
     def _forward_gdn(
         self,

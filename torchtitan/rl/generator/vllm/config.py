@@ -73,6 +73,7 @@ class VLLMCudaGraphConfig:
         expert_sequence_parallel_size: int,
         enable_sequence_parallel: bool,
         max_num_batched_tokens: int | None = None,
+        num_speculative_tokens: int = 0,
     ) -> CompilationConfig:
         """Build a vLLM ``CompilationConfig`` for the generator.
 
@@ -100,6 +101,10 @@ class VLLMCudaGraphConfig:
         ``enable_sequence_parallel`` is forwarded to vLLM's sequence parallelism
         pass. vLLM filters dense-SP CUDA graph sizes using its own TP size.
 
+        ``num_speculative_tokens`` (k > 0 with speculative decoding): a decode step
+        verifies 1 + k tokens per sequence, so decode graphs reach
+        ``max_num_seqs * (1 + k)`` tokens; vLLM rounds sizes up to multiples of 1 + k.
+
         All modes capture with ``mode=CompilationMode.NONE`` to avoid nesting
         vLLM's Inductor compile with TorchTitan local compile.
         """
@@ -123,7 +128,9 @@ class VLLMCudaGraphConfig:
             _max_cuda_graph_capture_size = max_num_batched_tokens
         else:
             _max_cuda_graph_capture_size = _DEFAULT_MAX_NUM_BATCHED_TOKENS
-        cap = max_num_seqs
+        # Tokens in a full decode step: one per sequence, 1 + k when verifying k drafts.
+        max_decode_tokens = max_num_seqs * (1 + num_speculative_tokens)
+        cap = max_decode_tokens
         max_step_tokens = max_num_seqs * max_model_len
         if self.mode == "FULL":
             cap = min(max(cap, _max_cuda_graph_capture_size), max_step_tokens)
@@ -140,7 +147,7 @@ class VLLMCudaGraphConfig:
                 )
             sizes = sorted(set(self.capture_sizes))
         else:
-            sizes = _default_capture_sizes(cap, max_num_seqs)
+            sizes = _default_capture_sizes(cap, max_decode_tokens)
 
         if expert_sequence_parallel_size > 1:
             removed_sizes = [

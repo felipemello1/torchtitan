@@ -210,6 +210,26 @@ def model_config_to_hf_config_dict(
     return hf
 
 
+def _is_speculative_draft_parse(hf_overrides: Any) -> bool:
+    """Whether vLLM is parsing a speculative draft's config, not the target's.
+
+    vLLM gives the draft ``ModelConfig`` the target's ``config_format`` and, as its
+    ``hf_overrides``, ``SpeculativeConfig.hf_config_override`` (or a
+    ``functools.partial`` of ``_apply_composed_hf_override`` when the target has a
+    callable override).
+    """
+    import functools
+
+    from vllm.config.speculative import SpeculativeConfig
+
+    if isinstance(hf_overrides, functools.partial):
+        hf_overrides = hf_overrides.func
+    return hf_overrides in (
+        SpeculativeConfig.hf_config_override,
+        SpeculativeConfig._apply_composed_hf_override,
+    )
+
+
 def register_to_vllm(
     model_config: Decoder.Config,
     *,
@@ -285,7 +305,11 @@ def register_to_vllm(
     # transformers internally, so this keeps torchtitan free of a direct
     # ``transformers`` import — when vLLM eventually drops it, this path
     # disappears with it.
-    from vllm.transformers_utils.config import PretrainedConfig, register_config_parser
+    from vllm.transformers_utils.config import (
+        get_config_parser,
+        PretrainedConfig,
+        register_config_parser,
+    )
     from vllm.transformers_utils.config_parser_base import ConfigParserBase
     from vllm.transformers_utils.model_arch_config_convertor import (
         MODEL_ARCH_CONFIG_CONVERTORS,
@@ -358,6 +382,18 @@ def register_to_vllm(
             code_revision=None,
             **kwargs,
         ):
+            if _is_speculative_draft_parse(kwargs.get("hf_overrides")):
+                # vLLM builds an MTP draft's config with the target's config_format and
+                # then maps the HF model type to its MTP architecture (e.g. qwen3_5 ->
+                # Qwen3_5MTP). The draft is vLLM's own model, loading the checkpoint's
+                # mtp.* weights, so it needs the checkpoint's HF config.
+                return get_config_parser("hf").parse(
+                    model,
+                    trust_remote_code,
+                    revision=revision,
+                    code_revision=code_revision,
+                    **kwargs,
+                )
             config_dict = model_config_to_hf_config_dict(
                 model_config, serves_images=vision_processor is not None
             )

@@ -22,6 +22,7 @@ from vllm.inputs import EngineInput
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.cache import LRUCache
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
@@ -79,6 +80,7 @@ def add_extra_vllm_engine_args(
         "compilation_config": "VLLMEngine.Config.cuda_graph",
         "seed": "Generator.Config.debug.seed",
         "watermark": "VLLMEngine.Config.watermark",
+        "speculative_config": "VLLMEngine.Config.speculative_config",
     }
     owned_keys = sorted(
         extra_engine_args.keys()
@@ -142,6 +144,28 @@ class VLLMEngine(GenerationEngine):
         session_kv_holder: VLLMSessionKVHolder.Config | None = None
         """Keep each multi-turn session's cached prefix on GPU between its turns (see
         `VLLMSessionKVHolder`). None: off."""
+
+        speculative_config: dict[str, Any] | None = None
+        """vLLM's ``EngineArgs.speculative_config``. None: off.
+
+        ``{"method": "mtp", "num_speculative_tokens": 3}`` drafts with the checkpoint's
+        MTP head, run as vLLM's own draft model (e.g. ``Qwen3_5MTP``) next to the
+        TorchTitan target. Rejection sampling keeps the sampled tokens distributed as
+        the target's and returns the target's logprobs; the draft only changes speed.
+
+        The draft shares the target's embedding and lm_head storage, so it sees their
+        updates. Its own layers (``mtp.*``) are not trained: they stay at the
+        checkpoint's weights, and the acceptance rate falls as the policy drifts.
+        Not supported with batch-invariant mode or ``session_kv_holder``."""
+
+        attention_backend: str | None = None
+        """vLLM attention backend for the full-attention layers, by
+        ``AttentionBackendEnum`` name (e.g. ``"FLASHINFER"``). None (default): the
+        backend that matches the trainer's attention (``vllm_attention_backend``:
+        ``CUSTOM`` runs TorchTitan's varlen kernel). An fp8 KV cache
+        (``extra_engine_args={"kv_cache_dtype": "fp8"}``) needs a vLLM backend that
+        reads fp8 pages, e.g. ``"FLASHINFER"``; generator logprobs then move away from
+        the trainer's (see BITWISE_PARITY.md)."""
 
     def __init__(
         self,
@@ -283,6 +307,11 @@ class VLLMEngine(GenerationEngine):
         """Build the vLLM ``EngineArgs`` (see ``GenerationEngine`` for the arguments;
         ``serves_images``: the engine has a vision processor)."""
         enable_ep = parallelism.expert_parallel_degree > 1
+        attention_backend = (
+            vllm_attention_backend(model)
+            if self.config.attention_backend is None
+            else AttentionBackendEnum[self.config.attention_backend]
+        )
         engine_kwargs = dict(
             # ``model`` is the path to the HF checkpoint directory. The
             # config is sourced from TorchTitan's model config via
@@ -310,7 +339,7 @@ class VLLMEngine(GenerationEngine):
             distributed_executor_backend="external_launcher",
             gpu_memory_utilization=gpu_memory_limit,
             enforce_eager=self.config.cuda_graph.mode == "NONE",
-            attention_config=AttentionConfig(backend=vllm_attention_backend(model)),
+            attention_config=AttentionConfig(backend=attention_backend),
             # Enables RequestOutput.metrics, so generator metrics can be returned
             disable_log_stats=False,
             enable_cumem_allocator=False,
@@ -347,12 +376,24 @@ class VLLMEngine(GenerationEngine):
         # FA2 requires block_size to be a multiple of 256
         if not has_cuda_capability(9, 0):
             engine_kwargs["block_size"] = 256
+        num_speculative_tokens = 0
+        if self.config.speculative_config is not None:
+            speculative_config = dict(self.config.speculative_config)
+            # vLLM picks the draft's attention backend on its own (FlashInfer for a
+            # Qwen3.5 MTP layer on Blackwell); its layer shares the target's KV cache
+            # group, whose page size only the target's backend (e.g. CUSTOM's FA4
+            # 128-token pages) is guaranteed to split.
+            if attention_backend is not None:
+                speculative_config.setdefault("attention_backend", attention_backend.name)
+            engine_kwargs["speculative_config"] = speculative_config
+            num_speculative_tokens = speculative_config.get("num_speculative_tokens", 0)
         vllm_compilation_config = self.config.cuda_graph.get_vllm_compilation_config(
             max_num_seqs=max_num_seqs,
             max_model_len=model.max_context_length,
             max_num_batched_tokens=max_num_batched_tokens,
             expert_sequence_parallel_size=parallelism.expert_sequence_parallel_size,
             enable_sequence_parallel=parallelism.enable_sequence_parallel,
+            num_speculative_tokens=num_speculative_tokens,
         )
         if vllm_compilation_config is not None:
             engine_kwargs["compilation_config"] = vllm_compilation_config
