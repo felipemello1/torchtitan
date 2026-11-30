@@ -1005,9 +1005,11 @@ class VLLMEngine(GenerationEngine):
         reason "abort" and no tokens: none of them can train.
 
         Example log line, the last of 812 generated tokens has the first NaN or -inf logprob:
-            gen3: aborted request g7/r0: the first NaN or -inf logprob is at generated token index
-            811 of 812
+            generator_3: aborted request g7/r0: the first NaN or -inf logprob is at generated
+            token index 811 of 812
         """
+        # TODO: also log the prompt's cache split (GPU hit / CPU load / computed), as r8's run
+        #   did; it needs the KV connector's per-request load count.
         self._request_counts.num_non_finite_aborts += 1
         # Count the session's aborts, which salt its next requests.
         session = self._request_sessions.get(request_id)
@@ -1165,6 +1167,8 @@ class VLLMEngine(GenerationEngine):
             generator_3 at step 12: 1 requests aborted for a non-finite logprob since the last
             step (5 in total), 37 sessions released, reusable history: 8765432 tokens, 0.42%
             computed, host-loaded: 1.10% of 9876543 prompt tokens, preemptions: 0
+
+        Host-loaded tokens count when a request is admitted, prompt tokens when it finishes.
         """
         # Called on the actor's thread while the engine loop steps: a copy taken mid-update
         # is off by one request.
