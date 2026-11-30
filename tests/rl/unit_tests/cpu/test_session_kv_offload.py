@@ -327,10 +327,17 @@ def test_store_and_load_counts_follow_vllms_lazy_offload():
         )
     )
 
-    # The GPU copies go; a prompt with the same 32-token prefix loads them from the CPU.
-    gpu_pool.evict_blocks({gpu_block.block_id for gpu_block in gpu_blocks})
+    # vLLM reuses every free GPU block for new KV, the 2 copied ones included.
+    gpu_pool.free_blocks(gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks()))
+    # A prompt with the same 32-token prefix loads them from the CPU.
     second = _request("second", 40)
     num_cpu_hit_tokens, _ = connector.get_num_new_matched_tokens(second, 0)
+    # As vLLM's scheduler does before the allocation.
+    second.prefill_stats.set(
+        num_prompt_tokens=40,
+        num_local_cached_tokens=0,
+        num_external_cached_tokens=num_cpu_hit_tokens,
+    )
     connector.update_state_after_alloc(
         second, KVCacheBlocks((gpu_pool.get_new_blocks(3),)), num_cpu_hit_tokens
     )
@@ -338,3 +345,9 @@ def test_store_and_load_counts_follow_vllms_lazy_offload():
 
     assert (connector.num_stored_blocks, connector.num_loaded_blocks) == (2, 2)
     assert connector.num_loaded_tokens == 32
+    assert connector.num_reused_gpu_blocks == {
+        "with_cpu_copy": 2,
+        "without_cpu_copy": 0,
+    }
+    # A CPU hit is not a broken chain.
+    assert connector.num_broken_chain_requests == {"hole": 0, "no_state": 0}
