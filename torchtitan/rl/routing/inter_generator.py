@@ -139,7 +139,7 @@ class InterGeneratorRouter(Configurable):
         generator data parallelism 1 and engines that report ``kv_cache_capacity()`` (SGLang:
         a ``mamba_max_states_per_path`` cap for linear attention, 1 by default; see its README). Metrics:
         ``admission/groups_waiting``, ``admission/charged_kv_fraction`` and its split by session
-        (``admission/charged_kv_fraction/idle/mean``, ...), ``admission/charged_state_fraction``
+        kind (``admission/charged_kv_fraction/idle/mean``, ...), ``admission/charged_state_fraction``
         when GDN states have a pool of their own (SGLang with unified memory off), and the pause
         gauges (``admission/paused_sessions``, ``admission/longest_pause_s``, ...)."""
 
@@ -356,8 +356,8 @@ class InterGeneratorRouter(Configurable):
         """Groups waiting for KV room; each generator's charged fraction of its KV blocks (also
         split into what its running, idle and not-called sessions charge), and of its GDN state
         slots if they have a pool of their own, as the max and the mean over generators; the
-        pause gauges. Logs each generator's line. Empty without ``admission``; raises if the
-        admission tick task died."""
+        pause gauges (``admission/paused_fraction`` also as the mean). Logs each generator's
+        line. Empty without ``admission``; raises if the admission tick task died."""
         if self._admission is None:
             return []
         self._raise_if_admission_failed()
@@ -402,7 +402,8 @@ class InterGeneratorRouter(Configurable):
             m.Metric("admission/swaps", m.Sum(new_swaps)),
             m.Metric("admission/reclaims", m.Sum(new_reclaims)),
         ]
-        # E.g. admission/charged_kv_fraction/idle/mean: what idle sessions charge, over the pool.
+        # E.g. admission/charged_kv_fraction/idle/mean: what idle sessions charge, over the blocks
+        # admission may fill (`KVCacheCapacity.num_blocks`), so the kinds sum to charged_kv_fraction.
         for kind, fractions in admission.charged_kv_fractions_by_kind().items():
             metrics += [
                 m.Metric(

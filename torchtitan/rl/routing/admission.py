@@ -51,12 +51,12 @@ class KVRoomAdmission(Configurable):
         admission.release_groups([7])
 
     What each session of a placed group charges, in blocks (`KVCacheCapacity.session_blocks`)
-    and GDN states (`KVCacheCapacity.session_states`):
+    and GDN states (`KVCacheCapacity.session_states`), by kind (`_CHARGE_KINDS`):
 
-        a call of it runs      its latest prompt + the mean reply, running
-        idle between calls     its last prompt + that call's reply, idle
-        has not called yet     the mean first prompt + the mean reply, running
-        paused or reclaimed    nothing (`paused_fractions` reports its idle charge)
+        a call of it runs (running)           its latest prompt + the mean reply, running
+        idle between calls (idle)             its last prompt + that call's reply, idle
+        has not called yet (not_called)       the mean first prompt + the mean reply, running
+        paused or reclaimed                   nothing (`paused_fractions` reports its idle charge)
 
     It assumes one session per rollout, as the stock rollouter opens: a group of 8 has 8
     sessions. A rollout that opens more (Verifiers' sub-agents, retried attempts) makes the
@@ -603,8 +603,9 @@ class KVRoomAdmission(Configurable):
         """One line per generator, for a per-step log: charged fractions of its pools, the
         paused charge, its paused and reclaimed sessions, and the charged blocks by kind.
 
-            generator 3: kv 0.95, states 0.40, paused 0.07, 6 paused, 1 reclaimed; kv = running
-            0.55 + idle 0.35 + not_called 0.05
+            generator 3: kv 0.95, paused 0.07, 6 paused, 1 reclaimed; kv = running 0.55 + idle 0.35 + not_called 0.05
+
+        A generator whose GDN states have a pool of their own also shows `states 0.40` after kv.
         """
         paused_fractions = self.paused_fractions()
         num_paused = [0] * len(self._capacities)
@@ -648,13 +649,7 @@ class KVRoomAdmission(Configurable):
         ]
 
     def _charges_by_kind(self) -> list[dict[str, _Charge]]:
-        """`_charges`, split per generator by what each session does (the class docstring's
-        charge table):
-
-            running      a call of it runs
-            idle         it waits between calls
-            not_called   it has not called yet
-        """
+        """`_charges`, per generator, by session kind (the class docstring's charge table)."""
         first_prompts = self._first_prompts or self._validation_first_prompts
         num_new_session_tokens = _mean(first_prompts) + _mean(self._replies)
         charges = [
