@@ -13,7 +13,10 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from torchtitan.rl.generator.vllm.session_kv_holder import VLLMSessionKVHolder
+from torchtitan.rl.generator.vllm.session_kv_holder import (
+    cached_block_ids,
+    VLLMSessionKVHolder,
+)
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -328,6 +331,67 @@ def test_release_waits_for_decode_and_saves_and_preserves_shared_prefix(manager)
     assert connector.release_session_cache.call_count == 2
 
 
+def test_aborted_turn_uncaches_its_own_prefix_and_keeps_the_shared_prompt(manager):
+    # GRPO siblings s0 and s1 share a 32-token prompt. The engine aborts s0's turn (a non-finite
+    # logprob) after the holder held its prefix.
+    requests = {}
+    holder = _holder(manager, requests)
+    shared = list(range(32))
+    first_turns = {
+        "s0": _request("s0-t0", shared + list(range(100, 118))),
+        "s1": _request("s1-t0", shared + list(range(200, 218))),
+    }
+    for session_id, request in first_turns.items():
+        requests[request.request_id] = request
+        holder.track(request.request_id, session_id=session_id, group_id=0)
+        _prefill(manager, request)
+    holder.after_step()
+    for request in first_turns.values():
+        manager.free(request)
+        del requests[request.request_id]
+    holder.after_step(aborted_request_ids={"s0-t0"})
+    assert holder.num_sessions == 1
+
+    s0_only_hashes = set(first_turns["s0"].block_hashes) - set(
+        first_turns["s1"].block_hashes
+    )
+    assert s0_only_hashes
+    assert not cached_block_ids(manager.block_pool, s0_only_hashes)
+    # s1 first: s0's recompute would cache the shared prompt again.
+    s1_next = _request("s1-t1", list(first_turns["s1"].all_token_ids) + [5, 6, 7])
+    assert _prefill(manager, s1_next) == 48
+    s0_next = _request("s0-t1", list(first_turns["s0"].all_token_ids) + [5, 6, 7])
+    assert _prefill(manager, s0_next) <= len(shared)
+
+
+def test_aborted_turn_drop_retries_while_a_cpu_save_is_in_flight(manager):
+    connector = Mock()
+    connector.get_pending_save_ids.return_value = set()
+    drop_calls = []
+
+    def drop_session_cache(block_hashes):
+        drop_calls.append(set(block_hashes))
+        # The first call finds one GPU block still being saved to the CPU.
+        return len(drop_calls) > 1
+
+    connector.drop_session_cache.side_effect = drop_session_cache
+    requests = {}
+    holder = _holder(manager, requests, offload_connector=connector)
+    turn = _request("t0", list(range(50)))
+    requests["t0"] = turn
+    holder.track("t0", session_id="s", group_id=0)
+    _prefill(manager, turn)
+    holder.after_step()
+    manager.free(turn)
+    del requests["t0"]
+
+    holder.after_step(aborted_request_ids={"t0"})
+    assert holder.has_pending_work
+    holder.after_step()
+    assert not holder.has_pending_work
+    assert drop_calls == [set(turn.block_hashes)] * 2
+
+
 def test_evict_until_free_skips_a_session_with_a_running_request(manager):
     requests = {}
     busy = _request("busy", list(range(50)))
@@ -467,3 +531,78 @@ def test_a_waiting_turn_gets_room_when_held_sessions_fill_the_pool(manager, queu
         holder.after_step()
     else:
         pytest.fail("held sessions stalled the engine: the waiting turn never fit")
+
+
+def test_held_blocks_count_a_shared_prompt_once(manager):
+    requests = {}
+    holder = _holder(manager, requests)
+    _finished_turn(manager, holder, requests, "a", list(range(50)))
+    num_held_by_a = holder.num_held_blocks
+    # GRPO sibling "b" has the same prompt, so it holds the same cached blocks.
+    _finished_turn(manager, holder, requests, "b", list(range(50)))
+    assert num_held_by_a > 0 and holder.num_held_blocks == num_held_by_a
+
+    holder.release(session_ids=["a"])
+    assert holder.num_held_blocks == num_held_by_a
+    holder.release(session_ids=["b"])
+    assert holder.num_held_blocks == 0
+
+
+def test_lost_prefix_counts_history_the_next_turn_recomputes(manager):
+    cached_at_admission = {}
+    connector = Mock()
+    connector.get_pending_save_ids.return_value = set()
+    connector.pop_cached_tokens.side_effect = lambda request_id: (
+        cached_at_admission.pop(request_id, None)
+    )
+    requests = {}
+    scheduler = _scheduler(
+        manager,
+        requests=requests,
+        running=(),
+        waiting=(),
+        skipped_waiting=(),
+        block_size=BLOCK,
+        hash_block_size=BLOCK,
+    )
+    holder = VLLMSessionKVHolder.Config().build(
+        scheduler=scheduler, offload_connector=connector
+    )
+    holder.free_floor_blocks = 0
+
+    def finished_turn(request_id, tokens, num_cached_tokens, decode_tokens=0):
+        cached_at_admission[request_id] = num_cached_tokens
+        request = _request(request_id, tokens)
+        requests[request_id] = request
+        holder.track(request_id, session_id="s", group_id=0)
+        _prefill(manager, request)
+        holder.after_step()
+        for t in range(decode_tokens):
+            _schedule(manager, request, 1, sample=100 + t)
+        manager.free(request)
+        del requests[request_id]
+        holder.after_step()
+        return request
+
+    def reusable_and_lost():
+        return holder.num_reusable_prefix_tokens, holder.num_lost_prefix_tokens
+
+    # Turn 1 ends at 71 tokens (4 full blocks). A first turn has no history to lose.
+    turn1 = finished_turn("t1", list(range(50)), 0, decode_tokens=20)
+    assert reusable_and_lost() == (0, 0)
+
+    # Turn 2 (74 tokens) continues it: all 4 blocks reusable, 3 of them hit at admission.
+    finished_turn("t2", list(turn1.all_token_ids) + [5, 6, 7], 48)
+    assert reusable_and_lost() == (64, 16)
+
+    # A compacted history doesn't continue turn 2: nothing reusable, nothing lost.
+    finished_turn("t3", list(range(500, 600)), 0)
+    assert reusable_and_lost() == (64, 16)
+    assert not cached_at_admission
+
+    # GPU pressure drops the hold first; the group release must still forget the session.
+    holder.free_floor_blocks = manager.block_pool.get_num_free_blocks() + 1
+    holder.after_step()
+    assert holder.num_sessions == 0
+    holder.release(group_ids=[0])
+    assert not holder._last_turns
