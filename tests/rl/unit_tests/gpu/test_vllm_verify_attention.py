@@ -43,9 +43,8 @@ def test_forward_matches_causal_attention(
     """Each query token attends causally to its row's keys, through the impl's dispatch.
 
     vLLM passes max_model_len as max_seq_len when it captures FULL graphs. An fp8 cache holds
-    K / k_scale and V / v_scale in e4m3 and the query arrives as q / q_scale in e4m3, as vLLM
-    writes them; the reference runs on the dequantized values. fp8 verify steps make one varlen
-    call with the step's rows (max_seqlen_q 4) at any row count.
+    K and V in e4m3 and the query arrives in e4m3, as vLLM writes them with its scales of 1.
+    fp8 verify steps make one varlen call with the step's rows (max_seqlen_q 4) at any row count.
     """
     is_fp8 = kv_cache_dtype == "fp8"
     # 8: the impl's row cutoff (`_MIN_VERIFY_ROWS_ON_DECODE_KERNEL`).
@@ -67,7 +66,6 @@ def test_forward_matches_causal_attention(
             kv_cache_dtype=kv_cache_dtype,
         )
     assert impl.verify_query_len == 4
-    q_scale, k_scale, v_scale = (2.0, 0.5, 4.0) if is_fp8 else (1.0, 1.0, 1.0)
 
     # The engine's cache: [pages, KV heads, page, K | V], with pages in random order.
     num_pages = [-(-length // page_size) for length in seq_lens]
@@ -80,8 +78,6 @@ def test_forward_matches_causal_attention(
         device=device,
     )
     if is_fp8:
-        kv_cache[..., :head_dim] /= k_scale
-        kv_cache[..., head_dim:] /= v_scale
         kv_cache = kv_cache.to(torch.float8_e4m3fn)
     key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
     page_order = torch.randperm(kv_cache.shape[0])
@@ -99,7 +95,7 @@ def test_forward_matches_causal_attention(
         num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=device
     )
     if is_fp8:
-        query = (query / q_scale).to(torch.float8_e4m3fn)
+        query = query.to(torch.float8_e4m3fn)
     metadata = SimpleNamespace(
         num_actual_tokens=num_tokens,
         query_start_loc=query_start_loc.to(device),
@@ -112,15 +108,7 @@ def test_forward_matches_causal_attention(
     )
     # vLLM keeps an fp8 cache as uint8; the impl views it as e4m3.
     stored_cache = kv_cache.view(torch.uint8) if is_fp8 else kv_cache
-    scales = {
-        name: torch.tensor(value, device=device)
-        for name, value in (
-            ("_q_scale", q_scale),
-            ("_k_scale", k_scale),
-            ("_v_scale", v_scale),
-        )
-    }
-    layer = SimpleNamespace(layer_name="attn", kv_cache=stored_cache, **scales)
+    layer = SimpleNamespace(layer_name="attn", kv_cache=stored_cache)
     context = ForwardContext(
         no_compile_layers={"attn": layer},
         attn_metadata={"attn": metadata},
@@ -152,13 +140,13 @@ def test_forward_matches_causal_attention(
         if num_keys == 0:
             continue
         pages = block_table[row, : num_pages[row]].long()
-        keys = key_cache[pages].flatten(0, 1)[:num_keys].float() * k_scale
-        values = value_cache[pages].flatten(0, 1)[:num_keys].float() * v_scale
+        keys = key_cache[pages].flatten(0, 1)[:num_keys].float()
+        values = value_cache[pages].flatten(0, 1)[:num_keys].float()
         rows = slice(int(query_start_loc[row]), int(query_start_loc[row + 1]))
         # [heads, tokens, keys]; token j sees keys 0 .. num_keys - num_queries + j.
         scores = impl.scale * torch.einsum(
             "thd,khd->htk",
-            query[rows].float() * q_scale,
+            query[rows].float(),
             keys.repeat_interleave(impl.num_queries_per_kv, dim=1),
         )
         is_visible = torch.ones(

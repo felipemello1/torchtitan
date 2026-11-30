@@ -316,22 +316,12 @@ class TorchTitanVarlenInnerAttentionImpl(FlashAttentionImpl):
         # varlen attention before splitting them.
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
 
-        descales = None
-        if is_quantized_kv_cache(self.kv_cache_dtype):
-            # The cache holds e4m3 bytes, and vLLM's Attention layer quantized the query.
+        is_fp8 = is_quantized_kv_cache(self.kv_cache_dtype)
+        if is_fp8:
+            # The cache holds e4m3 bytes, and vLLM's Attention layer quantized the query. Every
+            # scale is 1: VLLMInnerAttention builds vLLM's Attention without a quant_config.
             key_cache = key_cache.view(current_platform.fp8_dtype())
             value_cache = value_cache.view(current_platform.fp8_dtype())
-            descale_shape = (
-                attn_metadata.query_start_loc.shape[0] - 1,
-                self.num_kv_heads,
-            )
-            # vLLM's loader sets these scales to 1.0 after the model's `to_empty`
-            # (Attention.process_weights_after_loading); weight syncs skip them (non-persistent).
-            descales = (
-                layer._q_scale.expand(descale_shape),
-                layer._k_scale.expand(descale_shape),
-                layer._v_scale.expand(descale_shape),
-            )
 
         assert not attn_metadata.use_cascade, "Cascade not supported yet."
 
@@ -378,10 +368,10 @@ class TorchTitanVarlenInnerAttentionImpl(FlashAttentionImpl):
         # over 32 columns once query heads per KV head and tokens per row are each rounded up to a
         # power of two (6 query heads per KV head at 5 tokens: 8 x 8 = 64). If FA4 declines token
         # mode, fuse the tail and the merge into one Triton kernel.
-        # fp8 verify steps skip it: the one varlen call below takes their descales.
+        # fp8 verify steps skip it: FA4's fp8 forward runs in the one varlen call below.
         if (
             is_uniform
-            and descales is None
+            and not is_fp8
             and max_seqlen_q == self.verify_query_len
             and seqused_k.shape[0] >= _MIN_VERIFY_ROWS_ON_DECODE_KERNEL
             and current_flash_attention_impl() == "FA4"
@@ -435,7 +425,6 @@ class TorchTitanVarlenInnerAttentionImpl(FlashAttentionImpl):
                 window_size=sliding_window_size,
                 enable_gqa=self.enable_gqa,
                 return_lse=self.out_transform is not None,
-                descales=descales,
             )
         if self.out_transform is None:
             return result
@@ -686,7 +675,8 @@ class VLLMInnerAttention(InnerAttention):
                 cache_config=cache_config,
                 # TODO: an fp8 KV cache keeps vLLM's default scales of 1.0, so q, K and V values
                 # above 448 clip and values below 2^-6 lose precision. Calibrated per-layer scales
-                # would fix only those (not FA4's e4m3 rounding of P); the gain is not measured.
+                # would fix only those (not FA4's e4m3 rounding of P) and need a descales argument
+                # in `paged_varlen_attention_out`; the gain is not measured.
                 quant_config=None,
                 per_layer_sliding_window=config.sliding_window_size,
                 prefix=f"model.layers.{layer_id}.attention.inner_attention",
