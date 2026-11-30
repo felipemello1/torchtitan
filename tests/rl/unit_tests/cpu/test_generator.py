@@ -607,6 +607,30 @@ def test_sync_log_step_logs_the_engine_stats_of_the_step_that_ended(caplog):
     assert "Session KV after step 4: " in caplog.text
 
 
+def test_log_stats_logs_the_cpu_kv_cache_counters(caplog):
+    engine = _vllm_engine()
+    engine._session_kv_evictor = Mock(
+        num_sessions=0, num_evicted_blocks=0, num_evicted_live_session_blocks=0
+    )
+    engine._offload_connector = SimpleNamespace(
+        num_loaded_tokens=64,
+        num_stored_blocks=500,
+        num_loaded_blocks=4,
+        num_reused_gpu_blocks={"with_cpu_copy": 300, "without_cpu_copy": 20},
+        num_broken_chain_requests={"hole": 2, "no_state": 1},
+        num_broken_chain_tokens={"hole": 80, "no_state": 32},
+    )
+
+    with caplog.at_level(logging.INFO, logger=vllm_engine_module.__name__):
+        engine.log_stats(step=3)
+
+    assert (
+        "CPU KV cache after step 3, so far: 500 blocks stored, 4 loaded; hashed GPU blocks vLLM "
+        "reused for new KV: 300 with a CPU copy, 20 without; broken prefix chains: 2 hole "
+        "(80 tokens), 1 no_state (32 tokens)" in caplog.text
+    )
+
+
 def test_a_request_finishing_after_its_group_release_keeps_no_last_turn():
     engine = _vllm_engine()
     engine._session_kv_evictor = Mock()

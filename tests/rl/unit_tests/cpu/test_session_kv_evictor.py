@@ -17,8 +17,12 @@ import torch
 from torchtitan.rl.generator.engine import KVCacheCapacity
 from torchtitan.rl.generator.vllm.engine import VLLMEngine
 from torchtitan.rl.generator.vllm.session_kv_evictor import VLLMSessionKVEvictor
+from torchtitan.rl.generator.vllm.simple_cpu_offload_connector import (
+    _CPUCopyEvictionCounter,
+)
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
@@ -261,6 +265,36 @@ def test_an_ended_rollouts_blocks_are_reused_before_a_live_rollouts(
     # Once every rollout ended, no hash keeps an owner.
     evictor.release(session_ids=["live"], group_ids=[0])
     assert evictor._num_requests_by_hash == {}
+
+
+def test_the_evictors_drops_are_not_counted_as_vllm_reusing_hashed_blocks(
+    manager, scheduler, evictor
+):
+    # The CPU offload connector counts the hashed blocks vLLM reuses with this collector.
+    num_reused = {"with_cpu_copy": 0, "without_cpu_copy": 0}
+    manager.block_pool.metrics_collector = _CPUCopyEvictionCounter(
+        cpu_block_pool=BlockPool(4, True, BLOCK), counts=num_reused
+    )
+    for session_id, group_id, first_token in (("live", 0, 0), ("ended", 1, 500)):
+        _turn(
+            manager,
+            scheduler,
+            evictor,
+            f"{session_id}/turn=0",
+            session_id=session_id,
+            group_id=group_id,
+            tokens=list(range(first_token, first_token + 50)),
+            output_tokens=list(range(first_token + 100, first_token + 120)),
+        )
+
+    evictor.release(session_ids=["ended"], group_ids=[1])
+    free_blocks = list(manager.block_pool.free_block_queue.iter_blocks_after(None))
+    num_live_blocks = sum(block.block_hash is not None for block in free_blocks)
+    manager.block_pool.get_new_blocks(len(free_blocks))
+
+    # Only the live session's blocks were still hashed when vLLM reused them.
+    assert num_live_blocks > 0
+    assert num_reused == {"with_cpu_copy": 0, "without_cpu_copy": num_live_blocks}
 
 
 def test_an_ended_groups_rollouts_are_evicted_but_blocks_a_live_group_shares_stay(
