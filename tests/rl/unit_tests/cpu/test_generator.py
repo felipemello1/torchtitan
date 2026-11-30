@@ -57,9 +57,9 @@ from torchtitan.rl.generator.vllm.config import (
 )
 from torchtitan.rl.generator.vllm.engine import (
     _build_sampling_params,
-    _RequestCounts,
     _extract_request_metrics_inputs,
     _finished_request,
+    _RequestCounts,
     _validate_platform,
     add_extra_vllm_engine_args,
     VLLMEngine,
@@ -883,7 +883,10 @@ def test_step_aborts_requests_whose_summed_logprob_is_not_finite(caplog):
         "generator_0: aborted request nan-running: the first NaN or -inf logprob is at "
         "generated token index 0 of 1" in caplog.text
     )
-    assert "aborted request nan-last: the first NaN or -inf logprob is at generated token index 1 of 2" in caplog.text
+    assert (
+        "aborted request nan-last: the first NaN or -inf logprob is at generated token index 1 of 2"
+        in caplog.text
+    )
 
 
 def test_step_rejects_more_than_one_sample_per_request():
