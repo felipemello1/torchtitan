@@ -67,7 +67,7 @@ scripts/install_rl_env.sh --sglang
 | Dense softmax attention, varlen backend (Qwen3, Llama 3) | Supported |
 | Tensor parallelism | Supported; outside batch-invariant mode, the model's TP all-reduces run on SGLang's attention-TP all-reduce (custom all-reduce) instead of NCCL |
 | CUDA graphs (decode and prefill), overlap scheduling, chunked prefill | Supported |
-| Priority scheduling by rollout group | Supported |
+| Priority scheduling by rollout group | Supported. As vLLM's priority policy, a waiting request never retracts a running one, and a new request waits while another runs and admitting it would leave fewer than `SGLangEngine.Config.watermark` of the KV tokens free |
 | Prompt KV reuse within a rollout group | Supported; linear attention (GDN, KDA) reuses the state at the prompt's last 64-token boundary; see below |
 | Model state dict loads (`cpu_prefetch`, `gpu_fetch`) | Supported |
 | Policy-version prefix cache isolation | Supported (`cache_salt`) |
@@ -81,7 +81,9 @@ scripts/install_rl_env.sh --sglang
 | Sliding-window attention (e.g. Muse Glimmer) | Supported; KV of every token stays cached (no sliding-window KV pool) |
 | GDN linear attention (Qwen3.5) | Supported; see below |
 | KDA linear attention (Kimi K3) | Supported; see below |
+| MTP speculative decoding (Qwen3.5) | Supported at TP 1 and DP 1 for GDN models without MoE; see below |
 | MLA (DeepSeek V3) | Supported with per-head K/V in the KV cache, as the vLLM engine runs MLA in batch-invariant mode; SGLang's compressed-latent MLA cache is not used |
+| fp8 KV cache (`SGLangEngine.Config.kv_cache_dtype="fp8"`) | Supported on SM100-family GPUs at TP 1 and DP 1, outside batch-invariant mode, with or without HiCache; tested on GDN models (Qwen3.5). Raises for sliding-window layers, MLA layers (DeepSeek V3, Kimi K3) and the Mooncake HiCache storage backend (untested). Attention runs FA4's fp8 forward |
 | Flex attention, attention sinks (GPT-OSS) | Not supported |
 | MoE with expert parallelism over the DP and TP ranks, Dist-MoE | Supported; see below |
 | Sequence parallelism | Not supported |
@@ -92,15 +94,20 @@ Unsupported configurations raise at engine build.
 
 `SGLangEngine.Config.cuda_graph` picks what SGLang captures. SGLang runs decode
 and prefill in separate batches; `"decode"` captures full graphs for decode
-batches. The default, `"full"`, also captures prefill batches as SGLang's full
-prefill CUDA graphs, one per token-count bucket, with a request slot per running
-request. Without them, prefill is bound by the eager model's CPU overhead (about
+batches of up to `max_num_seqs` requests. The default, `"full"`, also captures
+prefill batches as SGLang's full prefill CUDA graphs, one per token-count
+bucket, with a request slot per running request. Without them, prefill is bound by the eager model's CPU overhead (about
 7x the GPU time of a 16K-token prefill chunk of Qwen3-0.6B at TP 2). SGLang's
 linear attention backend fails to capture full prefill graphs, so linear
 attention models (GDN, KDA) raise with `"full"` and need `"breakable"`: SGLang's
 breakable prefill graphs, where the model runs in graph segments, with attention
-eager in between, at a CPU cost per layer in every prefill step. Capture adds
-about 30 s to startup; `"decode"` skips it.
+eager in between, at a CPU cost per layer in every prefill step. GDN and KDA layers
+run inside the segments, on tables refilled before each replay
+(`PrefillGraphMetadata`), except under attention DP
+(`TorchTitanLinearAttnBackend.supports_prefill_graph_extend`). The tables have a row
+per request, so for these models the engine caps a prefill batch at 256 requests.
+Capture takes about 37 s (Qwen3.5-0.8B) to 74 s (Qwen3.5-27B) at startup, on one
+GB300; `"decode"` skips it.
 
 Attention kernels compile on first use for each kernel variant, so the first
 prefill batches of a run can take a few seconds.
@@ -195,11 +202,12 @@ replay count.
 
 For GDN and KDA models, the engine turns on SGLang's unified memory: the full
 attention layers' KV cache and the GDN / KDA states share one pool, so memory
-that no state uses can hold KV, and the other way around. A running request
-takes 5 state slots (3, plus the 2 track slots of `extra_buffer`), so SGLang runs
-at most `state slots // 5` requests (about 428 for Qwen3.5-9B at TP 1,
-`gpu_memory_limit=0.86`, on GB300); for more, raise `max_mamba_cache_size` in
-`extra_server_args`. Unified memory costs about 1 ms of a ~25 ms decode step.
+that no state uses can hold KV, and the other way around. SGLang sets aside 5
+state slots per running request (the request takes 3: a live slot and the 2 track
+slots of `extra_buffer`), so it runs at most `state slots // 5` requests (about 428
+for Qwen3.5-9B at TP 1, `gpu_memory_limit=0.86`, on GB300); for more, raise
+`max_mamba_cache_size` in `extra_server_args`. Unified memory costs about 1 ms of
+a ~25 ms decode step.
 
 ## Multi-turn sessions
 
@@ -209,6 +217,24 @@ prefix (prompt and completion) until the rollout ends and the engine loop
 releases the session or its group. Eviction takes unreferenced KV first and
 referenced KV only when nothing else is left, so the next turn usually reuses
 the whole history; no request ever waits for a held session.
+
+The engine logs, every 10 s and at each training step, the share of the sessions'
+reusable history that SGLang prefilled again. A turn's reusable history is its
+session's last turn (prompt and reply, without the reply's last token, which has
+no KV yet), rounded down to the 64-token state snapshots of linear attention
+models, when the new prompt starts with that part.
+
+For linear attention models the engine sets `mamba_max_states_per_path`,
+SGLang's soft cap on the GDN or KDA states cached per prefix-tree path, to 1;
+`extra_server_args` may set another cap. KV room admission
+(`InterGeneratorRouter.Config.admission`) needs a cap to count an idle
+session's states. The cap never evicts a path's tail, a fork or a state a
+running call holds, so at 1 a session keeps up to 3: its reply's end, its last
+prompt's checkpoint, and its group prompt's state while that is a fork or a
+sibling's call holds it. A turn that extends the history hits all of it; a
+turn that rewrites older replies (for example, stripped thinking) prefills them
+again. A sibling that starts after another sibling finished a later turn
+prefills the shared prompt again.
 
 ## Rollout groups
 
@@ -260,6 +286,13 @@ host cache too. For GDN models, it keeps the conv and recurrent states of evicte
 prefixes in host memory too: a cached turn whose prefix was loaded back matched
 the trainer's prefill bitwise. HiCache pays off when recomputing a prefix costs
 more than copying its KV: for Qwen3-0.6B, recompute is faster.
+
+For GDN models with states in a pool of their own (with MTP drafts), SGLang
+splits `hicache_size` between the host KV pool and the host state pool by their
+GPU pools' bytes. A prefix whose state finds no free host slot is not backed up
+at all, KV included. Qwen3.5-27B on one GB300, `hicache_size=86`: 1.36M host KV
+tokens and 251 host state slots, next to 3.28M KV tokens and 541 state slots on
+the GPU.
 
 KDA models raise with HiCache for now (#6015). TODO: with HiCache's `write_through`
 policy (SGLang's default), one run in 18 of the KDA parity class mismatched the
@@ -344,6 +377,57 @@ Checked on H100, TP 2:
 | Qwen3-8B | 1.38 | 1.93 | 1.4x slower |
 | Qwen3-32B | 5.24 | 2.45 | 2.1x faster |
 
+## MTP speculative decoding
+
+`SGLangEngine.Config(num_speculative_tokens=3, cuda_graph="breakable")` turns on
+the checkpoint's MTP head (its `mtp.*` weights) as a draft model. Each decode
+step, the draft proposes 3 tokens and the model checks them in one verify step,
+which emits 1 to 4 tokens.
+
+- Sampling: the draft samples each token x from its distribution q, and the
+  model keeps it with probability min(1, p(x) / q(x)); on a reject it samples
+  from max(p - q, 0). So the output follows the model's distribution p, and the
+  logprobs are the model's (SGLang's `speculative_use_rejection_sampling`).
+- The draft is SGLang's Qwen3.5 MTP model, with FlashInfer attention. It uses the
+  model's embedding and LM head tensors, so model state dict loads reach it. Its
+  own layers keep the checkpoint's weights while the policy trains, so the share
+  of accepted drafts can fall: `generator/tokens_per_verify_step` tracks it.
+- FlashInfer compiles the draft's kernels at engine build, so drafts need `nvcc`
+  (`scripts/install_rl_env.sh --nvcc` installs it where no CUDA toolkit is).
+- GDN layers verify with SGLang's kernels (the conv update and the ReplaySSM
+  recurrence), not the trainer's Attention Gym kernels. So logprobs are not
+  bitwise equal to the trainer's or to those without drafts;
+  `tests/rl/unit_tests/gpu/test_sglang_mtp.py` bounds the gap.
+- Memory: for each running request, ReplaySSM keeps a ring of up to 16 accepted
+  tokens' records on top of the request's state slot, and folds it in when
+  full. On Qwen3.5-27B at 3 drafts, that is 12 MiB per request, plus 11 MiB
+  of conv windows (SGLang's default verify would keep 4 full states: 576 MiB).
+  The pinned SGLang's unified pool has no rings, so the registry adds them
+  (`_patch_unified_replayssm_rings`), and KV and states share one pool with or
+  without drafts. Qwen3.5-27B, fp8 KV, one GB300, `gpu_memory_limit=0.9`: 5.47M
+  tokens, a state taking 4,422 of them (SGLang's separate pools: 3.28M KV tokens
+  next to 541 state slots).
+- Running requests: SGLang keeps at most (state slots) / 5 of them, with or
+  without drafts (Qwen3.5-27B as above, 256 asked: 98 kept with drafts, 110
+  without). The engine warns ("SGLang runs at most 98 requests at once, fewer
+  than max_num_seqs=256") and runs what SGLang keeps; the other requests wait in
+  SGLang's queue. The cap moves with free GPU memory.
+- HiCache: the host pool also keeps the draft layer's KV (SGLang's packed MTP
+  host pool; `_patch_hicache_packed_fused_draft` turns it on for the unified
+  pool). A session's turn loaded back from host memory gives the same tokens and
+  logprobs as one cached on the GPU (Qwen3.5-0.8B, fp8, seeded).
+- With `DebugConfig(seed=...)`, the same seed gives the same tokens; they differ
+  from the tokens without drafts.
+- Speed: Qwen3.5-27B on one GB300, 54 multi-turn agent sessions of 27K-60K
+  tokens, 3 drafts: 1.45x the output tokens/s of no drafts (one run).
+- Raises when the `Config` is made: more than 5 drafts, `enable_mixed_chunk`
+  (its mixed steps would decode running requests from stale GDN states), and
+  `speculative_*` keys in `extra_server_args`.
+- Raises at engine build: TP > 1, DP > 1, MoE or KDA layers, a model without
+  GDN layers, batch-invariant mode, and a checkpoint
+  without `mtp.*` weights or of another architecture than SGLang's Qwen3.5 MTP
+  draft takes.
+
 ## Seeds
 
 SGLang samples with each request's seed only in its deterministic mode, which
@@ -359,10 +443,11 @@ logprobs bitwise at matched TP (see `torchtitan/rl/BITWISE_PARITY.md`):
 - attention runs the trainer's varlen FlashAttention with `num_splits=1`
   (`torchtitan/rl/generator/attention/attention.py`, shared with the vLLM engine);
 - the sampled tokens' logprobs come from the trainer's `compute_logprobs` on
-  `logits / temperature` (`batch_invariance.py`);
+  `logits / temperature`, and score centering's top-k logprobs from its
+  `compute_topk_logprobs` at SGLang's top-k ids (`batch_invariance.py`);
 - SGLang's custom all-reduce is off, and the model's TP all-reduces run on NCCL.
 
 `tests/rl/unit_tests/gpu/test_sglang_bitwise_parity.py` checks, for each
 supported model family, trainer vs. SGLang decode parity (also for a session's
 next turn, which resumes its cached prefix, and after an in-place model state
-dict load) and SGLang decode batch invariance.
+dict load), trainer vs. SGLang top-k logprobs, and SGLang decode batch invariance.

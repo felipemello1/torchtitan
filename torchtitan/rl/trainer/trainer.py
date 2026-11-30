@@ -28,6 +28,7 @@ from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.rl.controller.metrics import combine_microbatch_metrics
+from torchtitan.rl.observability.metrics import host_memory_available_gib
 from torchtitan.rl.trainer.batcher import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
@@ -384,6 +385,18 @@ class Trainer(Configurable):
         # scheduler advances in engine.optim_step().
         lr_metrics = engine.optim.lr_schedulers.get_metrics()
 
+        # At small learning rates most AdamW updates are below half a bf16 spacing
+        # (|w| / 256), so the rounded copy pushed to the generator does not change.
+        # Count the weights whose value in the push dtype changes. Costs one
+        # push-dtype copy of the local shards during the optimizer step.
+        local_params = self._local_params()
+        weights_before = [
+            param.to(self._transfer_dtype or param.dtype, copy=True)
+            for param in local_params
+        ]
+        # TODO: skip the optimizer step, or zero its update, when the global grad norm is 0 (no sample has a
+        # nonzero advantage): Adam's momentum still moves the weights on such a batch. Not done: it changes every
+        # recipe's optimizer path, and `drop_zero_std_reward_groups` already drops all-zero-advantage groups.
         grad_norm = engine.optim_step()
         self._mark_model_state_dict_ready_for_push()
         self._resume_state.value = resume_state
@@ -407,9 +420,25 @@ class Trainer(Configurable):
         )
 
         engine.save_checkpoint(last_step=last_step)
+        num_changed = sum(
+            torch.count_nonzero(param.to(before.dtype) != before)
+            for param, before in zip(local_params, weights_before, strict=True)
+        )
+        num_weights = sum(param.numel() for param in local_params)
+        # Replicated weights (e.g. TP norms) count once per rank that holds them.
+        weight_counts = dist_utils.dist_sum_tensor(
+            torch.stack([num_changed, torch.full_like(num_changed, num_weights)]),
+            engine.parallelism_context.world_mesh,
+        )
+        del weights_before
         engine.step_profiler()
         device_mem_stats = engine.device_memory_monitor.get_peak_stats()
         engine.device_memory_monitor.reset_peak_stats()
+        # The smallest over the trainer's hosts (min = -max(-x)): the controller logs rank 0's metrics only.
+        min_host_memory_available_gib = -dist_utils.dist_max(
+            torch.tensor(-host_memory_available_gib(), device=engine.device),
+            engine.parallelism_context.world_mesh,
+        )
 
         logger.debug(
             f"{os.getpid()=} Trainer optim_step done, "
@@ -420,6 +449,9 @@ class Trainer(Configurable):
             policy_version=self.policy_version,
             metrics={
                 "trainer/grad_norm/mean": float(grad_norm.item()),
+                "trainer/pushed_weights_changed_percent": float(
+                    100 * weight_counts[0] / weight_counts[1]
+                ),
                 **{f"trainer/{key}": value for key, value in lr_metrics.items()},
                 "trainer/policy_version": float(self.policy_version),
                 "trainer/tokens_per_second": performance["tokens_per_second"],
@@ -434,6 +466,7 @@ class Trainer(Configurable):
                     device_mem_stats.num_alloc_retries
                 ),
                 "trainer/memory/num_ooms": float(device_mem_stats.num_ooms),
+                "trainer/host_memory_available_gib": min_host_memory_available_gib,
                 **collect_aux_loss_metrics(engine.parallelism_context),
                 **(
                     {"trainer/mfu_percent": performance["mfu_percent"]}
@@ -442,6 +475,14 @@ class Trainer(Configurable):
                 ),
             },
         )
+
+    def _local_params(self) -> list[torch.Tensor]:
+        """This rank's shards of the model parameters, as plain tensors."""
+        return [
+            dist_utils.get_local_tensor(param)
+            for model_part in self.engine.model_parts
+            for param in model_part.parameters()
+        ]
 
     @sl.log_trace_span("push_model_state_dict")
     async def push_model_state_dict(self) -> None:

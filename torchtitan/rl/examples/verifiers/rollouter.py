@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import logging
 from dataclasses import dataclass, replace
 from typing import Any, TYPE_CHECKING
@@ -33,6 +34,7 @@ from torchtitan.rl.examples.verifiers.generation_server import (
     GROUP_ID_SAMPLING_PARAM,
     VerifiersGenerationMetadata,
 )
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.data import IterableRolloutDataLoader
 from torchtitan.rl.rollout.rollouter import (
     BaseRolloutWorker,
@@ -62,6 +64,35 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 VERIFIERS_REWARD_KEY = "verifiers_reward"
+
+# glibc's malloc controls: the rollout worker sets its mmap threshold, trims its heap and reads its
+# heap counters.
+_LIBC = ctypes.CDLL("libc.so.6")
+# `mallopt`'s parameter for the mmap threshold (glibc's malloc.h).
+_M_MMAP_THRESHOLD = -3
+
+
+class _MallInfo2(ctypes.Structure):
+    """glibc's `struct mallinfo2` (glibc 2.33+): heap counters in bytes."""
+
+    _fields_ = [
+        (name, ctypes.c_size_t)
+        for name in (
+            "arena",
+            "ordblks",
+            "smblks",
+            "hblks",
+            "hblkhd",
+            "usmblks",
+            "fsmblks",
+            "uordblks",
+            "fordblks",
+            "keepcost",
+        )
+    ]
+
+
+_LIBC.mallinfo2.restype = _MallInfo2
 
 
 class RewardFromVerifiers(RewardFn):
@@ -208,6 +239,8 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         # TODO: remove it with the env server, once the Verifiers env runs in the rollout worker.
         self._env_server_address = env_server_address
         self._generation_server: GenerationServer = config.generation_server.build()
+        # Each running group's rollout tasks, for the top-k rows its finished rollouts hold.
+        self._rollout_tasks_by_group: dict[int, list[asyncio.Task[Rollout]]] = {}
         self._verifiers_env_client: VerifiersEnvClient
         self._verifiers_train_client_config: VerifiersTrainClientConfig
 
@@ -223,6 +256,16 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         renders in the env server, so no tokenizer here. `VerifiersRollouter.setup_async`
         rejects a vision processor."""
         del tokenizer_config, vision_processor_config
+        # Each top-k array of 256 KiB or more (k = 32: a generation of 2,048+ tokens) gets its own
+        # mmap, so freeing it returns its RAM. glibc's default threshold climbs to 32 MiB after big
+        # frees, and then freed rows stay in the process.
+        mmap_threshold = 256 * 1024
+        if _LIBC.mallopt(_M_MMAP_THRESHOLD, mmap_threshold) != 1:
+            raise RuntimeError(
+                f"glibc's mallopt(M_MMAP_THRESHOLD, {mmap_threshold}) failed, so freed top-k rows "
+                "would stay in this process"
+            )
+
         if not isinstance(renderer_config, RenderersConfigAdapter):
             raise ValueError(
                 "Verifiers requires a renderer configured with from_renderers(...) "
@@ -266,30 +309,103 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         # Each group replaces this one slot. That is safe because every group's generate_fn routes the
         # same way; keep per-group state out of it.
         self._generation_server.set_generate_fn(generate_fn)
+        self._generation_server.open_group(group_id)
 
         # Run the group's rollouts in the env server, all at once.
-        async with asyncio.TaskGroup() as task_group:
-            tasks = [
-                task_group.create_task(
-                    self._run_single_rollout(
-                        release_session_fn=release_session_fn,
-                        sample=sample,
-                        sampling=(
-                            sampling
-                            if sampling.seed is None
-                            else replace(sampling, seed=sampling.seed + rollout_id)
-                        ),
-                        group_id=group_id,
-                        rollout_id=rollout_id,
+        tasks: list[asyncio.Task[Rollout]] = []
+        self._rollout_tasks_by_group[group_id] = tasks
+        try:
+            async with asyncio.TaskGroup() as task_group:
+                tasks += [
+                    task_group.create_task(
+                        self._run_single_rollout(
+                            release_session_fn=release_session_fn,
+                            sample=sample,
+                            sampling=(
+                                sampling
+                                if sampling.seed is None
+                                else replace(sampling, seed=sampling.seed + rollout_id)
+                            ),
+                            group_id=group_id,
+                            rollout_id=rollout_id,
+                        )
                     )
-                )
-                for rollout_id in range(group_size)
-            ]
+                    for rollout_id in range(group_size)
+                ]
+        finally:
+            # Every finished rollout popped its traces' sessions; drop what is left.
+            self._generation_server.close_group(group_id)
+            # Also on `cancel_group`: a cancelled group's rollouts must not stay referenced.
+            del self._rollout_tasks_by_group[group_id]
         group = await self.make_scored_group(
             rollouts=[task.result() for task in tasks], sample=sample, group_id=group_id
         )
-        group.metrics += self.flush_process_metrics(group_id)
+
+        # Generate calls the generator aborted (e.g. for a non-finite logprob), and the rollouts
+        # that had one and don't train.
+        num_aborted_calls_per_rollout = [
+            rollout.logs.get("num_aborted_calls", 0) for rollout in group.rollouts
+        ]
+        num_untrainable_with_aborted_call = sum(
+            num_aborted_calls > 0 and not rollout.status.is_trainable()
+            for rollout, num_aborted_calls in zip(
+                group.rollouts, num_aborted_calls_per_rollout, strict=True
+            )
+        )
+        group.metrics += [
+            m.Metric(
+                "rollout/aborted_generate_calls",
+                m.Sum(float(sum(num_aborted_calls_per_rollout))),
+            ),
+            m.Metric(
+                "rollout/untrainable_with_aborted_call",
+                m.Sum(float(num_untrainable_with_aborted_call)),
+            ),
+        ]
+        group.metrics += await self.flush_process_metrics(group_id)
         return group
+
+    async def flush_process_metrics(self, group_id: int) -> list[m.Metric]:
+        """Return freed heap memory to the OS, then add two metrics to the base ones (training groups
+        only, as in the base):
+
+            rollout_worker/topk_rows_gib       top-k arrays this worker holds: the generation server's,
+                                               plus those of finished rollouts whose siblings still run
+            rollout_worker/malloc_in_use_gib   heap bytes in use: heap chunks plus mmapped ones
+        """
+        # In a thread, so the GIL is free; the loop's own mallocs still wait while the trim walks the
+        # main arena (~45 ms on an 8 GiB heap).
+        await asyncio.to_thread(_LIBC.malloc_trim, 0)
+        if group_id < 0:
+            return []
+
+        topk_arrays = [
+            array
+            for metadata in self._generation_server.generation_metadata.values()
+            for arrays in metadata.topk_by_generation.values()
+            for array in arrays
+        ] + [
+            array
+            for tasks in self._rollout_tasks_by_group.values()
+            for task in tasks
+            # A task that raised fails its own group; reading it here would fail this one too.
+            if task.done() and not task.cancelled() and task.exception() is None
+            for turn in task.result().turns
+            for array in (turn.completion_topk_token_ids, turn.completion_topk_logprobs)
+            if array is not None
+        ]
+        heap = _LIBC.mallinfo2()
+        return [
+            *await super().flush_process_metrics(group_id),
+            m.Metric(
+                "rollout_worker/topk_rows_gib",
+                m.Max(sum(array.nbytes for array in topk_arrays) / 2**30),
+            ),
+            m.Metric(
+                "rollout_worker/malloc_in_use_gib",
+                m.Max((heap.uordblks + heap.hblkhd) / 2**30),
+            ),
+        ]
 
     async def _run_single_rollout(
         self,
@@ -307,6 +423,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         if not isinstance(sample, VerifiersTaskSample):
             raise TypeError("Verifiers requires a VerifiersTaskSample")
 
+        num_aborted_calls = 0
         try:
             # ======== Run the whole rollout in Verifiers ========
             # One VerifiersEnvClient.run executes a complete rollout. The harness
@@ -319,8 +436,11 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 sampling=VerifiersSamplingConfig(
                     temperature=sampling.temperature,
                     top_p=sampling.top_p,
+                    # Not a Verifiers field: passed through to the generation server, like the group id.
+                    top_k=sampling.top_k,
                     max_tokens=sampling.max_tokens,
                     seed=sampling.seed,
+                    num_topk_logprobs=sampling.num_topk_logprobs,
                     **{GROUP_ID_SAMPLING_PARAM: group_id},
                 ),
             )
@@ -328,17 +448,24 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             # ======== Release each trace's routing session ========
             # For each trace, release its routing session (Verifiers sends the trace id as X-Session-ID)
 
-            # TODO: an attempt Verifiers retried has no trace here, so its held KV waits for the
-            # group's release. The generation server could record each rollout's session ids and
-            # release those too.
+            # TODO: an attempt Verifiers retried has no trace here, so its cached KV waits for the
+            # group's release (`run_group` drops its metadata). Fix: send the rollout id as a sampling
+            # param, as the group id is, and have the generation server record each rollout's session
+            # ids. Not done: only retried attempts wait, and `release_groups` frees them at the group's end.
             generation_metadata_by_session = {
                 trace.id: self._generation_server.pop_generation_metadata(trace.id)
                 for trace in verifiers_episode.traces
             }
+            num_aborted_calls = sum(
+                self._generation_server.num_aborted_calls.pop(trace.id, 0)
+                for trace in verifiers_episode.traces
+            )
 
             async def release(session_id: str) -> None:
                 try:
-                    await release_session_fn(routing_session_id=session_id)
+                    await release_session_fn(
+                        routing_session_id=session_id, group_id=group_id
+                    )
                 except Exception:
                     # Not fatal: `max_sessions` evicts an unreleased session.
                     logger.exception("releasing routing session %s failed", session_id)
@@ -368,6 +495,14 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 group_id=group_id,
                 rollout_id=rollout_id,
             )
+
+            # The env's own metrics, e.g. a grader's `resolved`: one `verifiers/env/<name>` mean over rollouts.
+            if turns:
+                turns[-1].metrics.extend(
+                    m.Metric(f"verifiers/env/{name}", m.Mean(value))
+                    for name, value in trace.metrics.items()
+                    if value is not None
+                )
 
             # ======== Status, reward and logs ========
             status = self.rollout_status(
@@ -410,6 +545,9 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 logs={"errors": [error_entry(error)]},
             )
 
+        # From the generation server: no trace keeps a failed generate call. Set only when one was.
+        if num_aborted_calls > 0:
+            rollout.logs["num_aborted_calls"] = num_aborted_calls
         log_failed_rollout(rollout)
 
         return rollout
@@ -498,6 +636,8 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
 
         A node shared by several branches is emitted once. Every turn gets the rollout-wide
         min/max policy version from the generation server; generator metrics go on turn 0 only.
+        A turn's top-k rows come from the generation whose prompt length and completion tokens
+        match its node.
         """
         if generation_metadata is None:
             if any(any(node.mask) for node in trace.nodes):
@@ -515,6 +655,15 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         previous_token_ids: list[int] = []
 
         for branch in trace.branches:
+            # Verifiers marks a path that adds no training sample, e.g. a compaction attempt the
+            # harness rejected: skip it. Its nodes shared with other branches still train there.
+            # TODO: a reply a harness drops without a `compaction_attempt` edge (cut at the context end before a
+            #   compaction, or a rejected summary attempt) is its own trainable leaf, so it trains with the
+            #   rollout's advantage, as in Prime-RL. Skip a non-final leaf whose call ended at `length` with no
+            #   text, or have every Verifiers harness mark the replies it drops.
+            if not branch.trainable:
+                continue
+
             token_ids = branch.token_ids
             logprobs = branch.logprobs
             branch_offset = 0
@@ -527,9 +676,35 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                         mask = [False] * len(mask)
                     else:
                         trained_nodes.add(index)
+                topk_token_ids = topk_logprobs = None
+                if generation_metadata.topk_by_generation and any(mask):
+                    # The prompt this node's completion was sampled from ends at its first
+                    # sampled token.
+                    # TODO: the generation server rejects a second generation with an equal prompt
+                    # length and equal completion. Keying on the prompt tokens would allow it, but
+                    # needs a Verifiers run to check that each trace's tokens equal the request's.
+                    key = (
+                        branch_offset + list(node.mask).index(True),
+                        tuple(
+                            token_id
+                            for token_id, sampled in zip(node.token_ids, node.mask)
+                            if sampled
+                        ),
+                    )
+                    if key not in generation_metadata.topk_by_generation:
+                        raise ValueError(
+                            "Verifiers node has no generation with the same prompt length "
+                            "and completion tokens, so its top-k logprobs are unknown"
+                        )
+                    (
+                        topk_token_ids,
+                        topk_logprobs,
+                    ) = generation_metadata.topk_by_generation[key]
                 for start, end in _trainable_token_spans(mask):
                     absolute_start = branch_offset + start
                     absolute_end = branch_offset + end
+                    # Completion rows of this span: sampled tokens before `start` in the node.
+                    row = sum(node.mask[:start])
                     prompt_prefix_len, prompt_delta_token_ids = split_prompt(
                         Prompt(token_ids=token_ids[:absolute_start]),
                         previous=Prompt(token_ids=previous_token_ids),
@@ -549,6 +724,16 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                             ),
                             completion_logprobs=np.asarray(
                                 logprobs[absolute_start:absolute_end], dtype=np.float32
+                            ),
+                            completion_topk_token_ids=(
+                                None
+                                if topk_token_ids is None
+                                else topk_token_ids[row : row + end - start]
+                            ),
+                            completion_topk_logprobs=(
+                                None
+                                if topk_logprobs is None
+                                else topk_logprobs[row : row + end - start]
                             ),
                             min_policy_version=generation_metadata.min_policy_version,
                             max_policy_version=generation_metadata.max_policy_version,

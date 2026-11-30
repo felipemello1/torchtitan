@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, Mock, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -41,7 +42,11 @@ from torchtitan.rl.generator.dispatcher import (
 )
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-from torchtitan.rl.generator.types import EngineRequest, SamplingConfig
+from torchtitan.rl.generator.types import (
+    EngineRequest,
+    RequestMetricsInputs,
+    SamplingConfig,
+)
 from torchtitan.rl.generator.vllm.config import (
     MooncakeStoreKVOffloadConfig,
     SimpleCPUKVOffloadConfig,
@@ -55,7 +60,6 @@ from torchtitan.rl.generator.vllm.engine import (
     add_extra_vllm_engine_args,
     VLLMEngine,
 )
-from torchtitan.rl.generator.vllm.session_kv_holder import VLLMSessionKVHolder
 from torchtitan.rl.generator.vllm.simple_cpu_offload_connector import (
     SimpleCPUOffloadConnector,
 )
@@ -162,7 +166,7 @@ def _vllm_engine(*, reset_kv_cache_on_model_state_dict_load=False, model=None):
         reset_kv_cache_on_model_state_dict_load
     )
     engine._get_model = lambda: model
-    engine._session_kv_holder = None
+    engine._session_kv_evictor = Mock()
     engine._vision_processor = None
     engine._pixel_values_lru_cache = LRUCache(
         1 << 20, getsizeof=lambda pixel_values: pixel_values.nbytes
@@ -276,6 +280,7 @@ def test_process_finished_requests_resolves_reply_with_completion():
         assert completion.request_id == "r0"
         assert completion.token_ids == [10, 11]
         assert completion.token_logprobs == [-0.1, -0.1]
+        assert completion.topk_token_ids is None
         assert completion.finish_reason == "length"
         assert completion.min_policy_version == 7  # min = version it was admitted under
         assert completion.max_policy_version == 8  # max = live version at finish
@@ -287,6 +292,42 @@ def test_process_finished_requests_resolves_reply_with_completion():
                 "generator/inflight_requests_at_completion/max"
             ]
             == 1
+        )
+
+    asyncio.run(main())
+
+
+def test_process_finished_requests_splits_topk_logprobs():
+    async def main():
+        dispatcher = _dispatcher()
+        reply = concurrent.futures.Future()
+        reply.set_running_or_notify_cancel()
+        generation = OutstandingGeneration(reply=reply)
+        generation.min_policy_version = 7
+        dispatcher._rank0_outstanding_generations = {"r0": generation}
+        # vLLM's layout with logprobs=2: each position holds [sampled, top-1, top-2], and
+        # the sampled token repeats when it is also in the top-k.
+        logprobs = FlatLogprobs()
+        logprobs.append_fast(
+            [10, 10, 3], [-0.1, -0.1, -2.5], iter([1, 1, 2]), [None] * 3
+        )
+        logprobs.append_fast(
+            [11, 4, 11], [-0.7, -0.5, -0.7], iter([2, 1, 2]), [None] * 3
+        )
+        sample = SimpleNamespace(
+            token_ids=[10, 11], logprobs=logprobs, finish_reason="stop"
+        )
+
+        dispatcher.process_finished_requests(
+            [_finished_request(_request_output(outputs=[sample]))], policy_version=7
+        )
+
+        completion = await asyncio.wrap_future(reply)
+        assert completion.token_logprobs == [-0.1, -0.7]
+        assert completion.topk_token_ids.dtype == np.int32
+        assert completion.topk_token_ids.tolist() == [[10, 3], [4, 11]]
+        np.testing.assert_allclose(
+            completion.topk_logprobs, [[-0.1, -2.5], [-0.5, -0.7]], rtol=1e-6
         )
 
     asyncio.run(main())
@@ -337,12 +378,15 @@ def test_build_sampling_params_matches_contract():
     params = _build_sampling_params(
         SamplingConfig(
             temperature=0.3,
+            top_p=0.95,
+            top_k=20,
             max_tokens=64,
             seed=44,
             stop_token_ids=[99],
+            scored_by_trainer=False,
         )
     )
-    assert params.temperature == 0.3 and params.top_p == 1.0
+    assert params.temperature == 0.3 and params.top_p == 0.95 and params.top_k == 20
     assert params.max_tokens == 64
     assert params.n == 1
     assert params.logprobs == 0
@@ -412,22 +456,25 @@ def test_admission_preserves_priority_arrival_time_and_shared_id(coordinate_kv_o
             assert extra is None
 
 
-def test_session_kv_holder_tracks_admitted_requests_and_releases_sessions():
+def test_session_kv_evictor_tracks_admitted_requests_and_releases_sessions():
     engine = _vllm_engine()
-    holder = Mock()
-    engine._session_kv_holder = holder
+    evictor = Mock()
+    engine._session_kv_evictor = evictor
     engine._engine.add_request = Mock(return_value="r0-internal")
     engine._engine.step = lambda: []
 
-    assert engine.holds_session_kv
     engine.add_requests([_engine_request("r0", min_policy_version=6)])
     engine.step()
     engine.release_sessions(["group=3/rollout=0"], [3])
 
-    # The holder tracks vLLM's internal request id, which carries a random suffix.
-    holder.track.assert_called_once_with("r0-internal", "group=3/rollout=0", 3)
-    holder.after_step.assert_called_once_with()
-    holder.release.assert_called_once_with(["group=3/rollout=0"], [3])
+    # The evictor tracks vLLM's internal request id, which carries a random suffix.
+    evictor.track.assert_called_once_with(
+        "r0-internal", session_id="group=3/rollout=0", group_id=3
+    )
+    evictor.after_step.assert_called_once_with()
+    evictor.release.assert_called_once_with(
+        session_ids=["group=3/rollout=0"], group_ids=[3]
+    )
 
 
 def test_admission_salts_prompt_with_min_policy_version():
@@ -670,9 +717,13 @@ def test_reset_kv_cache_on_model_state_dict_load_controls_cache_reset(
     assert fake.reset_encoder_cache_calls == int(reset_kv_cache and serves_images)
 
 
-def test_sampling_config_rejects_top_p_below_one():
-    with pytest.raises(ValueError, match="top_p must be 1.0, got 0.95"):
+def test_sampling_config_filters_only_requests_the_trainer_does_not_score():
+    with pytest.raises(ValueError, match="got top_p=0.95, top_k=-1"):
         SamplingConfig(top_p=0.95)
+    with pytest.raises(ValueError, match="got top_p=1.0, top_k=20"):
+        SamplingConfig(top_k=20)
+
+    SamplingConfig(top_p=0.95, top_k=20, scored_by_trainer=False)
 
 
 # --- vLLM metric timing math (the `_prepare_generation_request_metrics` helper) ---
@@ -692,6 +743,30 @@ def test_metric_timing_math():
     assert aggregate["generator/inter_token_latency_ms/mean"] == pytest.approx(10)
 
 
+def test_cudagraph_padding_frac_weights_each_engine_step_by_its_tokens():
+    # Two engine steps: 8 real tokens padded to 12, and 4 real tokens with no padding.
+    padded = RequestMetricsInputs(
+        num_cached_tokens=None,
+        has_stats=False,
+        num_engine_unpadded_tokens=8,
+        num_engine_padded_tokens=12,
+    )
+    unpadded = RequestMetricsInputs(
+        num_cached_tokens=None,
+        has_stats=False,
+        num_engine_unpadded_tokens=4,
+        num_engine_padded_tokens=4,
+    )
+    no_step = RequestMetricsInputs(num_cached_tokens=None, has_stats=False)
+    metrics = [
+        metric
+        for inputs in (padded, unpadded, no_step)
+        for metric in _prepare_generation_request_metrics(inputs)
+    ]
+    aggregate = m.MetricsProcessor._aggregate_metrics(metrics)
+    assert aggregate["generator/cudagraph_padding_frac/mean"] == 4 / 16
+
+
 def test_decode_metrics_absent_for_single_generated_token():
     metrics = _prepare_generation_request_metrics(
         _extract_request_metrics_inputs(_request_output(num_generation_tokens=1))
@@ -700,6 +775,38 @@ def test_decode_metrics_absent_for_single_generated_token():
     assert "generator/prefill_time_ms" in keys
     assert "generator/decode_time_ms" not in keys
     assert "generator/inter_token_latency_ms" not in keys
+
+
+@pytest.mark.parametrize(
+    "num_verify_steps, num_preemptions, tokens_per_verify_step",
+    [
+        (0, 0, None),
+        # 9 tokens: the first from prefill, then 8 from 4 verify steps.
+        (4, 0, 2),
+        # 9 tokens: 3 from prefills (the first, then one after each of 2 preemptions),
+        # then 6 from 4 verify steps.
+        (4, 2, 1.5),
+    ],
+)
+def test_tokens_per_verify_step(
+    num_verify_steps, num_preemptions, tokens_per_verify_step
+):
+    metrics = _prepare_generation_request_metrics(
+        RequestMetricsInputs(
+            num_cached_tokens=None,
+            has_stats=True,
+            num_generation_tokens=9,
+            num_preemptions=num_preemptions,
+            num_verify_steps=num_verify_steps,
+        )
+    )
+    aggregate = m.MetricsProcessor._aggregate_metrics(metrics)
+    if tokens_per_verify_step is None:
+        assert "generator/tokens_per_verify_step/mean" not in aggregate
+    else:
+        assert (
+            aggregate["generator/tokens_per_verify_step/mean"] == tokens_per_verify_step
+        )
 
 
 # --- config guards (model state dict load invariants) ---
@@ -796,31 +903,6 @@ def test_batch_invariant_requires_kv_cache_reset():
         )
 
 
-def test_session_kv_holder_rejects_kv_cache_reset_on_model_state_dict_load(tmp_path):
-    with pytest.raises(
-        ValueError, match="needs reset_kv_cache_on_model_state_dict_load=False"
-    ):
-        VLLMEngine.Config(session_kv_holder=VLLMSessionKVHolder.Config()).build(
-            model=_MODEL_CONFIG,
-            parallelism=_PARALLELISM,
-            model_path="unused",
-            max_num_seqs=8,
-            precision=PrecisionConfig(),
-            gpu_memory_limit=0.9,
-            max_num_batched_tokens=None,
-            checkpointer=None,
-            dist_moe_runtime=None,
-            debug=DebugConfig(),
-            reset_kv_cache_on_model_state_dict_load=True,
-            model_state_dict_load_mode="cpu_prefetch",
-            vision_processor=None,
-            mooncake_master_address=None,
-            rank=0,
-            generator_name="generator",
-            output_dir=str(tmp_path),
-        )
-
-
 def test_qwen36_27b_perf_config():
     from torchtitan_recipes.rl.alphabet_sort import rl_grpo_qwen3_6_27b_varlen_perf
 
@@ -851,10 +933,12 @@ def _build_engine_kwargs(
     mooncake_master_address=None,
 ) -> dict:
     """Build ``config.engine`` as the generator does, with vLLM's ``EngineArgs``,
-    ``LLMEngine`` and model registration mocked; return the ``EngineArgs`` kwargs."""
+    ``LLMEngine``, model registration and the session KV evictor mocked; return the
+    ``EngineArgs`` kwargs."""
     engine_args = Mock()
     monkeypatch.setattr(vllm_engine_module, "EngineArgs", engine_args)
     monkeypatch.setattr(vllm_engine_module, "LLMEngine", Mock())
+    monkeypatch.setattr(vllm_engine_module, "VLLMSessionKVEvictor", Mock())
     monkeypatch.setattr(vllm_engine_module, "register_to_vllm", Mock())
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
     config.engine.build(
@@ -865,6 +949,7 @@ def _build_engine_kwargs(
         precision=PrecisionConfig(),
         gpu_memory_limit=config.gpu_memory_limit,
         max_num_batched_tokens=config.max_num_batched_tokens,
+        max_num_topk_logprobs=0,
         checkpointer=None,
         dist_moe_runtime=None,
         debug=config.debug,
@@ -900,15 +985,12 @@ def test_mooncake_engine_args(monkeypatch, tmp_path):
     store_config = tmp_path / "store.json"
     store_config.write_text(json.dumps({"protocol": "tcp"}))
     monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(store_config))
-    holder_build = Mock()
-    monkeypatch.setattr(VLLMSessionKVHolder.Config, "build", holder_build)
     config = Generator.Config(
         model=_MODEL_CONFIG,
         engine=VLLMEngine.Config(
             kv_offload=MooncakeStoreKVOffloadConfig(
                 cache_prefix="run-1", save_decode_cache=True
             ),
-            session_kv_holder=VLLMSessionKVHolder.Config(),
         ),
     )
     assert config.engine.uses_mooncake_store
@@ -925,11 +1007,13 @@ def test_mooncake_engine_args(monkeypatch, tmp_path):
             "protocol": "tcp",
             "master_server_address": "controller:1234",
         }
-    # Mooncake has no CPU release hints: the session holder gets no connector.
     scheduler = (
         vllm_engine_module.LLMEngine.from_engine_args.return_value.engine_core.engine_core.scheduler
     )
-    holder_build.assert_called_once_with(scheduler=scheduler, offload_connector=None)
+    # Mooncake has no CPU release hints: the evictor gets no connector.
+    vllm_engine_module.VLLMSessionKVEvictor.assert_called_once_with(
+        scheduler=scheduler, offload_connector=None
+    )
     second = _build_engine_kwargs(
         monkeypatch, tmp_path, config, generator_name="second"
     )
@@ -947,12 +1031,9 @@ def test_mooncake_engine_args(monkeypatch, tmp_path):
     }
 
 
-@pytest.mark.parametrize("hold_sessions", [False, True])
 def test_simple_cpu_offload_uses_shared_coordination_without_store_settings(
-    monkeypatch, tmp_path, hold_sessions
+    monkeypatch, tmp_path
 ):
-    holder_build = Mock()
-    monkeypatch.setattr(VLLMSessionKVHolder.Config, "build", holder_build)
     kwargs = _build_engine_kwargs(
         monkeypatch,
         tmp_path,
@@ -961,9 +1042,6 @@ def test_simple_cpu_offload_uses_shared_coordination_without_store_settings(
             parallelism=InferenceParallelismConfig(tensor_parallel_degree=2),
             engine=VLLMEngine.Config(
                 kv_offload=SimpleCPUKVOffloadConfig(cpu_bytes_per_rank=1 << 30),
-                session_kv_holder=(
-                    VLLMSessionKVHolder.Config() if hold_sessions else None
-                ),
             ),
         ),
     )
@@ -977,15 +1055,12 @@ def test_simple_cpu_offload_uses_shared_coordination_without_store_settings(
         "cpu_bytes_to_use_per_rank": 1 << 30,
         "lazy_offload": True,
     }
-    if hold_sessions:
-        scheduler = (
-            vllm_engine_module.LLMEngine.from_engine_args.return_value.engine_core.engine_core.scheduler
-        )
-        holder_build.assert_called_once_with(
-            scheduler=scheduler, offload_connector=scheduler.connector
-        )
-    else:
-        holder_build.assert_not_called()
+    scheduler = (
+        vllm_engine_module.LLMEngine.from_engine_args.return_value.engine_core.engine_core.scheduler
+    )
+    vllm_engine_module.VLLMSessionKVEvictor.assert_called_once_with(
+        scheduler=scheduler, offload_connector=scheduler.connector
+    )
 
 
 def test_mooncake_store_requires_cache_prefix():
@@ -1014,6 +1089,7 @@ def test_kv_offload_without_prefix_caching_rejected_before_engine_creation():
         ("seed", r"use Generator\.Config\.debug\.seed"),
         ("watermark", r"use VLLMEngine\.Config\.watermark"),
         ("kv_transfer_config", r"use VLLMEngine\.Config\.kv_offload"),
+        ("max_logprobs", r"use ScoreCentering\.Config\.num_topk_logprobs"),
     ],
 )
 def test_extra_engine_args_rejects_torchtitan_owned_keys(key, match):

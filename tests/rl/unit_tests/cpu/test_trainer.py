@@ -540,7 +540,9 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
                 dp_replicate=1,
                 dp_shard=1,
                 get_optional_mesh=lambda _: None,
+                world_mesh=None,
             ),
+            model_parts=[torch.nn.Linear(2, 64, bias=False)],
             num_completed_steps=4,
             ntokens_seen=12,
             has_quantization=False,
@@ -550,17 +552,36 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             save_checkpoint=MagicMock(),
             step_profiler=MagicMock(),
         )
-        engine.optim_step.side_effect = lambda: (
-            setattr(engine, "num_completed_steps", engine.num_completed_steps + 1),
-            torch.tensor(2.0),
-        )[1]
+        weight = engine.model_parts[0].weight
+        torch.nn.init.ones_(weight)
+        master = weight.detach().clone()
+        seen = {}
+
+        def optim_step() -> torch.Tensor:
+            seen["optimizer"] = weight.detach().clone()
+            engine.num_completed_steps += 1
+            with torch.no_grad():
+                # Near 1.0 the bf16 spacing is 1/128: +0.01 changes the bf16
+                # value, +1e-6 does not. Under nearest, 1 of 128 weights changes.
+                weight[0, 0] += 0.01
+                weight[0, 1] += 1e-6
+            return torch.tensor(2.0)
+
+        engine.optim_step.side_effect = optim_step
+        engine.save_checkpoint.side_effect = lambda last_step: seen.update(
+            checkpoint=weight.detach().clone()
+        )
         trainer.engine = engine
+        trainer._transfer_dtype = torch.bfloat16
         trainer._resume_state = MirroredState()
         trainer.gpu_peak_flops = 1000
         trainer._step_compute_start = 0.0
         trainer._step_num_tokens_per_dp_rank = 10
         trainer._num_flops = 2000
         trainer._push_model_state_dict_stream = MagicMock()
+        trainer._push_model_state_dict_stream.wait_stream.side_effect = (
+            lambda stream: seen.update(push=weight.detach().clone())
+        )
         compute_stream = MagicMock()
 
         with (
@@ -572,6 +593,10 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             patch(
                 "torchtitan.rl.trainer.trainer.collect_aux_loss_metrics",
                 return_value={"aux_loss/mean": 0.5},
+            ),
+            patch(
+                "torchtitan.rl.trainer.trainer.host_memory_available_gib",
+                return_value=700.0,
             ),
             patch(
                 "torchtitan.rl.trainer.trainer.compute_training_performance_metrics",
@@ -591,8 +616,18 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
         trainer._push_model_state_dict_stream.wait_stream.assert_called_once_with(
             compute_stream
         )
+        # The optimizer steps the old weights; the push and the checkpoint see the new ones.
+        new_master = master.clone()
+        new_master[0, 0] += 0.01
+        new_master[0, 1] += 1e-6
+        assert torch.equal(seen["optimizer"], master)
+        assert torch.equal(seen["checkpoint"], new_master)
+        assert torch.equal(seen["push"], new_master)
+        assert torch.equal(weight, new_master)
+        changed_percent = 100 * float((weight.bfloat16() != 1.0).float().mean())
         assert result.metrics == {
             "trainer/grad_norm/mean": 2.0,
+            "trainer/pushed_weights_changed_percent": changed_percent,
             "trainer/lr/AdamW/0": 0.25,
             "trainer/lr/AdamW/1": 0.125,
             "trainer/policy_version": 5.0,
@@ -604,6 +639,7 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             "trainer/memory/max_reserved_percent": 6.0,
             "trainer/memory/num_alloc_retries": 0.0,
             "trainer/memory/num_ooms": 0.0,
+            "trainer/host_memory_available_gib": 700.0,
             "trainer/mfu_percent": 50.0,
             "aux_loss/mean": 0.5,
         }

@@ -24,6 +24,7 @@ from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import Configurable
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.advantage import AdvantageEstimator
+from torchtitan.rl.rollout.curriculum import Curriculum
 from torchtitan.rl.rollout.data import RLDataset, RolloutDataLoader
 from torchtitan.rl.rollout.message_env import MessageEnv
 from torchtitan.rl.rollout.rubric import Rubric, RubricOutput
@@ -51,8 +52,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# How long `Rollouter.close` waits for in-flight `run_group` calls before stopping their workers anyway.
-# Drains took under 0.3 s once the generators closed; 30 s only covers a group stuck in a slow env step.
+# How long `Rollouter.close` waits for in-flight `run_group` calls before stopping their workers anyway,
+# and `Rollouter.cancel_group` for a cancelled group to end. Drains took under 0.3 s once the generators
+# closed; 30 s only covers a group stuck in a slow env step.
 _RUN_GROUP_DRAIN_TIMEOUT_S = 30.0
 
 
@@ -92,9 +94,13 @@ class Rollouter(Configurable):
     Customization:
         Rollouter supports customization at several levels:
           - Sample source: provide source configs for training and validation.
-          - Group execution, coarse: override `run_group_rollouts` for your own
+          - Task state that follows training (a difficulty level, a schedule on the
+            train step): set `curriculum`; see `Curriculum`.
+          - Group execution, coarse: override `_run_group_rollouts` for your own
             orchestration. The worker then becomes optional -- but override
             `setup_async` too, or the worker pool is still spawned unused.
+            Override `cancel_group` too: the base one stops the group on its
+            rollout worker.
           - Group execution, fine: keep the stock orchestration and point `worker`
             at a `MessageEnvRolloutWorker.Config` subclass, overriding only what you need
             (`make_env_group`, `score_group`, `run_group`). A worker whose env isn't a
@@ -123,6 +129,9 @@ class Rollouter(Configurable):
         rollouts_per_thread, rounded up: 128 / 4 -> 32, 7 / 4 -> 2, 2 / 4 -> 1. Lower it when rollouts
         block threads, e.g. 1 for one blocking call per rollout."""
 
+        curriculum: Curriculum.Config = field(default_factory=Curriculum.Config)
+        """Rewrites training samples from the train step and trained groups' results; the default changes nothing."""
+
         def __post_init__(self) -> None:
             if self.rollouts_per_thread < 1:
                 raise ValueError(
@@ -138,6 +147,10 @@ class Rollouter(Configurable):
         if not isinstance(training_dataloader, RolloutDataLoader):
             raise ValueError("training_dataloader must build a RolloutDataLoader")
         self._training_dataloader = iter(training_dataloader)
+        self._curriculum: Curriculum = config.curriculum.build()
+        self._step = 0
+        # Summaries of finished training groups by group id, until those groups are trained.
+        self._summaries: dict[int, object] = {}
 
         # The worker pool's actor handle and the actor system that spawned it.
         self._worker_actors: Any | None = None
@@ -150,8 +163,21 @@ class Rollouter(Configurable):
         return next(self._training_dataloader)
 
     def commit_training_sample_ids(self, sample_ids: Iterable[int]) -> None:
-        """Mark training samples as safe to omit from the next checkpoint."""
+        """Mark training samples as safe to omit from the next checkpoint, and hand
+        their groups' summaries to the curriculum."""
+        sample_ids = list(sample_ids)
         self._training_dataloader.commit(sample_ids)
+        # A group whose rollout raised has no summary.
+        summaries = [
+            self._summaries.pop(sample_id)
+            for sample_id in sample_ids
+            if sample_id in self._summaries
+        ]
+        self._curriculum.update(step=self._step, summaries=summaries)
+
+    def curriculum_metrics(self) -> list[m.Metric]:
+        """The curriculum's metrics after its last update, logged with the train step."""
+        return self._curriculum.metrics()
 
     def get_validation_samples(self, steps: int) -> list[object]:
         """Materialize one fresh validation pass, optionally bounded by steps."""
@@ -233,11 +259,15 @@ class Rollouter(Configurable):
                 for call in pending:
                     call.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
+
+        # TODO: also wait for the generate calls of groups that `cancel_group` stopped. Their worker no longer
+        # waits for them, so a generator router that answers after the workers stop may make the job exit 130.
         if actor_system is not None:
             await actor_system.stop_rollout_workers()
 
     async def sync_log_step(self, step: int) -> None:
-        """Propagate the controller log step to every rollout worker."""
+        """Record the step for the curriculum and propagate it to every rollout worker."""
+        self._step = step
         if self._worker_actors is not None:
             await self._worker_actors.sync_log_step.call(step)
 
@@ -253,6 +283,8 @@ class Rollouter(Configurable):
     ) -> RolloutGroup:
         """Send one prompt group to a rollout worker and return its scored group.
 
+        Training groups also go through the curriculum: `prepare` before, `summarize` after.
+
         Args:
             generate_fn: Async callable that returns a Completion given a prompt.
             release_session_fn: Async callable each rollout calls after its last turn, to
@@ -265,11 +297,39 @@ class Rollouter(Configurable):
         Returns:
             One scored `RolloutGroup`.
         """
+        # Validation groups (negative ids) skip the curriculum, so every pass plays the same settings.
+        if group_id >= 0:
+            sample = self._curriculum.prepare(sample, step=self._step)
+        group = await self._run_group_rollouts(
+            generate_fn=generate_fn,
+            release_session_fn=release_session_fn,
+            sample=sample,
+            group_id=group_id,
+            group_size=group_size,
+            sampling=sampling,
+        )
+        if group_id >= 0:
+            self._summaries[group_id] = self._curriculum.summarize(sample, group)
+        return group
+
+    async def _run_group_rollouts(
+        self,
+        *,
+        generate_fn: GenerateFn,
+        release_session_fn: ReleaseSessionFn,
+        sample: object,
+        group_id: int,
+        group_size: int,
+        sampling: SamplingConfig,
+    ) -> RolloutGroup:
+        """Run one group on a rollout worker; override for your own orchestration."""
         if self._worker_actors is None:
             raise RuntimeError("rollout worker pool is not initialized")
 
         # `choose` (see ActorSystem's call convention) sends the call to the `run_group`
-        # endpoint of one worker in the pool.
+        # endpoint of one worker in the pool, when called.
+        # Keep this send before the first await of `run_group_rollouts`: a buffer cancel that lands earlier then stops
+        # the task before the send, so `cancel_group` finds every group that was sent.
         call = asyncio.ensure_future(
             self._worker_actors.run_group.choose(
                 generate_fn=generate_fn,
@@ -285,6 +345,28 @@ class Rollouter(Configurable):
         # Shield `call` from the controller's end-of-training cancel, so `close` can still wait for it.
         return await asyncio.shield(call)
 
+    async def cancel_group(self, group_id: int) -> None:
+        """Stop a training group's `run_group` on its rollout worker; return once it ended there.
+
+            cancel the caller of `run_group_rollouts`   the worker keeps running the group (Monarch
+                                                        runs a call to the end)
+            then `cancel_group(group_id)`               the worker cancels it; this returns once it ended
+            the worker errors, or takes longer than     logged, not raised; the group may keep running
+                `_RUN_GROUP_DRAIN_TIMEOUT_S`
+
+        Every rollout worker gets the call; only the one running the group cancels it.
+        """
+        if self._worker_actors is None:
+            raise RuntimeError("rollout worker pool is not initialized")
+        try:
+            async with asyncio.timeout(_RUN_GROUP_DRAIN_TIMEOUT_S):
+                await self._worker_actors.cancel_group.call(group_id)
+        except Exception:
+            # Logged, not raised: the caller's rollout loop must keep serving groups.
+            logger.exception(
+                "cancel_group(%d) failed; the group may keep running", group_id
+            )
+
     def _on_run_group_call_done(self, call: asyncio.Future[RolloutGroup]) -> None:
         self._inflight_run_group_calls.discard(call)
         # A cancelled caller never reads the error; read it so asyncio does not log it.
@@ -292,12 +374,18 @@ class Rollouter(Configurable):
             call.exception()
 
     def state_dict(self) -> dict[str, object]:
-        """Return the checkpoint state of the training input iterator."""
-        return self._training_dataloader.state_dict()
+        """Return the checkpoint state of the training input iterator, curriculum and step."""
+        return {
+            "dataloader": self._training_dataloader.state_dict(),
+            "curriculum": self._curriculum.state_dict(),
+            "step": self._step,
+        }
 
     def load_state_dict(self, state_dict: dict[str, object]) -> None:
-        """Restore the training iterator, including uncommitted inputs."""
-        self._training_dataloader.load_state_dict(state_dict)
+        """Restore the training iterator (uncommitted inputs included), curriculum and step."""
+        self._training_dataloader.load_state_dict(state_dict["dataloader"])
+        self._curriculum.load_state_dict(state_dict["curriculum"])
+        self._step = state_dict["step"]
 
 
 def log_failed_rollout(rollout: Rollout) -> None:
@@ -392,9 +480,9 @@ class BaseRolloutWorker(Configurable, ABC):
         self._event_loop_lag = m.EventLoopLag("rollout_worker")
         self._thread_pool_lag = m.ThreadPoolLag("rollout_worker")
 
-    def flush_process_metrics(self, group_id: int) -> list[m.Metric]:
-        """Return this process's lag since the previous training group and its RAM (now and peak),
-        then reset the lag trackers.
+    async def flush_process_metrics(self, group_id: int) -> list[m.Metric]:
+        """Return this process's lag since the previous training group, its RAM (now and peak) and its
+        host's available memory, then reset the lag trackers.
 
             training group (group_id >= 0)    gets the metrics
             validation group (group_id < 0)   gets none: the controller never reads its metrics.
@@ -418,6 +506,10 @@ class BaseRolloutWorker(Configurable, ABC):
             *self._thread_pool_lag.flush(),
             m.Metric("rollout_worker/ram_gib", m.Max(kib["VmRSS"] / 2**20)),
             m.Metric("rollout_worker/peak_ram_gib", m.Max(kib["VmHWM"] / 2**20)),
+            m.Metric(
+                "rollout_worker/host_memory_available_gib",
+                m.Min(m.host_memory_available_gib()),
+            ),
         ]
 
     async def score_group(
@@ -450,7 +542,7 @@ class BaseRolloutWorker(Configurable, ABC):
         """Roll out one prompt group. A worker ends it by adding this process's metrics:
 
             group = await self.make_scored_group(...)
-            group.metrics += self.flush_process_metrics(group_id)
+            group.metrics += await self.flush_process_metrics(group_id)
             return group
 
         Args:
@@ -601,7 +693,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         group = await self.make_scored_group(
             rollouts=[task.result() for task in tasks], sample=sample, group_id=group_id
         )
-        group.metrics += self.flush_process_metrics(group_id)
+        group.metrics += await self.flush_process_metrics(group_id)
         return group
 
     async def _run_single_rollout(
@@ -677,6 +769,8 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
                         completion_logprobs=np.asarray(
                             completion.token_logprobs, dtype=np.float32
                         ),
+                        completion_topk_token_ids=completion.topk_token_ids,
+                        completion_topk_logprobs=completion.topk_logprobs,
                         completion_message=next_env_step.completion_message,
                         env_messages=next_env_step.env_messages,
                         env_rewards=next_env_step.env_rewards,
@@ -699,7 +793,9 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
             errors = [error_entry(error)]
 
         try:
-            await release_session_fn(routing_session_id=routing_session_id)
+            await release_session_fn(
+                routing_session_id=routing_session_id, group_id=group_id
+            )
         except Exception:
             # Not fatal: `max_sessions` evicts an unreleased session.
             logger.exception("releasing routing session %s failed", routing_session_id)

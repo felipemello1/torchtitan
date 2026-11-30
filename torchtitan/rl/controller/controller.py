@@ -25,14 +25,19 @@ _data_input_loop                                      _rollout_loop[N] (group wo
                         v                                                     | v
 RolloutGroupWorkBuffer
 +---------------------------------------------------------------------------------------------------------------------+
-| active slots = (target_offpolicy_steps + 1) * num_prompts_per_train_step                                                |
+| active slots = (target_offpolicy_steps + 1) * num_prompts_per_train_step, or the adaptive buffer's demand           |
 |                                                                                                                     |
 | caller            group_buffer call                                            state / active slot                  |
+| run()             load_state_dict(resume_state["group_buffer"])                adaptive: demand + slot cap restored |
 | _data_input_loop  add_work(RolloutGroupWork)                                   WAITING; slot acquired               |
 | _rollout_loop[N]  claim_next()                                                 WAITING -> CLAIMED                   |
 | _rollout_loop[N]  finalize_work(RolloutGroup)                                  CLAIMED -> FINALIZED                 |
 | _batcher_loop     RolloutGroup = take_finalized()                              FINALIZED -> taken (slot still held) |
+|                                                                                adaptive: too-old CLAIMED cancelled  |
+| _rollout_loop[N]  release_cancelled(group_id)                                  cancelled group stopped; slot freed  |
 | _batcher_loop     release_active_groups(1, "untrainable_group")                slot released                        |
+| _trainer_loop     record_step_start(trainer_policy_version)                    adaptive: demand updated             |
+| _trainer_loop     state_dict() -> optim_step(resume_state=...)                 saved in the trainer checkpoint      |
 | _trainer_loop     release_active_groups(num_prompts_per_train_step, "trained")  slots released after state dict pull |
 +---------------------------------------------------------------------------------------------------------------------+
                                                   |
@@ -103,6 +108,7 @@ from typing import Any
 import torch  # noqa: F401
 
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
+from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.components.renderer import RendererConfig
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import (
@@ -123,6 +129,7 @@ from torchtitan.rl.controller.metrics import (
     MetricsTimer,
 )
 from torchtitan.rl.controller.work_buffer import (
+    AdaptiveRolloutGroupWorkBuffer,
     RolloutGroupWork,
     RolloutGroupWorkBuffer,
 )
@@ -136,11 +143,20 @@ from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.rollout.types import Completion, GenerateFn, Prompt, ReleaseSessionFn
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.batcher import Batcher, TrainerStepBatch
+from torchtitan.rl.trainer.losses import PolicyGradientLoss
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
 from torchtitan.tools.garbage_collector import GarbageCollector
 
 logger = logging.getLogger(__name__)
+
+# How long a shutdown waits to release a cancelled group. A release takes milliseconds, so this
+# only bounds a generator that can't answer; past it, teardown goes on.
+_SHUTDOWN_RELEASE_TIMEOUT_S = 30.0
+
+
+class _AcquireGroupError(Exception):
+    """`acquire_group` failed: the rollout loop ends the run instead of dropping the group."""
 
 
 @dataclass(kw_only=True, slots=True)
@@ -168,6 +184,13 @@ class ValidationConfig:
 
     temperature: float = 1.0
     """Sampling temperature of validation rollouts."""
+
+    top_p: float = 1.0
+    """Nucleus sampling threshold; 1.0 keeps every token. The trainer never scores validation tokens,
+    so unlike training this may filter."""
+
+    top_k: int = -1
+    """Sample from the k most likely tokens only; -1: all tokens."""
 
     num_samples_per_prompt: int = 1
     """Rollouts per validation prompt. With n > 1, `validation_reward/best_of_{n}` logs the mean
@@ -200,6 +223,10 @@ class ValidationConfig:
             raise ValueError(
                 f"validation temperature must be non-negative, got {self.temperature}"
             )
+        if not 0 < self.top_p <= 1:
+            raise ValueError(f"validation top_p must be in (0, 1], got {self.top_p}")
+        if self.top_k != -1 and self.top_k < 1:
+            raise ValueError(f"validation top_k must be -1 or >= 1, got {self.top_k}")
         if self.num_samples_per_prompt < 1:
             raise ValueError(
                 "validation num_samples_per_prompt must be >= 1, got "
@@ -244,9 +271,32 @@ class AsyncLoopConfig(Configurable.Config):
     `target_offpolicy_steps + n`. A value of 1 is FIFO by batch. See
     ``torchtitan/rl/controller/WINDOWED_FIFO.md``."""
 
-    group_buffer: RolloutGroupWorkBuffer.Config = field(
-        default_factory=RolloutGroupWorkBuffer.Config
-    )
+    # TODO: when KV-room admission (pytorch/torchtitan#6008) lands, run its gate inside these loops to decide when a
+    # claimed group starts; keep this cap as the bound on the loops, vLLM's max_num_seqs and the worker pool.
+    max_concurrent_rollout_groups: int | None = None
+    """Groups that roll out at once; None: every active slot, `(S + 1) * P`. Set it when `(S + 1) * P * G`
+    rollouts would not fit in the generators' KV cache at once.
+
+        P=32, S=8, None -> all 288 groups (4,608 rollouts) roll out at the cold start
+        P=32, S=8, 64   -> 64 groups roll out; the other 224 slots hold groups that wait to
+                           start, wait for their batch, or train
+    """
+
+    # TODO: drop `AdaptiveRolloutGroupWorkBuffer.Config.target_offpolicy_steps` and pass this config's
+    # `target_offpolicy_steps` at build, so one field sets both the mean-age cap and the metric. Waits for the
+    # adaptive buffer's upstream PR.
+    group_buffer: (
+        RolloutGroupWorkBuffer.Config | AdaptiveRolloutGroupWorkBuffer.Config
+    ) = field(default_factory=RolloutGroupWorkBuffer.Config)
+    """Which buffer paces generation:
+    - `RolloutGroupWorkBuffer` (default): `(target_offpolicy_steps + 1) * P` slots, windowed by
+      `windowed_fifo_batches`.
+    - `AdaptiveRolloutGroupWorkBuffer`: slots learned from the run, under its own age knobs; it drops
+      and cancels groups past its `max_offpolicy_steps`. It rejects `windowed_fifo_batches`, and
+      `target_offpolicy_steps` here only sets `train_batch/pct_samples_over_target_age` and the
+      default `num_concurrent_rollout_groups`. Groups it drops or cancels never reach the batcher,
+      so their `rollout/*` metrics are not logged; `rollout_samples.jsonl` keeps the dropped
+      finished ones."""
     batcher: Batcher.Config = field(default_factory=Batcher.Config)
     validation: ValidationConfig = field(default_factory=ValidationConfig)
 
@@ -269,14 +319,46 @@ class AsyncLoopConfig(Configurable.Config):
                 f"windowed_fifo_batches must be None or >= 1, got {self.windowed_fifo_batches}"
             )
 
+        is_adaptive = isinstance(
+            self.group_buffer, AdaptiveRolloutGroupWorkBuffer.Config
+        )
+        if is_adaptive and self.windowed_fifo_batches is not None:
+            raise ValueError(
+                "windowed_fifo_batches applies to RolloutGroupWorkBuffer only; got "
+                f"{self.windowed_fifo_batches} with AdaptiveRolloutGroupWorkBuffer"
+            )
+
+        # At most one rollout loop per active slot, `(S + 1) * P`. The adaptive buffer's slots follow its
+        # demand, so it has no upper bound.
+        max_concurrent_bound = (
+            math.inf if is_adaptive else self.max_active_rollout_groups
+        )
+        if self.max_concurrent_rollout_groups is not None and not (
+            1 <= self.max_concurrent_rollout_groups <= max_concurrent_bound
+        ):
+            bound_text = (
+                "inf" if is_adaptive else f"(S + 1) * P = {max_concurrent_bound}"
+            )
+            raise ValueError(
+                f"max_concurrent_rollout_groups must be None or in [1, {bound_text}], "
+                f"got {self.max_concurrent_rollout_groups}"
+            )
+
     @property
     def max_active_rollout_groups(self) -> int:
         return (self.target_offpolicy_steps + 1) * self.num_prompts_per_train_step
 
     @property
+    def num_concurrent_rollout_groups(self) -> int:
+        """Groups that roll out at once: `max_concurrent_rollout_groups`, or every active slot."""
+        if self.max_concurrent_rollout_groups is None:
+            return self.max_active_rollout_groups
+        return self.max_concurrent_rollout_groups
+
+    @property
     def max_rollouts_in_flight(self) -> int:
-        """The most training rollouts in flight at once: groups in flight x group size."""
-        return self.max_active_rollout_groups * self.num_samples_per_prompt
+        """The most training rollouts that roll out at once: `num_concurrent_rollout_groups` x group size."""
+        return self.num_concurrent_rollout_groups * self.num_samples_per_prompt
 
     @property
     def window_size(self) -> int | None:
@@ -291,7 +373,10 @@ class AsyncLoopConfig(Configurable.Config):
 
         For active buffer size `B`, window size `W`, and prompts per train step
         `P`, the bound is `(B + W - 2) // P`, which is `S + windowed_fifo_batches`.
+        The adaptive buffer drops groups past its own `max_offpolicy_steps` instead.
         """
+        if isinstance(self.group_buffer, AdaptiveRolloutGroupWorkBuffer.Config):
+            return self.group_buffer.max_offpolicy_steps
         if self.window_size is None:
             return None
         return (
@@ -452,6 +537,15 @@ class Controller(Configurable):
                 raise ValueError(
                     f"num_generators must be at least 1, got {self.num_generators}"
                 )
+            if (
+                self.generator_router.admission is not None
+                and self.generator.parallelism.data_parallel_degree > 1
+            ):
+                raise ValueError(
+                    "generator_router.admission needs generator.parallelism.data_parallel_degree=1, "
+                    f"got {self.generator.parallelism.data_parallel_degree}: IntraGeneratorRouter "
+                    "spreads a group's sessions over the DP replicas without looking at their KV."
+                )
             # The loss scores rollouts under softmax(logits / temperature), which is NaN at
             # 0, and a greedy group repeats one rollout, so all its advantages are 0.
             training_temperature = self.generator.sampling.temperature
@@ -552,6 +646,13 @@ class Controller(Configurable):
             # e.g. rollout max length cannot be larger than the model max_seq_len
             # or the packing len, etc.
 
+            if self.generator.sampling.num_topk_logprobs != 0:
+                raise ValueError(
+                    "generator.sampling.num_topk_logprobs is filled by the controller from "
+                    "the policy loss's ScoreCentering.Config; leave it 0, got "
+                    f"{self.generator.sampling.num_topk_logprobs}."
+                )
+
             if self.trainer.debug.batch_invariant:
                 if torch.version.hip is not None:
                     raise ValueError(
@@ -581,15 +682,30 @@ class Controller(Configurable):
                     )
 
         @property
+        def num_topk_logprobs(self) -> int:
+            """Generator top-k logprobs per generated training token: what the policy loss's
+            score centering needs, else 0."""
+            loss = self.trainer.loss
+            if isinstance(loss, ChunkedLossWrapper.Config):
+                loss = loss.loss_fn
+            if (
+                isinstance(loss, PolicyGradientLoss.Config)
+                and loss.score_centering is not None
+            ):
+                return loss.score_centering.num_topk_logprobs
+            return 0
+
+        @property
         def max_num_seqs_per_generator_dp_rank(self) -> int:
-            """2x each generator DP rank's even share of the training rollouts in flight,
-            rounded up to a power of two, clamped to [token budget / 64, token budget]. The token
-            budget is ``generator.max_num_batched_tokens``, or 2048 when unset.
+            """2x each generator DP rank's even share of the concurrent training rollouts
+            (`num_concurrent_rollout_groups` x G), rounded up to a power of two, clamped to
+            [token budget / 64, token budget]. The token budget is ``generator.max_num_batched_tokens``,
+            or 2048 when unset.
 
             Example (token budget unset):
-                1536 rollouts in flight, 8 generator DP ranks -> 2 x 192 = 384 -> 512
-                64 rollouts in flight, 3 generator DP ranks   -> 2 x 22 = 44   -> 64
-                16 rollouts in flight, 2 generator DP ranks   -> 2 x 8 = 16    -> 32
+                1536 concurrent rollouts, 8 generator DP ranks -> 2 x 192 = 384 -> 512
+                64 concurrent rollouts, 3 generator DP ranks   -> 2 x 22 = 44   -> 64
+                16 concurrent rollouts, 2 generator DP ranks   -> 2 x 8 = 16    -> 32
             """
             # TODO: add a generator.max_num_seqs override when a recipe needs a smaller value.
             num_generator_dp_ranks = (
@@ -617,6 +733,8 @@ class Controller(Configurable):
         self.actor_system: ActorSystem | None = None
         self.trainer: TrainerHandle | None = None
         self.generator_router: InterGeneratorRouter | None = None
+        # Each generator's rank-0 handle, indexed by `InterGeneratorRouter.reserve`'s reply.
+        self._rank0_generators: list[Any] = []
         # The batcher's single-actor handle.
         self.batcher: Any | None = None
         # Resume step (0 = fresh); set in setup_async from the loaded checkpoint.
@@ -635,13 +753,14 @@ class Controller(Configurable):
             tokenizer=self.tokenizer, vision_processor=vision_processor
         )
 
-        # Carry the base seed and renderer stop tokens on the sampling config so
-        # the generator reads them off each request; the rollouter offsets the
+        # Carry the base seed, renderer stop tokens and the loss's top-k on the sampling
+        # config so the generator reads them off each request; the rollouter offsets the
         # seed per sample. Avoids the generator depending on request_id format.
         self._sampling = replace(
             config.generator.sampling,
             seed=config.generator.debug.seed,
             stop_token_ids=list(self.renderer.get_stop_token_ids()),
+            num_topk_logprobs=config.num_topk_logprobs,
         )
         self._rollouter: Rollouter = config.rollouter.build(
             max_rollouts_in_flight=config.async_loop.max_rollouts_in_flight
@@ -726,10 +845,11 @@ class Controller(Configurable):
         routing on `routing_session_id` (a sample's turns reuse one generator's prefix KV), and call it
         directly."""
         # TODO: make this a pluggable config (a GenerateFn factory) so non-router generate backends can be swapped in.
-        # Bind the router handle to a local so the closure captures it instead of
+        # Bind the handles to locals so the closure captures them instead of
         # `self`. A GenerateFn may be shipped to another process, where an actor
         # handle serializes cheaply and the whole controller does not.
         generator_router = self.generator_router
+        rank0_generators = self._rank0_generators
 
         @sl.log_trace_span("generate")
         async def generate(
@@ -741,21 +861,43 @@ class Controller(Configurable):
             sampling_config: SamplingConfig | None = None,
         ) -> Completion | None:
             # TODO: a cancelled caller releases while the generator still runs its call,
-            #   and a caller that dies never releases. Moot today: nothing cancels a
-            #   generate call, and a dead rollout worker fails the run.
-            generator = await generator_router.reserve.call_one(
-                request_id, routing_session_id=routing_session_id
-            )
+            #   and a caller that dies never releases. Only `Rollouter.cancel_group` (the
+            #   adaptive buffer's too-old groups) cancels a generate call; a dead rollout
+            #   worker fails the run.
+            reserve_start = time.perf_counter()
             try:
-                return await generator.generate.call_one(
+                generator_index = await generator_router.reserve.call_one(
+                    request_id,
+                    routing_session_id=routing_session_id,
+                    group_id=group_id,
+                    num_prompt_tokens=len(prompt.token_ids),
+                )
+            except asyncio.CancelledError:
+                # Admission may still hold the call parked, or its reservation after a resume.
+                generator_router.cancel_reserve.broadcast(request_id)
+                raise
+            # How long admission held the call while its session was paused, plus the round trip.
+            reserve_wait_ms = (time.perf_counter() - reserve_start) * 1000
+            completion = None
+            try:
+                completion = await rank0_generators[generator_index].generate.call_one(
                     prompt,
                     request_id=request_id,
                     group_id=group_id,
                     routing_session_id=routing_session_id,
                     sampling_config=sampling_config,
                 )
+                completion.metrics.append(
+                    m.Metric("generator/reserve_wait_ms", m.Mean(reserve_wait_ms))
+                )
+                return completion
             finally:
-                generator_router.release_reservation.broadcast(request_id)
+                generator_router.release_reservation.broadcast(
+                    request_id,
+                    num_reply_tokens=0
+                    if completion is None
+                    else len(completion.token_ids),
+                )
 
         return generate
 
@@ -763,9 +905,9 @@ class Controller(Configurable):
         """Build the rollouter's `ReleaseSessionFn`: tell the generator router a rollout ended."""
         generator_router = self.generator_router
 
-        async def release_session(*, routing_session_id: str) -> None:
+        async def release_session(*, routing_session_id: str, group_id: int) -> None:
             await generator_router.release_session.call_one(
-                routing_session_id=routing_session_id
+                routing_session_id=routing_session_id, group_id=group_id
             )
 
         return release_session
@@ -816,6 +958,7 @@ class Controller(Configurable):
                 trainer_parallelism=config.trainer.parallelism,
                 generator_parallelism=config.generator.parallelism,
                 num_generators=config.num_generators,
+                generator_env=config.generator.engine.process_env,
             )
             self.trainer = await actor_system.spawn_trainer(
                 config.trainer,
@@ -832,9 +975,13 @@ class Controller(Configurable):
                 precision=config.precision,
                 model_path=config.hf_assets_path,
                 max_num_seqs=max_num_seqs,
+                max_num_topk_logprobs=config.num_topk_logprobs,
                 output_dir=config.dump_folder,
                 vision_processor=config.vision_processor,
                 mooncake_master_address=mooncake_master_address,
+            )
+            self._rank0_generators = (
+                await self.generator_router.rank0_generators.call_one()
             )
             self.batcher = await actor_system.spawn_batcher(
                 async_loop.batcher,
@@ -851,6 +998,7 @@ class Controller(Configurable):
                 ),
                 pad_id=self.tokenizer.eos_id,
                 temperature=self._sampling.temperature,
+                num_topk_logprobs=config.num_topk_logprobs,
                 output_dir=config.dump_folder,
                 enable_structured_logging=config.trainer.debug.enable_structured_logging,
                 vision_processor=config.vision_processor,
@@ -875,13 +1023,21 @@ class Controller(Configurable):
                 await actor_system.initialize_torchstore()
 
         # Resume: __init__ ran CheckpointManager.load(); read back the restored
-        # policy version and rollouter state.
+        # policy version and the controller's resume state (rollouter and group buffer).
         self.start_step, resume_state = await asyncio.gather(
             self.trainer.rank0.get_policy_version.call_one(),
             self.trainer.rank0.get_resume_state.call_one(),
         )
+        # run() restores the group buffer from this, once it builds the buffer
+        self._restored_buffer_state: dict[str, object] | None = None
         if resume_state is not None:
+            if "group_buffer" not in resume_state:
+                raise ValueError(
+                    "The checkpoint's resume state has no 'group_buffer' key, so the group buffer cannot resume; "
+                    f"its keys: {sorted(resume_state)}"
+                )
             self._rollouter.load_state_dict(resume_state)
+            self._restored_buffer_state = resume_state["group_buffer"]
             logger.info("Restored RL dataloader state")
             # TODO: Replay cached finished rollouts instead of regenerating all
             # pending prompts after resume.
@@ -928,22 +1084,34 @@ class Controller(Configurable):
         release_session_fn = self._make_release_session_fn()
         # Each id is used once, so validations that run at the same time never share one.
         group_ids = [next(self._validation_group_ids) for _ in samples]
+
+        async def run_group(group_id: int, sample: object) -> RolloutGroup:
+            # With admission, wait for KV room; validation groups go before training groups.
+            await self.generator_router.acquire_group.call_one(
+                group_id, num_sessions=num_samples_per_prompt, validation=True
+            )
+            return await self._rollouter.run_group_rollouts(
+                generate_fn=generate,
+                release_session_fn=release_session_fn,
+                sample=sample,
+                group_id=group_id,
+                group_size=num_samples_per_prompt,
+                sampling=sampling,
+            )
+
         # TODO(naming): reserve "sample" for TrainingSample; rename the rollouter's raw-prompt "sample" -> "prompt"/"data_input".
-        group_results = await asyncio.gather(
-            *(
-                self._rollouter.run_group_rollouts(
-                    generate_fn=generate,
-                    release_session_fn=release_session_fn,
-                    sample=sample,
-                    group_id=group_id,
-                    group_size=num_samples_per_prompt,
-                    sampling=sampling,
-                )
-                for group_id, sample in zip(group_ids, samples, strict=True)
-            ),
-            return_exceptions=True,
-        )
-        # Drop the generators' pinned cache salts and held KV for these groups.
+        try:
+            group_results = await asyncio.gather(
+                *(
+                    run_group(group_id, sample)
+                    for group_id, sample in zip(group_ids, samples, strict=True)
+                ),
+                return_exceptions=True,
+            )
+        except asyncio.CancelledError:
+            await self._release_groups_at_shutdown(group_ids)
+            raise
+        # Drop the generators' pinned cache salts and cached KV for these groups.
         await self.generator_router.release_groups.call_one(group_ids)
 
         # Keep the groups that succeeded; log + count the ones that raised.
@@ -1016,7 +1184,15 @@ class Controller(Configurable):
         # in a rollouter's own limit. Do it when validation moves out of the controller.
         # Off the event loop: training runs meanwhile, and building the dataset can take seconds.
         samples = await asyncio.to_thread(self._rollouter.get_validation_samples, steps)
-        sampling = replace(self._sampling, temperature=validation.temperature)
+        # Validation rollouts are never trained, so skip the top-k transport.
+        sampling = replace(
+            self._sampling,
+            temperature=validation.temperature,
+            top_p=validation.top_p,
+            top_k=validation.top_k,
+            scored_by_trainer=False,
+            num_topk_logprobs=0,
+        )
 
         rollout_groups, validation_metrics = await self._collect_validation_rollouts(
             samples=samples,
@@ -1067,20 +1243,34 @@ class Controller(Configurable):
         # Trainer policy version, seeded from the resumed step; advances at each optimizer step.
         self._trainer_policy_version = self.start_step
 
-        # Depth (S + 1) * P targets the mean policy age; the window caps the max age.
-        max_active_rollout_groups = async_loop.max_active_rollout_groups
-        window_size = async_loop.window_size
-        logger.info(
-            f"max_active_rollout_groups={max_active_rollout_groups}, "
-            f"target_offpolicy_steps={async_loop.target_offpolicy_steps}, "
-            f"windowed_fifo_batches={async_loop.windowed_fifo_batches}, "
-            f"max_offpolicy_steps={async_loop.max_offpolicy_steps}"
-        )
-
-        self._group_buffer = async_loop.group_buffer.build(
-            max_active_rollout_groups=max_active_rollout_groups,
-            window_size=window_size,
-        )
+        if isinstance(async_loop.group_buffer, AdaptiveRolloutGroupWorkBuffer.Config):
+            logger.info(
+                f"Adaptive rollout buffer: {async_loop.group_buffer}, "
+                f"num_concurrent_rollout_groups={async_loop.num_concurrent_rollout_groups}"
+            )
+            self._group_buffer = async_loop.group_buffer.build(
+                num_prompts_per_train_step=async_loop.num_prompts_per_train_step,
+                generation_capacity=async_loop.num_concurrent_rollout_groups,
+                policy_version=self.start_step,
+            )
+        else:
+            # Depth (S + 1) * P targets the mean policy age; the window caps the max age.
+            max_active_rollout_groups = async_loop.max_active_rollout_groups
+            window_size = async_loop.window_size
+            logger.info(
+                f"max_active_rollout_groups={max_active_rollout_groups}, "
+                f"num_concurrent_rollout_groups={async_loop.num_concurrent_rollout_groups}, "
+                f"target_offpolicy_steps={async_loop.target_offpolicy_steps}, "
+                f"windowed_fifo_batches={async_loop.windowed_fifo_batches}, "
+                f"max_offpolicy_steps={async_loop.max_offpolicy_steps}"
+            )
+            self._group_buffer = async_loop.group_buffer.build(
+                max_active_rollout_groups=max_active_rollout_groups,
+                window_size=window_size,
+            )
+        # Before the data input loop starts, so a resumed demand caps the first admissions.
+        if self._restored_buffer_state is not None:
+            self._group_buffer.load_state_dict(self._restored_buffer_state)
 
         # training_batch_queue
         training_batch_queue: asyncio.Queue[
@@ -1091,8 +1281,9 @@ class Controller(Configurable):
         generate_fn = self._make_generate_fn()
         release_session_fn = self._make_release_session_fn()
 
-        # One rollout loop per group that can be in flight at once (`max_active_rollout_groups`).
+        # One rollout loop per group that may roll out at once (`num_concurrent_rollout_groups`).
         # A loop is an asyncio task: it rolls out one group at a time, on the worker the rollouter picks.
+        # Groups past that wait in their active slot until a loop claims them.
         # TODO: support warm start
         rollout_tasks = [
             asyncio.create_task(
@@ -1103,7 +1294,7 @@ class Controller(Configurable):
                 ),
                 name=f"rollout_loop_{loop_index}",
             )
-            for loop_index in range(max_active_rollout_groups)
+            for loop_index in range(async_loop.num_concurrent_rollout_groups)
         ]
 
         # data_input_loop
@@ -1140,8 +1331,9 @@ class Controller(Configurable):
             generator_task,
         ]
         try:
-            # TODO: on resume, restart the validation that was still running when the previous run
-            # stopped. The checkpoint doesn't record it, so it is lost unless the start step is due.
+            # TODO: on resume, restart the validation still running when the run stopped. The checkpoint doesn't
+            # record it, so it is lost unless the resume step is due, e.g. a requeue mid-validation with checkpoints
+            # every 2 steps. Save the last validation step that ended in the resume state; validate a missed one.
             self._maybe_start_validation(step=self.start_step)
             done, _ = await asyncio.wait(
                 [trainer_task, *background_tasks], return_when=asyncio.FIRST_COMPLETED
@@ -1162,10 +1354,9 @@ class Controller(Configurable):
             # Then cancel covers anything blocked on the queue (which close does not wake); gather awaits all.
             # Cancel the validations too: `_validation_tasks` holds every validation not logged yet. On a
             # healthy end, a validation that already ended keeps its result for the call after training. A
-            # cancelled validation is never logged, and its groups stay pinned in the generators. Its rollouts
-            # keep running until close() if the rollouter shields them (the base Rollouter does).
-            # TODO: abort a cancelled validation's rollouts and release its groups. The generators have no abort
-            # path yet.
+            # cancelled validation is never logged, but it releases its groups. Its rollouts keep running
+            # until close() if the rollouter shields them (the base Rollouter does).
+            # TODO: abort a cancelled validation's rollouts. The generators have no abort path yet.
             await self._group_buffer.close()
             # TODO: cancelling stops only the controller's waits. The remote pull can still run
             # while close() tears down the actors.
@@ -1186,6 +1377,22 @@ class Controller(Configurable):
             self._event_loop_lag.close()
 
         await self._maybe_validate_after_training(step=num_training_steps)
+
+    async def _release_groups_at_shutdown(self, group_ids: list[int]) -> None:
+        """Release groups a shutdown cancelled, so the validation after training gets their KV
+        room. Waits at most `_SHUTDOWN_RELEASE_TIMEOUT_S`, and logs a failure instead of raising
+        it, so teardown goes on."""
+        try:
+            await asyncio.wait_for(
+                self.generator_router.release_groups.call_one(group_ids),
+                timeout=_SHUTDOWN_RELEASE_TIMEOUT_S,
+            )
+        except Exception as error:
+            # A timeout, or a dead router or generator. One line, no traceback: every rollout
+            # loop may log here, and tracebacks would bury the run's own error.
+            logger.warning(
+                f"releasing rollout groups {group_ids} at shutdown failed: {error!r}"
+            )
 
     async def _generator_loop(self) -> None:
         """Wait until every generator's engine loop exits; raise as soon as one crashes."""
@@ -1283,6 +1490,7 @@ class Controller(Configurable):
         release_session_fn: ReleaseSessionFn,
     ) -> None:
         """Generate + score one group at a time; a failed group becomes an empty group + a failure metric.
+        A group the buffer cancels (too old to train) is stopped on its rollout worker, and its slot freed.
 
         Staleness is bounded by the buffer's active-slot budget. Raw rollouts are recorded before any drop,
         so dropped groups stay inspectable on disk.
@@ -1294,21 +1502,53 @@ class Controller(Configurable):
             waits for:    nothing (admits its own claimed slot)
             unblocked by: n/a
         """
+
+        async def acquire_and_run_group(work: RolloutGroupWork) -> RolloutGroup:
+            # With admission, wait for KV room before the group's envs start. Inside the group's task, so
+            # the buffer's cancel also stops a waiting group.
+            acquire_start = time.perf_counter()
+            with sl.log_trace_span("acquire_group"):
+                try:
+                    await self.generator_router.acquire_group.call_one(
+                        work.group_id,
+                        num_sessions=self.config.async_loop.num_samples_per_prompt,
+                        validation=False,
+                    )
+                except Exception as error:
+                    raise _AcquireGroupError(
+                        f"acquire_group failed for group {work.group_id}"
+                    ) from error
+            admission_wait_s = time.perf_counter() - acquire_start
+
+            group = await self._rollouter.run_group_rollouts(
+                generate_fn=generate_fn,
+                release_session_fn=release_session_fn,
+                sample=work.sample,
+                group_id=work.group_id,
+                group_size=self.config.async_loop.num_samples_per_prompt,
+                sampling=self._sampling,
+            )
+            group.metrics.append(
+                m.Metric("rollout/admission_wait_s", m.Mean(admission_wait_s))
+            )
+            return group
+
         while True:
             work = await group_buffer.claim_next()
             if work is None:  # group_buffer closed/shutdown signal
                 logger.info("Buffer closed; rollout loop stopping")
                 return
+
+            # A task of its own, so the buffer can cancel this group (too old to ever train) without
+            # cancelling this loop.
+            generation_task = asyncio.create_task(
+                acquire_and_run_group(work), name=f"rollout_group_{work.group_id}"
+            )
+            group_buffer.track_generation(work, generation_task)
+            group: RolloutGroup | None = None
             try:
                 with sl.log_trace_span("rollout_group"):
-                    group = await self._rollouter.run_group_rollouts(
-                        generate_fn=generate_fn,
-                        release_session_fn=release_session_fn,
-                        sample=work.sample,
-                        group_id=work.group_id,
-                        group_size=self.config.async_loop.num_samples_per_prompt,
-                        sampling=self._sampling,
-                    )
+                    group = await generation_task
                 group.metrics += compute_rollout_metrics(
                     prefix="rollout", rollouts=group.rollouts
                 )
@@ -1318,6 +1558,30 @@ class Controller(Configurable):
                     is_validation=False,
                     rollout_groups=[group],
                 )
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    # Shutdown cancelled this loop: stop waiting for the group too, release it, then exit.
+                    generation_task.cancel()
+                    await asyncio.wait([generation_task])
+                    await self._release_groups_at_shutdown([work.group_id])
+                    raise
+                if not work.cancelled:
+                    # Not the buffer's cancel: propagate it.
+                    raise
+                # The buffer cancelled the group: it became too old to train while generating. That only
+                # stopped the wait here, so stop its rollouts on the rollout worker too.
+                logger.info(
+                    f"rollout group {work.group_id} cancelled: past max_offpolicy_steps"
+                )
+                # TODO: a generate call already on a generator still finishes there, after the
+                # `release_groups` below, and its session can hold KV again until eviction. Release the
+                # group again once its calls end, or abort them (generators have no abort path yet).
+                # TODO: a cancelled group has no summary, so the curriculum keeps drawing a task that always
+                # runs past max_offpolicy_steps. Report the cancel to the curriculum (needs a Curriculum hook).
+                await self._rollouter.cancel_group(work.group_id)
+            except _AcquireGroupError:
+                # Ends the run: no group could start.
+                raise
             except Exception:
                 logger.exception(f"rollout group {work.group_id} failed; dropping")
                 group = RolloutGroup(
@@ -1325,12 +1589,15 @@ class Controller(Configurable):
                     rollouts=[],
                     metrics=[m.Metric("rollout/group_failures", m.Sum(1.0))],
                 )
-            # The group makes no more generation calls, so its cache salts can go.
+            # The group makes no more generation calls: drop its cache salts and release its cached KV.
             await self.generator_router.release_groups.call_one([work.group_id])
-            await group_buffer.finalize_work(group)
+            if group is None:
+                await group_buffer.release_cancelled(work.group_id)
+            else:
+                await group_buffer.finalize_work(group)
 
             # Drop both refs (work.rollout_group is the group too): held groups made every full GC slow.
-            del group, work
+            del group, work, generation_task
 
     async def _batcher_loop(
         self,
@@ -1349,8 +1616,12 @@ class Controller(Configurable):
             waits for:    a free training_batch_queue slot (maxsize=1)
             unblocked by: _trainer_loop training_batch_queue.get()
         """
+        # Policy version that will train the batch being assembled: batches train in order, one per version.
+        consuming_policy_version = self.start_step
         while True:
-            rollout_group = await self._group_buffer.take_finalized()
+            rollout_group = await self._group_buffer.take_finalized(
+                consuming_policy_version=consuming_policy_version
+            )
             if rollout_group is None:  # closed and drained
                 logger.info("Buffer drained; batcher loop stopping")
                 break
@@ -1367,6 +1638,7 @@ class Controller(Configurable):
                 )
             if maybe_training_batch is not None:
                 await training_batch_queue.put(maybe_training_batch)
+                consuming_policy_version += 1
         await training_batch_queue.put(None)
         # TODO(async-rl): if finite datasets are supported, drain a final partial batch here.
 
@@ -1418,6 +1690,10 @@ class Controller(Configurable):
                 sl.log_trace_span("train_step"),
                 step_timer.record("timing/step/total"),
             ):
+                # The adaptive buffer sizes its demand from what is ready at this moment.
+                await self._group_buffer.record_step_start(
+                    trainer_policy_version=self._trainer_policy_version
+                )
                 # Waits for a TrainerStepBatch to be ready (or None on shutdown).
                 with (
                     sl.log_trace_span("wait_for_training_batch"),
@@ -1493,11 +1769,21 @@ class Controller(Configurable):
                     # doing it earlier could lose prompts if the process exits
                     # before the corresponding optimizer step is durable. The
                     # batcher includes every consumed group ID here, including
-                    # metric-only zero-std groups excluded from model inputs.
-                    self._rollouter.commit_training_sample_ids(packed.group_ids)
+                    # metric-only zero-std groups excluded from model inputs, plus
+                    # the groups the buffer dropped as too old.
+                    # Dropped groups first: they are older, so a curriculum that keeps each task's last
+                    # result keeps the trained one.
+                    self._rollouter.commit_training_sample_ids(
+                        [*self._group_buffer.pop_dropped_group_ids(), *packed.group_ids]
+                    )
+                    # One dict: the rollouter's keys and "group_buffer", the buffer's state as of this step's start,
+                    # which is what the next step start reads.
                     optimizer_result = self._get_rank_0_value(
                         await self.trainer.all_ranks.optim_step.call(
-                            resume_state=self._rollouter.state_dict(),
+                            resume_state={
+                                **self._rollouter.state_dict(),
+                                "group_buffer": self._group_buffer.state_dict(),
+                            },
                             last_step=(step == num_training_steps),
                         )
                     )
@@ -1540,6 +1826,11 @@ class Controller(Configurable):
             # TODO(metrics): See if metrics are being computed at the right place. E.g. should we put all
             # rollout related metrics here, or move all of them to the rollouter.
             time_metrics = step_timer.flush()
+            admission_metrics = (
+                await self.generator_router.admission_metrics.call_one()
+                if self.config.generator_router.admission is not None
+                else []
+            )
             with sl.log_trace_span("metrics_log"):
                 self.metrics_processor.log(
                     step=step,
@@ -1555,6 +1846,8 @@ class Controller(Configurable):
                             for key, value in optimizer_result.metrics.items()
                         ],
                         *self._group_buffer.metrics(),
+                        *admission_metrics,
+                        *self._rollouter.curriculum_metrics(),
                         *time_metrics,
                         # The event loop's longest delay, and how many ms late it ran per second
                         *self._event_loop_lag.flush(),

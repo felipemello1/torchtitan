@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
 
+import numpy as np
 import pytest
 
 pytest.importorskip("verifiers")
@@ -38,7 +39,14 @@ from torchtitan.rl.examples.verifiers.rollouter import (
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.rollouter import log_failed_rollout
-from torchtitan.rl.rollout.types import Completion, Rollout, RolloutStatus
+from torchtitan.rl.rollout.types import (
+    Completion,
+    Rollout,
+    RolloutGroup,
+    RolloutStatus,
+    RolloutTurn,
+    RolloutTurnID,
+)
 from verifiers.v1.trace import Error as VerifiersError
 
 
@@ -231,8 +239,9 @@ def test_verifiers_worker_sends_muse_glimmer_renderer_config(monkeypatch) -> Non
     worker._config = SimpleNamespace(connection_timeout_sec=5.0, renderer_multiplex=8)
     worker._env_server_address = "tcp://127.0.0.1:1"
     worker._generation_server = SimpleNamespace(
-        start=AsyncMock(), base_url="http://127.0.0.1:2/v1"
+        start=AsyncMock(), base_url="http://127.0.0.1:2/v1", generation_metadata={}
     )
+    worker._rollout_tasks_by_group = {}
     renderers_config = CustomRendererConfig(
         import_path="torchtitan.models.muse_glimmer.renderer.MuseGlimmerRenderer",
         reasoning_strength="low",
@@ -248,7 +257,7 @@ def test_verifiers_worker_sends_muse_glimmer_renderer_config(monkeypatch) -> Non
     )
 
     # Raises AttributeError if setup didn't start the metrics.
-    worker.flush_process_metrics(group_id=0)
+    asyncio.run(worker.flush_process_metrics(group_id=0))
 
     sent = worker._verifiers_train_client_config
     # The worker's agents call its own generation server.
@@ -342,6 +351,7 @@ def test_verifiers_trace_preserves_generation_metadata() -> None:
                 nodes=[node],
                 token_ids=[10, 11, 12, 13],
                 logprobs=[0.0, 0.0, -0.2, -0.3],
+                trainable=True,
             )
         ],
     )
@@ -391,6 +401,7 @@ def test_verifiers_multiturn_trace_matches_titanrl_rollout_structure() -> None:
                 nodes=[first_node, second_node],
                 token_ids=[10, 11, 12, 13],
                 logprobs=[0.0, -0.1, 0.0, -0.2],
+                trainable=True,
             )
         ],
     )
@@ -419,6 +430,78 @@ def test_verifiers_multiturn_trace_matches_titanrl_rollout_structure() -> None:
     ]
 
 
+def _two_turn_trace():
+    from verifiers.v1.types import AssistantMessage as VerifiersAssistantMessage
+
+    first_node = SimpleNamespace(
+        token_ids=[10, 11],
+        mask=[False, True],
+        sampled=True,
+        message=VerifiersAssistantMessage(content="first"),
+    )
+    second_node = SimpleNamespace(
+        token_ids=[12, 13, 14],
+        mask=[False, True, True],
+        sampled=True,
+        message=VerifiersAssistantMessage(content="second"),
+    )
+    return SimpleNamespace(
+        nodes=[first_node, second_node],
+        branches=[
+            SimpleNamespace(
+                nodes=[first_node, second_node],
+                token_ids=[10, 11, 12, 13, 14],
+                logprobs=[0.0, -0.1, 0.0, -0.2, -0.3],
+                trainable=True,
+            )
+        ],
+    )
+
+
+def _metadata_with_topk(topk_by_generation) -> VerifiersGenerationMetadata:
+    return VerifiersGenerationMetadata(
+        min_policy_version=3,
+        max_policy_version=4,
+        metrics=[],
+        topk_by_generation=topk_by_generation,
+    )
+
+
+def test_verifiers_trace_attaches_each_generations_topk_rows() -> None:
+    # Generations are keyed by (prompt length, completion tokens): prompts [10] and
+    # [10, 11, 12] sampled completions [11] and [13, 14].
+    second_logprobs = np.array([[-0.2, -1.5], [-0.3, -1.2]], dtype=np.float32)
+    topk_by_generation = {
+        (1, (11,)): (np.array([[11, 7]]), np.array([[-0.1, -2.0]])),
+        (3, (13, 14)): (np.array([[13, 8], [14, 9]]), second_logprobs),
+    }
+    turns = VerifiersRolloutWorker.trace_to_rollout_turns(
+        trace=_two_turn_trace(),
+        generation_metadata=_metadata_with_topk(topk_by_generation),
+        group_id=5,
+        rollout_id=2,
+    )
+
+    assert [turn.completion_token_ids.tolist() for turn in turns] == [[11], [13, 14]]
+    assert [turn.completion_topk_token_ids.tolist() for turn in turns] == [
+        [[11, 7]],
+        [[13, 8], [14, 9]],
+    ]
+    np.testing.assert_array_equal(turns[1].completion_topk_logprobs, second_logprobs)
+
+
+def test_verifiers_trace_rejects_a_node_without_its_topk_rows() -> None:
+    # Top-k was requested, but no generation produced the second node's tokens.
+    topk_by_generation = {(1, (11,)): (np.array([[11, 7]]), np.array([[-0.1, -2.0]]))}
+    with pytest.raises(ValueError, match="top-k logprobs are unknown"):
+        VerifiersRolloutWorker.trace_to_rollout_turns(
+            trace=_two_turn_trace(),
+            generation_metadata=_metadata_with_topk(topk_by_generation),
+            group_id=5,
+            rollout_id=2,
+        )
+
+
 def test_verifiers_second_branch_stores_its_prompt_as_a_delta_on_the_first() -> None:
     from verifiers.v1.types import AssistantMessage as VerifiersAssistantMessage
 
@@ -438,11 +521,13 @@ def test_verifiers_second_branch_stores_its_prompt_as_a_delta_on_the_first() -> 
                 nodes=[shared, first_leaf],
                 token_ids=[10, 11, 12, 13],
                 logprobs=[0.0, -0.1, 0.0, -0.2],
+                trainable=True,
             ),
             SimpleNamespace(
                 nodes=[shared, second_leaf],
                 token_ids=[10, 11, 14, 15],
                 logprobs=[0.0, -0.1, 0.0, -0.3],
+                trainable=True,
             ),
         ],
     )
@@ -462,6 +547,48 @@ def test_verifiers_second_branch_stores_its_prompt_as_a_delta_on_the_first() -> 
     ]
     assert stored == [(0, [10]), (2, [12]), (2, [14])]
     assert [turn.completion_token_ids.tolist() for turn in turns] == [[11], [13], [15]]
+
+
+def test_verifiers_trace_skips_a_branch_verifiers_marks_untrainable() -> None:
+    """A compaction attempt the harness rejected is a branch with trainable=False: no turn."""
+    from verifiers.v1.types import AssistantMessage as VerifiersAssistantMessage
+
+    def node(token_ids: list[int], content: str) -> SimpleNamespace:
+        message = VerifiersAssistantMessage(content=content)
+        return SimpleNamespace(
+            token_ids=token_ids, mask=[False, True], sampled=True, message=message
+        )
+
+    shared = node([10, 11], "a")
+    kept_leaf = node([12, 13], "b")
+    rejected_leaf = node([14, 15], "c")
+    trace = SimpleNamespace(
+        nodes=[shared, kept_leaf, rejected_leaf],
+        branches=[
+            SimpleNamespace(
+                nodes=[shared, kept_leaf],
+                token_ids=[10, 11, 12, 13],
+                logprobs=[0.0, -0.1, 0.0, -0.2],
+                trainable=True,
+            ),
+            SimpleNamespace(
+                nodes=[shared, rejected_leaf],
+                token_ids=[10, 11, 14, 15],
+                logprobs=[0.0, -0.1, 0.0, -0.3],
+                trainable=False,
+            ),
+        ],
+    )
+    turns = VerifiersRolloutWorker.trace_to_rollout_turns(
+        trace=trace,
+        generation_metadata=VerifiersGenerationMetadata(
+            min_policy_version=1, max_policy_version=1, metrics=[]
+        ),
+        group_id=5,
+        rollout_id=2,
+    )
+
+    assert [turn.completion_token_ids.tolist() for turn in turns] == [[11], [13]]
 
 
 def test_verifiers_trace_attaches_env_replies_to_the_preceding_turn() -> None:
@@ -496,6 +623,7 @@ def test_verifiers_trace_attaches_env_replies_to_the_preceding_turn() -> None:
                 nodes=branch_nodes,
                 token_ids=[0] * len(branch_nodes),
                 logprobs=[0.0] * len(branch_nodes),
+                trainable=True,
             )
             for branch_nodes in (
                 [task, first, out, second],
@@ -642,6 +770,7 @@ def test_generation_server_forwards_token_request() -> None:
 
         server = GenerationServer.Config(max_rollout_tokens=262144).build()
         server.set_generate_fn(generate_fn)
+        server.open_group(1)
         await server.start()
         try:
             async with ClientSession() as session:
@@ -669,6 +798,7 @@ def test_generation_server_forwards_token_request() -> None:
                                 "temperature": 1.0,
                                 "top_p": 1.0,
                                 "max_tokens": 2,
+                                "num_topk_logprobs": 0,
                                 "seed": 4,
                                 "logprobs": 1,
                                 "torchtitan_group_id": 1,
@@ -726,6 +856,77 @@ def test_generation_server_forwards_token_request() -> None:
     asyncio.run(run_test())
 
 
+def test_generation_server_records_topk_per_generation() -> None:
+    # Verifiers drops extra response fields, so the server keeps each generation's top-k,
+    # keyed by (prompt length, completion tokens), for trace_to_rollout_turns. A seeded retry
+    # (same rows) is accepted; another prompt of the same length with the same completion but
+    # different rows is rejected. A session no trace pops is dropped when its group closes, and
+    # a closed group's late request (a cancelled sibling the env server kept running) is refused.
+    topk_token_ids = np.array([[31, 5], [32, 6]], dtype=np.int32)
+    topk_logprobs = np.array([[-0.1, -2.0], [-0.2, -3.0]], dtype=np.float32)
+
+    async def run_test() -> None:
+        async def generate_fn(prompt, *, request_id, **kwargs):
+            # Rows that differ between prompts, so only a retry repeats them.
+            shift = float(prompt.token_ids[0] - 10)
+            return Completion(
+                min_policy_version=1,
+                max_policy_version=1,
+                request_id=request_id,
+                token_ids=[31, 32],
+                token_logprobs=[-0.1, -0.2],
+                topk_token_ids=topk_token_ids,
+                topk_logprobs=topk_logprobs - shift,
+                finish_reason="stop",
+            )
+
+        server = GenerationServer.Config(max_rollout_tokens=40960).build()
+        server.set_generate_fn(generate_fn)
+        server.open_group(1)
+        await server.start()
+        try:
+            statuses = []
+            async with ClientSession() as session:
+
+                async def post(session_id: str, prompt_token_ids: list[int]) -> None:
+                    response = await session.post(
+                        f"http://{server.host}:{server.port}/inference/v1/generate",
+                        headers={"X-Session-ID": session_id},
+                        json={
+                            "token_ids": prompt_token_ids,
+                            "sampling_params": {
+                                "temperature": 1.0,
+                                "top_p": 1.0,
+                                "max_tokens": 2,
+                                "num_topk_logprobs": 2,
+                                "torchtitan_group_id": 1,
+                                "stop_token_ids": [99],
+                            },
+                        },
+                    )
+                    statuses.append(response.status)
+
+                await post("trace-a", [10, 11])
+                await post("trace-a", [10, 11])
+                await post("trace-a", [12, 13])
+                await post("retried-attempt", [10, 11])
+                generation_metadata = server.pop_generation_metadata("trace-a")
+                server.close_group(1)
+                assert server.generation_metadata == server.request_counts == {}
+                await post("late-sibling", [10, 11])
+                assert server.generation_metadata == server.request_counts == {}
+        finally:
+            await server.close()
+
+        assert statuses == [200, 200, 500, 200, 409]
+        assert generation_metadata is not None
+        ids, logprobs = generation_metadata.topk_by_generation[(2, (31, 32))]
+        np.testing.assert_array_equal(ids, topk_token_ids)
+        np.testing.assert_array_equal(logprobs, topk_logprobs)
+
+    asyncio.run(run_test())
+
+
 def test_generation_server_rejects_aborted_generation() -> None:
     async def run_test() -> None:
         async def generate_fn(
@@ -747,6 +948,7 @@ def test_generation_server_rejects_aborted_generation() -> None:
 
         server = GenerationServer.Config(max_rollout_tokens=40960).build()
         server.set_generate_fn(generate_fn)
+        server.open_group(1)
         await server.start()
         try:
             async with ClientSession() as session:
@@ -759,6 +961,7 @@ def test_generation_server_rejects_aborted_generation() -> None:
                             "temperature": 1.0,
                             "top_p": 1.0,
                             "max_tokens": 2,
+                            "num_topk_logprobs": 0,
                             "torchtitan_group_id": 1,
                             "stop_token_ids": [99],
                         },
@@ -767,6 +970,7 @@ def test_generation_server_rejects_aborted_generation() -> None:
                 assert response.status == 502
                 payload = await response.json()
             generation_metadata = server.pop_generation_metadata("group=1/rollout=2")
+            num_aborted_calls = dict(server.num_aborted_calls)
         finally:
             await server.close()
 
@@ -774,6 +978,7 @@ def test_generation_server_rejects_aborted_generation() -> None:
             "error": "generation finished without a usable completion: abort"
         }
         assert generation_metadata is None
+        assert num_aborted_calls == {"group=1/rollout=2": 1}
 
     asyncio.run(run_test())
 
@@ -807,9 +1012,62 @@ _GOOD_SAMPLING_PARAMS = {
     "temperature": 1.0,
     "top_p": 1.0,
     "max_tokens": 2,
+    "num_topk_logprobs": 0,
     "stop_token_ids": [99],
     "torchtitan_group_id": 1,
 }
+
+
+def test_generation_server_lets_only_validation_requests_filter() -> None:
+    """Validation groups (negative ids) may sample with top_p < 1 and top_k; training groups may not."""
+
+    async def run_test() -> tuple[list[int], list]:
+        received = []
+
+        async def generate_fn(prompt, *, request_id, sampling_config, **kwargs):
+            received.append(sampling_config)
+            return Completion(
+                min_policy_version=0,
+                max_policy_version=0,
+                request_id=request_id,
+                token_ids=[31],
+                token_logprobs=[-0.1],
+                finish_reason="stop",
+            )
+
+        server = GenerationServer.Config(max_rollout_tokens=40960).build()
+        server.set_generate_fn(generate_fn)
+        server.open_group(-1)
+        server.open_group(1)
+        await server.start()
+        statuses = []
+        try:
+            async with ClientSession() as session:
+                for group_id in (-1, 1):
+                    response = await session.post(
+                        f"http://{server.host}:{server.port}/inference/v1/generate",
+                        headers={"X-Session-ID": f"group={group_id}/rollout=0"},
+                        json={
+                            "token_ids": [10, 11],
+                            "sampling_params": {
+                                **_GOOD_SAMPLING_PARAMS,
+                                "top_p": 0.95,
+                                "top_k": 20,
+                                "torchtitan_group_id": group_id,
+                            },
+                        },
+                    )
+                    statuses.append(response.status)
+        finally:
+            await server.close()
+        return statuses, received
+
+    statuses, received = asyncio.run(run_test())
+
+    assert statuses == [200, 422]
+    [validation_sampling] = received
+    assert (validation_sampling.top_p, validation_sampling.top_k) == (0.95, 20)
+    assert not validation_sampling.scored_by_trainer
 
 
 @pytest.mark.parametrize(
@@ -901,6 +1159,7 @@ def test_generation_server_rejects_prompt_without_room_for_output() -> None:
 
         server = GenerationServer.Config(max_rollout_tokens=8).build()
         server.set_generate_fn(generate_fn)
+        server.open_group(1)
         await server.start()
         try:
             async with ClientSession() as session:
@@ -915,6 +1174,7 @@ def test_generation_server_rejects_prompt_without_room_for_output() -> None:
                                 "temperature": 1.0,
                                 "top_p": 1.0,
                                 "max_tokens": 2,
+                                "num_topk_logprobs": 0,
                                 "torchtitan_group_id": 1,
                                 "stop_token_ids": [99],
                             },
@@ -976,7 +1236,9 @@ def _one_turn_fields(*, trainable: bool = True) -> dict:
         sampled=True,
         message=VerifiersAssistantMessage(content="ls"),
     )
-    branch = SimpleNamespace(nodes=[node], token_ids=[10, 11], logprobs=[0.0, -0.1])
+    branch = SimpleNamespace(
+        nodes=[node], token_ids=[10, 11], logprobs=[0.0, -0.1], trainable=True
+    )
     return {"nodes": [node], "branches": [branch], "num_turns": 1}
 
 
@@ -1037,6 +1299,7 @@ def test_a_rollout_with_no_turn_never_trains_and_each_failure_is_logged(
         is_truncated=False,
         is_timeout=False,
         stop_condition="agent_completed",
+        metrics={},
         errors=[],
         last_error=None,
         timing=SimpleNamespace(
@@ -1057,6 +1320,7 @@ def test_a_rollout_with_no_turn_never_trains_and_each_failure_is_logged(
         pop_generation_metadata=lambda trace_id: VerifiersGenerationMetadata(
             min_policy_version=0, max_policy_version=0, metrics=[]
         ),
+        num_aborted_calls={},
     )
     worker._verifiers_env_client = SimpleNamespace(
         run=AsyncMock(
@@ -1324,6 +1588,7 @@ def test_timed_out_rollout_is_logged_and_keeps_no_reward(caplog) -> None:
         is_truncated=False,
         stop_condition="agent_timeout",
         reward=1.0,
+        metrics={},
         errors=[],
         timing=SimpleNamespace(
             setup=span,
@@ -1334,7 +1599,9 @@ def test_timed_out_rollout_is_logged_and_keeps_no_reward(caplog) -> None:
         num_turns=1,
         nodes=[node],
         branches=[
-            SimpleNamespace(nodes=[node], token_ids=[10, 11], logprobs=[0.0, -0.1])
+            SimpleNamespace(
+                nodes=[node], token_ids=[10, 11], logprobs=[0.0, -0.1], trainable=True
+            )
         ],
     )
     worker = object.__new__(VerifiersRolloutWorker)
@@ -1343,6 +1610,7 @@ def test_timed_out_rollout_is_logged_and_keeps_no_reward(caplog) -> None:
         pop_generation_metadata=lambda trace_id: VerifiersGenerationMetadata(
             min_policy_version=0, max_policy_version=0, metrics=[]
         ),
+        num_aborted_calls={},
     )
     worker._verifiers_env_client = SimpleNamespace(
         run=AsyncMock(
@@ -1369,9 +1637,84 @@ def test_timed_out_rollout_is_logged_and_keeps_no_reward(caplog) -> None:
     assert VERIFIERS_REWARD_KEY not in rollout.turns[-1].env_rewards
 
 
+def test_env_metrics_reach_the_last_turn_under_verifiers_env() -> None:
+    from verifiers.v1.types import AssistantMessage as VerifiersAssistantMessage
+
+    node = SimpleNamespace(
+        token_ids=[10, 11],
+        mask=[False, True],
+        sampled=True,
+        message=VerifiersAssistantMessage(content="answer"),
+    )
+    span = SimpleNamespace(duration=0.0)
+    trace = SimpleNamespace(
+        id="trace",
+        task=SimpleNamespace(key="task"),
+        agent=SimpleNamespace(trainable=True),
+        ok=True,
+        is_timeout=False,
+        is_truncated=False,
+        stop_condition="agent_completed",
+        reward=1.0,
+        # A metric function that never ran stays None.
+        metrics={"resolved": 1.0, "parsed_tests": 73.0, "f2p_fraction": None},
+        errors=[],
+        timing=SimpleNamespace(
+            setup=span,
+            agent=SimpleNamespace(duration=0.0, model=span, harness=span),
+            scoring=span,
+        ),
+        calls=[],
+        num_turns=1,
+        nodes=[node],
+        branches=[
+            SimpleNamespace(
+                nodes=[node], token_ids=[10, 11], logprobs=[0.0, -0.1], trainable=True
+            )
+        ],
+    )
+    worker = object.__new__(VerifiersRolloutWorker)
+    worker._generation_server = SimpleNamespace(
+        model_id="model",
+        pop_generation_metadata=lambda trace_id: VerifiersGenerationMetadata(
+            min_policy_version=0, max_policy_version=0, metrics=[]
+        ),
+        num_aborted_calls={},
+    )
+    worker._verifiers_env_client = SimpleNamespace(
+        run=AsyncMock(
+            return_value=SimpleNamespace(
+                ok=True, is_timeout=False, errors=[], traces=[trace]
+            )
+        )
+    )
+    worker._verifiers_train_client_config = object()
+
+    rollout = asyncio.run(
+        worker._run_single_rollout(
+            release_session_fn=AsyncMock(),
+            sample=VerifiersTaskSample(verifiers_task_data={"name": "task"}),
+            sampling=SamplingConfig(),
+            group_id=1,
+            rollout_id=2,
+        )
+    )
+
+    env_metrics = {
+        metric.key: metric.value.value
+        for metric in rollout.turns[-1].metrics
+        if metric.key.startswith("verifiers/env/")
+    }
+    assert env_metrics == {
+        "verifiers/env/resolved": 1.0,
+        "verifiers/env/parsed_tests": 73.0,
+    }
+
+
 # TODO: share one fake trace and rollouter between this test,
-# test_rollout_whose_first_prompt_does_not_fit_is_flagged and
-# test_timed_out_rollout_is_logged_and_keeps_no_reward.
+# test_rollout_whose_first_prompt_does_not_fit_is_flagged,
+# test_timed_out_rollout_is_logged_and_keeps_no_reward and
+# test_env_metrics_reach_the_last_turn_under_verifiers_env.
 def test_rollout_releases_every_trace_session_even_if_one_release_fails(caplog) -> None:
     """Each trace generated under its own id; another agent's trace has one too."""
     span = SimpleNamespace(duration=0.0)
@@ -1399,7 +1742,9 @@ def test_rollout_releases_every_trace_session_even_if_one_release_fails(caplog) 
     worker = object.__new__(VerifiersRolloutWorker)
     popped_trace_ids = []
     worker._generation_server = SimpleNamespace(
-        model_id="model", pop_generation_metadata=popped_trace_ids.append
+        model_id="model",
+        pop_generation_metadata=popped_trace_ids.append,
+        num_aborted_calls={},
     )
     worker._verifiers_env_client = SimpleNamespace(
         run=AsyncMock(
@@ -1423,8 +1768,8 @@ def test_rollout_releases_every_trace_session_even_if_one_release_fails(caplog) 
         )
 
     assert [call.kwargs for call in release_session_fn.call_args_list] == [
-        {"routing_session_id": "opponent"},
-        {"routing_session_id": "policy"},
+        {"routing_session_id": "opponent", "group_id": 1},
+        {"routing_session_id": "policy", "group_id": 1},
     ]
     assert "releasing routing session opponent failed" in caplog.text
     assert popped_trace_ids == ["opponent", "policy"]
@@ -1446,7 +1791,13 @@ def test_a_rollout_that_raises_fails_its_group_after_its_siblings_stop() -> None
         raise AssertionError("the sibling should have been cancelled")
 
     worker = object.__new__(VerifiersRolloutWorker)
-    worker._generation_server = SimpleNamespace(set_generate_fn=lambda fn: None)
+    closed_groups = []
+    worker._generation_server = SimpleNamespace(
+        set_generate_fn=lambda fn: None,
+        open_group=lambda group_id: None,
+        close_group=closed_groups.append,
+    )
+    worker._rollout_tasks_by_group = {}
     worker._run_single_rollout = run_single_rollout
 
     with pytest.raises(ExceptionGroup) as raised:
@@ -1462,16 +1813,73 @@ def test_a_rollout_that_raises_fails_its_group_after_its_siblings_stop() -> None
         )
     assert [str(error) for error in raised.value.exceptions] == ["rollout 0 failed"]
     assert stopped == [1]
+    # The failed rollout never popped its sessions: the group drops them (and their top-k).
+    assert closed_groups == [1]
+    assert worker._rollout_tasks_by_group == {}
 
 
-def test_parse_sampling_config_requires_temperature_top_p_max_tokens() -> None:
+def test_group_metrics_count_aborted_calls_and_the_untrainable_rollouts_with_one() -> None:
+    # Rollout 0 lost 2 calls and failed, rollout 1 lost 1 call and still trained, rollout 2 lost none.
+    rollouts = [
+        Rollout(
+            group_id=1,
+            rollout_id=0,
+            status=RolloutStatus.ERROR_INFRA,
+            logs={"num_aborted_calls": 2},
+        ),
+        Rollout(
+            group_id=1,
+            rollout_id=1,
+            status=RolloutStatus.COMPLETED,
+            logs={"num_aborted_calls": 1},
+        ),
+        Rollout(group_id=1, rollout_id=2, status=RolloutStatus.ERROR_INFRA),
+    ]
+
+    async def run_single_rollout(*, rollout_id: int, **kwargs) -> Rollout:
+        return rollouts[rollout_id]
+
+    async def make_scored_group(*, rollouts, sample, group_id) -> RolloutGroup:
+        return RolloutGroup(group_id=group_id, rollouts=rollouts)
+
+    worker = object.__new__(VerifiersRolloutWorker)
+    worker._generation_server = SimpleNamespace(
+        set_generate_fn=lambda fn: None,
+        open_group=lambda group_id: None,
+        close_group=lambda group_id: None,
+    )
+    worker._rollout_tasks_by_group = {}
+    worker._run_single_rollout = run_single_rollout
+    worker.make_scored_group = make_scored_group
+    worker.flush_process_metrics = AsyncMock(return_value=[])
+
+    group = asyncio.run(
+        worker.run_group(
+            generate_fn=AsyncMock(),
+            release_session_fn=AsyncMock(),
+            sample=None,
+            group_id=1,
+            group_size=3,
+            sampling=SamplingConfig(),
+        )
+    )
+
+    metrics = {metric.key: metric.value.value for metric in group.metrics}
+    assert metrics == {
+        "rollout/aborted_generate_calls": 3.0,
+        "rollout/untrainable_with_aborted_call": 1.0,
+    }
+
+
+def test_parse_sampling_config_requires_the_fields_the_rollouter_sends() -> None:
     sampling_params = {
         "temperature": 0.0,
         "top_p": 1.0,
         "max_tokens": 5,
+        "num_topk_logprobs": 0,
         "stop_token_ids": [1],
     }
-    for name in ("temperature", "top_p", "max_tokens"):
+    for name in ("temperature", "top_p", "max_tokens", "num_topk_logprobs"):
         with pytest.raises(ValueError, match=rf"must include \['{name}'\]"):
             _parse_sampling_config(
                 {key: value for key, value in sampling_params.items() if key != name}
@@ -1485,8 +1893,8 @@ def test_parse_sampling_config_requires_temperature_top_p_max_tokens() -> None:
         # What Verifiers 0.4.1 sends on every call: values that filter nothing.
         ({"top_k": -1, "min_p": 0.0}, None),
         ({"top_k": 0}, None),
-        ({"top_k": 20}, r"must not filter .* got top_k=20, min_p=0.0"),
-        ({"min_p": 0.05}, r"must not filter .* got top_k=-1, min_p=0.05"),
+        ({"top_k": 20}, r"got top_p=1.0, top_k=20"),
+        ({"min_p": 0.05}, r"min_p must be 0.0 \(no filter\), got 0.05"),
     ],
 )
 def test_parse_sampling_config_accepts_only_full_vocabulary_top_k_and_min_p(
@@ -1496,6 +1904,7 @@ def test_parse_sampling_config_accepts_only_full_vocabulary_top_k_and_min_p(
         "temperature": 1.0,
         "top_p": 1.0,
         "max_tokens": 2,
+        "num_topk_logprobs": 0,
         "stop_token_ids": [99],
         **update,
     }
@@ -1511,3 +1920,58 @@ def test_parse_sampling_config_accepts_only_full_vocabulary_top_k_and_min_p(
 def test_parse_sampling_config_requires_stop_token_ids() -> None:
     with pytest.raises(ValueError, match="stop_token_ids"):
         _parse_sampling_config({"temperature": 1.0})
+
+
+def test_worker_metrics_count_the_topk_rows_it_holds() -> None:
+    # The generation server holds one running rollout's rows: [4, 2] int32 ids and float32 logprobs,
+    # 64 bytes. Group 5 has one finished rollout holding [2, 2] rows (32 bytes); its sibling runs.
+    worker = object.__new__(VerifiersRolloutWorker)
+    worker._generation_server = SimpleNamespace(
+        generation_metadata={
+            "running": _metadata_with_topk(
+                {
+                    (1, (11, 12, 13, 14)): (
+                        np.zeros((4, 2), dtype=np.int32),
+                        np.zeros((4, 2), dtype=np.float32),
+                    )
+                }
+            )
+        }
+    )
+    finished_rollout = Rollout(
+        group_id=5,
+        rollout_id=0,
+        status=RolloutStatus.COMPLETED,
+        turns=[
+            RolloutTurn(
+                rollout_id=RolloutTurnID(group_id=5, rollout_id=0, turn_id=0),
+                prompt_prefix_len=0,
+                prompt_delta_token_ids=np.array([1], dtype=np.int32),
+                completion_token_ids=np.array([2, 3], dtype=np.int32),
+                completion_logprobs=np.array([-0.5, -0.25], dtype=np.float32),
+                completion_topk_token_ids=np.zeros((2, 2), dtype=np.int32),
+                completion_topk_logprobs=np.zeros((2, 2), dtype=np.float32),
+            )
+        ],
+    )
+
+    async def flush_with_one_rollout_running() -> tuple[list, list]:
+        worker.start_process_metrics()
+        finished = asyncio.get_running_loop().create_future()
+        finished.set_result(finished_rollout)
+        running = asyncio.get_running_loop().create_future()
+        # A rollout of group 6 raised: it holds no rows, and its error stays in its own group.
+        failed = asyncio.get_running_loop().create_future()
+        failed.set_exception(TypeError("rollout of group 6 failed"))
+        worker._rollout_tasks_by_group = {5: [finished, running], 6: [failed]}
+        validation_metrics = await worker.flush_process_metrics(group_id=-1)
+        training_metrics = await worker.flush_process_metrics(group_id=0)
+        running.cancel()
+        return validation_metrics, training_metrics
+
+    validation_metrics, training_metrics = asyncio.run(flush_with_one_rollout_running())
+
+    metrics = {metric.key: metric.value.value for metric in training_metrics}
+    assert validation_metrics == []
+    assert metrics["rollout_worker/topk_rows_gib"] == 96 / 2**30
+    assert metrics["rollout_worker/malloc_in_use_gib"] > 0
