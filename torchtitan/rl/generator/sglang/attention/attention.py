@@ -64,8 +64,11 @@ class TorchTitanVarlenAttnBackend(FlashAttentionBackend):
         # kernel into its FA metadata.
         self._get_scheduler_metadata = None
         self._get_fa_runtime_policy = None
-        self.flash_attn_varlen_func = _no_cache_attention_unsupported
-        self.flash_attn_with_kvcache = self._paged_attention
+        # SGLang calls the kernels of a layer's FA version (3 or 4) from this table.
+        self._fa_kernels = {
+            version: (_no_cache_attention_unsupported, self._paged_attention)
+            for version in (3, 4)
+        }
 
     def _paged_attention(
         self,
