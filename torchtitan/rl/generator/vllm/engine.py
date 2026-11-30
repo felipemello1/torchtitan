@@ -302,7 +302,7 @@ class VLLMEngine(GenerationEngine):
         def process_env(self) -> dict[str, str]:
             # vLLM rejects a KV connector with expandable segments (vllm/config/vllm.py):
             # turn them off in the generators only; the trainer keeps the RL default.
-            if self.kv_transfer_config is None:
+            if self.kv_offload is None:
                 return {}
             return {
                 "PYTORCH_ALLOC_CONF": "expandable_segments:False",

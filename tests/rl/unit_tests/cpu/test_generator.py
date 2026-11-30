@@ -1186,6 +1186,16 @@ def test_kv_offload_without_prefix_caching_rejected_before_engine_creation():
         )
 
 
+def test_kv_offload_turns_off_expandable_segments_in_generator_processes():
+    assert VLLMEngine.Config().process_env == {}
+    assert VLLMEngine.Config(
+        kv_offload=SimpleCPUKVOffloadConfig(cpu_bytes_per_rank=1 << 30)
+    ).process_env == {
+        "PYTORCH_ALLOC_CONF": "expandable_segments:False",
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False",
+    }
+
+
 @pytest.mark.parametrize(
     "key, match",
     [
