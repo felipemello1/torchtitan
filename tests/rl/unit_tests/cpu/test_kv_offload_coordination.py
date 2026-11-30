@@ -40,6 +40,8 @@ def test_cpu_store_waits_for_tp_workers_but_not_other_dp_replicas():
     manager = SimpleCPUOffloadScheduler.__new__(SimpleCPUOffloadScheduler)
     manager._expected_worker_count = 4  # TP=2, DP=2 external-launcher world.
     manager._store_event_pending_counts = {}
+    manager._store_event_to_blocks = {}
+    manager._lazy_mode = False
     manager._process_store_event = Mock()
 
     def init(connector, *_):

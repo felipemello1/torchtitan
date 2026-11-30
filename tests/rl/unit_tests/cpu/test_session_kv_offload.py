@@ -305,19 +305,8 @@ def _step_output() -> SimpleNamespace:
     return SimpleNamespace(preempted_req_ids=set())
 
 
-def test_store_and_load_counts_follow_vllms_lazy_offload():
-    init_none_hash(sha256)
-    connector, gpu_pool = _lazy_cpu_offload(num_gpu_blocks=8, num_cpu_blocks=4)
-    # A finished request's 2 full blocks, hashed, in the GPU free queue.
-    first = _request("first", 33)
-    gpu_blocks = gpu_pool.get_new_blocks(2)
-    for gpu_block, block_hash in zip(gpu_blocks, first.block_hashes):
-        gpu_pool._insert_block_hash(
-            make_block_hash_with_group_id(block_hash, 0), gpu_block, num_tokens=16
-        )
-    gpu_pool.free_blocks(reversed(gpu_blocks))
-
-    # The lazy walk copies both to the CPU; the store completes.
+def _copy_and_finish(connector) -> None:
+    """One scheduler step of vLLM's lazy walk, then its copy finishes."""
     store = connector.build_connector_meta(_step_output())
     connector.update_connector_output(
         KVConnectorOutput(
@@ -326,6 +315,69 @@ def test_store_and_load_counts_follow_vllms_lazy_offload():
             )
         )
     )
+
+
+def _fill_free_queue_with_hashed_blocks(gpu_pool, num_blocks: int) -> list:
+    """`num_blocks` hashed GPU blocks of one finished request, in the free queue in order."""
+    finished = _request("finished", num_blocks * 16 + 1)
+    gpu_blocks = gpu_pool.get_new_blocks(num_blocks)
+    for gpu_block, block_hash in zip(gpu_blocks, finished.block_hashes):
+        gpu_pool._insert_block_hash(
+            make_block_hash_with_group_id(block_hash, 0), gpu_block, num_tokens=16
+        )
+    gpu_pool.free_blocks(gpu_blocks)
+    return gpu_blocks
+
+
+def test_a_finished_lazy_copy_leaves_its_gpu_blocks_first_to_reuse():
+    init_none_hash(sha256)
+    # The CPU holds 3 blocks (plus vLLM's null block), fewer than the 11 hashed blocks in the
+    # GPU free queue.
+    connector, gpu_pool = _lazy_cpu_offload(num_gpu_blocks=12, num_cpu_blocks=4)
+    _fill_free_queue_with_hashed_blocks(gpu_pool, 11)
+    _copy_and_finish(connector)  # copies blocks 1-3
+
+    gpu_pool.get_new_blocks(3)
+
+    # vLLM frees a finished copy's GPU blocks to the free queue's tail, so it would reuse
+    # blocks 4-6, which have no CPU copy.
+    assert connector.num_reused_gpu_blocks == {
+        "with_cpu_copy": 3,
+        "without_cpu_copy": 0,
+    }
+
+
+def test_the_lazy_walk_starts_at_the_free_queue_head():
+    init_none_hash(sha256)
+    # vLLM's walk covers 8 blocks per step (`_target_free`).
+    connector, gpu_pool = _lazy_cpu_offload(num_gpu_blocks=12, num_cpu_blocks=16)
+    gpu_blocks = _fill_free_queue_with_hashed_blocks(gpu_pool, 11)
+    _copy_and_finish(connector)  # copies blocks 1-8
+    # The CPU drops block 1's copy (its LRU, or a session release hint).
+    cpu_pool = connector.scheduler_manager.cpu_block_pool
+    first_copy = cpu_pool.cached_block_hash_to_block.get_one_block(
+        gpu_blocks[0].block_hash
+    )
+    cpu_pool.evict_blocks({first_copy.block_id})
+
+    _copy_and_finish(connector)
+    gpu_pool.get_new_blocks(4)
+
+    # vLLM's walk resumes after block 8: it would copy blocks 9-11, never block 1 again.
+    assert connector.num_reused_gpu_blocks == {
+        "with_cpu_copy": 4,
+        "without_cpu_copy": 0,
+    }
+
+
+def test_store_and_load_counts_follow_vllms_lazy_offload():
+    init_none_hash(sha256)
+    connector, gpu_pool = _lazy_cpu_offload(num_gpu_blocks=8, num_cpu_blocks=4)
+    # A finished request's 2 full blocks (tokens 0-31), hashed, in the GPU free queue.
+    _fill_free_queue_with_hashed_blocks(gpu_pool, 2)
+
+    # The lazy walk copies both to the CPU; the store completes.
+    _copy_and_finish(connector)
 
     # vLLM reuses every free GPU block for new KV, the 2 copied ones included.
     gpu_pool.free_blocks(gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks()))

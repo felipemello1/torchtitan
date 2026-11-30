@@ -26,6 +26,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadMetadata
 
@@ -35,6 +36,10 @@ class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
 
     Every scheduler queries its own CPU cache. Coordinated store completions and
     block release keep those caches consistent; no leader lookup is needed.
+
+    In lazy mode, each step copies the hashed GPU blocks at the head of vLLM's free queue, the
+    ones vLLM reuses next, and a finished copy leaves its GPU blocks at the head
+    (`build_connector_meta`, `update_connector_output`).
 
     The scheduler side also counts what the CPU cache does since the engine started, in plain
     ints and dicts of ints that `VLLMEngine.log_stats` reads from another thread:
@@ -114,11 +119,47 @@ class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> SimpleCPUOffloadMetadata:
-        """Count this step's CPU stores and loads."""
+        """Start vLLM's lazy walk at the free queue's head, then count this step's CPU stores and
+        loads."""
+        # TODO: drop once the vLLM pin includes vllm-project/vllm#65237. vLLM resumes the walk after
+        # a cursor, so it skips a head block whose CPU copy was dropped since the last walk.
+        self.scheduler_manager._cursor = None
         metadata = super().build_connector_meta(scheduler_output)
         self.num_stored_blocks += len(metadata.store_cpu_blocks)
         self.num_loaded_blocks += len(metadata.load_cpu_blocks)
         return metadata
+
+    def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
+        """Process finished copies, then put the GPU blocks of finished lazy stores back at the
+        head of the free queue, where vLLM reuses blocks first:
+
+            free queue before the copy of A, B:  A B C D
+            vLLM frees A, B after the copy:      C D A B   (vLLM reuses C, D first: no CPU copy)
+            then here:                           A B C D
+        """
+        manager = self.scheduler_manager
+        storing = dict(manager._store_event_to_blocks)
+        super().update_connector_output(connector_output)
+        if not manager._lazy_mode:
+            return
+
+        # TODO: drop once the vLLM pin includes vllm-project/vllm#59383 (`free_blocks(evict_first=...)`).
+        finished = [
+            self._gpu_block_pool.blocks[block_id]
+            for store_event, transfer in storing.items()
+            if store_event not in manager._store_event_to_blocks
+            for block_id in transfer.gpu_block_ids
+        ]
+        # The ones back in the free queue with their hash; vLLM already put unhashed ones first.
+        stored = [
+            block
+            for block in finished
+            if block.ref_cnt == 0 and block.block_hash is not None
+        ]
+        free_block_queue = self._gpu_block_pool.free_block_queue
+        for block in stored:
+            free_block_queue.remove(block)
+        free_block_queue.prepend_n(stored)
 
     def get_pending_save_ids(self) -> set[int]:
         """Snapshot queued/in-flight saves, including the next finish-time batch."""
@@ -217,8 +258,6 @@ class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
             if any(copy.block_id not in own_block_ids for copy in gpu_copies):
                 return
 
-        # TODO: if "hole" tokens are a material share of prompt tokens, take vllm-project/vllm#65237
-        # (head-only lazy walk) and #59383 (stored blocks evicted first), by a vLLM bump or a backport.
         cause = "no_state" if on_cpu[0] else "hole"
         num_lost_blocks = len(on_cpu) - on_cpu[::-1].index(True)
         self.num_broken_chain_requests[cause] += 1
