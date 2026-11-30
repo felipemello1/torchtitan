@@ -133,7 +133,7 @@ class GenerationEngine(Configurable, abc.ABC):
         """Release the cached KV of ``session_ids`` and of every session of ``group_ids``."""
 
     def log_stats(self, step: int) -> None:
-        """Log the engine's own per-step stats, if any."""
+        """Log the engine's own stats for training step `step`, which just ended, if any."""
 
     def kv_cache_capacity(self) -> KVCacheCapacity:
         """Return the KV cache size and what one session takes in it, for the router's

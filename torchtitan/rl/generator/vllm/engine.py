@@ -1166,12 +1166,13 @@ class VLLMEngine(GenerationEngine):
         )
 
     def log_stats(self, step: int) -> None:
-        """Log the counts since the previous step (`_RequestCounts`, this rank's requests), for
-        the run's monitor, in `SGLangEngine.log_stats`' format:
+        """Log the counts during step `step` (`_RequestCounts`, this rank's requests), for the
+        run's monitor, in `SGLangEngine.log_stats`' format, then the evictor's state after it:
 
-            generator_3 at step 12: 1 requests aborted for a non-finite logprob since the last
-            step (5 in total), 37 sessions released, reusable history: 8765432 tokens, 0.42%
-            computed, host-loaded: 1.10% of 9876543 prompt tokens, preemptions: 0
+            generator_3 during step 12: 1 requests aborted for a non-finite logprob since the
+            last step (5 in total), 37 sessions released, reusable history: 8765432 tokens,
+            0.42% computed, host-loaded: 1.10% of 9876543 prompt tokens, preemptions: 0
+            Session KV after step 12: 52 live sessions; evicted so far: ...
 
         Host-loaded tokens count when a request is admitted, prompt tokens when it finishes.
         """
@@ -1183,7 +1184,7 @@ class VLLMEngine(GenerationEngine):
         window = counts.since(self._request_counts_at_log_stats)
         self._request_counts_at_log_stats = dataclasses.replace(counts)
         logger.info(
-            "%s at step %d: %d requests aborted for a non-finite logprob since the last step "
+            "%s during step %d: %d requests aborted for a non-finite logprob since the last step "
             "(%d in total), %d sessions released, reusable history: %d tokens, %.2f%% "
             "computed, host-loaded: %.2f%% of %d prompt tokens, preemptions: %d",
             self._generator_name,
@@ -1198,7 +1199,7 @@ class VLLMEngine(GenerationEngine):
             window.num_preemptions,
         )
         logger.info(
-            "Session KV at step %d: %d live sessions; evicted so far: %d blocks of ended "
+            "Session KV after step %d: %d live sessions; evicted so far: %d blocks of ended "
             "sessions and replaced requests, %d blocks live sessions no longer need",
             step,
             self._session_kv_evictor.num_sessions,

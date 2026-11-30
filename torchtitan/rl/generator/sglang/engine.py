@@ -1262,12 +1262,12 @@ class SGLangEngine(GenerationEngine):
         )
 
     def log_stats(self, step: int) -> None:
-        """Log the counts since the previous step (`_RequestCounts`, this rank's requests), for
-        the run's monitor:
+        """Log the counts during step `step` (`_RequestCounts`, this rank's requests), for the
+        run's monitor:
 
-            generator_3 at step 12: 1 requests aborted for a non-finite logprob since the last
-            step (5 in total), 37 sessions released, reusable history: 8765432 tokens, 0.42%
-            computed, host-loaded: 1.10% of 9876543 prompt tokens, retractions: 0
+            generator_3 during step 12: 1 requests aborted for a non-finite logprob since the
+            last step (5 in total), 37 sessions released, reusable history: 8765432 tokens,
+            0.42% computed, host-loaded: 1.10% of 9876543 prompt tokens, retractions: 0
         """
         # Called on the actor's thread while the engine loop steps: a copy taken mid-update
         # is off by one request.
@@ -1275,7 +1275,7 @@ class SGLangEngine(GenerationEngine):
         window = counts.since(self._counts_at_log_stats)
         self._counts_at_log_stats = dataclasses.replace(counts)
         logger.info(
-            "%s at step %d: %d requests aborted for a non-finite logprob since the last step "
+            "%s during step %d: %d requests aborted for a non-finite logprob since the last step "
             "(%d in total), %d sessions released, reusable history: %d tokens, %.2f%% "
             "computed, host-loaded: %.2f%% of %d prompt tokens, retractions: %d",
             self._generator_name,

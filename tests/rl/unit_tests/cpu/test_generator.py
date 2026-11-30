@@ -43,6 +43,7 @@ from torchtitan.rl.generator.dispatcher import (
     OutstandingGeneration,
     RequestDispatcher,
 )
+from torchtitan.rl.generator.engine_loop import EngineLoop
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import (
@@ -580,12 +581,30 @@ def test_log_stats_counts_the_reusable_history_prefilled_again(caplog):
         engine.log_stats(step=2)
 
     assert (
-        "generator_0 at step 1: 0 requests aborted for a non-finite logprob since the last "
+        "generator_0 during step 1: 0 requests aborted for a non-finite logprob since the last "
         "step (0 in total), 0 sessions released, reusable history: 8 tokens, 50.00% computed, "
         "host-loaded: 0.00% of 17 prompt tokens, preemptions: 0" in caplog.text
     )
-    assert "at step 2: 0 requests aborted" in caplog.text
+    assert "during step 2: 0 requests aborted" in caplog.text
     assert "1 sessions released, reusable history: 0 tokens" in caplog.text
+
+
+def test_sync_log_step_logs_the_engine_stats_of_the_step_that_ended(caplog):
+    # The controller calls sync_log_step(5) as step 5 starts: the counts are step 4's.
+    engine = _vllm_engine()
+    engine._session_kv_evictor = Mock(
+        num_sessions=0, num_evicted_blocks=0, num_evicted_live_session_blocks=0
+    )
+    generator = Generator.__new__(Generator)
+    generator._engine_loop = EngineLoop.__new__(EngineLoop)
+    generator._engine_loop._engine = engine
+    generator._engine_loop._rank = 0
+
+    with caplog.at_level(logging.INFO, logger=vllm_engine_module.__name__):
+        asyncio.run(generator.sync_log_step(5))
+
+    assert "generator_0 during step 4: " in caplog.text
+    assert "Session KV after step 4: " in caplog.text
 
 
 def test_a_request_finishing_after_its_group_release_keeps_no_last_turn():
