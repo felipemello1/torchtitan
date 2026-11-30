@@ -292,6 +292,8 @@ class VLLMEngine(GenerationEngine):
           acceptance can fall as the policy drifts.
         - With `cuda_graph.mode="FULL"`, every target step up to the largest capture size
           replays a FULL graph; the drafter replays piecewise graphs (`VLLMCudaGraphConfig.mode`).
+        - Prefix-cache hits keep their last KV block (vLLM's `disable_eagle_block_drop`), so a
+          turn recomputes only its new tokens.
         - Not supported with `debug.batch_invariant`, generator data parallelism > 1,
           models with a vision encoder or non-CUDA devices. `add_requests` rejects prompts
           under 2 tokens."""
@@ -667,6 +669,13 @@ class VLLMEngine(GenerationEngine):
                 # own pick (FlashInfer) has no block size in common with CUSTOM's
                 # 128-token pages (FA4 on SM100).
                 "attention_backend": attention_backend,
+                # Keep each prefix hit's last block. vLLM drops it with drafts, so every turn recomputes
+                # 1-2 blocks of its history (1,664 tokens each with an fp8 cache). Keeping it can only
+                # lower acceptance: the draft's KV at the block's last token came from the next token.
+                # TODO: settle the upstream shape with #6287, which leaves this key out (research
+                #   discussion 203, vllm_stack/PLAN.md decision 2). Drop the key at the first vLLM pin
+                #   past vllm-project/vllm#66234, which removes the drop.
+                "disable_eagle_block_drop": True,
             }
         vllm_compilation_config = self.config.cuda_graph.get_vllm_compilation_config(
             max_num_seqs=max_num_seqs,
@@ -1027,7 +1036,9 @@ class VLLMEngine(GenerationEngine):
         1,664 tokens:
 
             last turn   prompt 30,000 + reply 900 -> 30,899 tokens of KV -> the first 29,952
-            this turn   prompt 32,000 that starts with those 29,952, 28,288 cached -> 1,664 computed
+            this turn   prompt 32,000 that starts with those 29,952
+              all kept        29,952 cached -> 0 computed
+              a block evicted 28,288 cached -> 1,664 computed
         """
         prompt = request_output.prompt_token_ids
         counts = self._request_counts
