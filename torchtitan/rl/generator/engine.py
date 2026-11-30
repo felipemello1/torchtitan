@@ -150,10 +150,10 @@ class GenerationEngine(Configurable, abc.ABC):
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class KVCacheCapacity:
-    """A generator's KV cache size, and the blocks one session takes in it.
+    """A generator's KV cache size, and what one session takes in it.
 
     A session takes a block per that many tokens in each attention KV cache group, plus a fixed
-    number of GDN (linear attention) states, more while a call runs:
+    number of GDN (linear attention) states, more while a call runs. The states take blocks:
 
         capacity = KVCacheCapacity(
             num_blocks=119, attention_block_sizes=(16,), blocks_per_state=3,
@@ -161,6 +161,15 @@ class KVCacheCapacity:
         )
         capacity.session_blocks(40, running=True)   # ceil(40 / 16) + 3 x 3 = 12
         capacity.session_blocks(50, running=False)  # ceil(50 / 16) + 3 x 1 = 7
+
+    Or, when the engine keeps the states in a pool of their own, slots of that pool:
+
+        capacity = KVCacheCapacity(
+            num_blocks=1000, attention_block_sizes=(1,), blocks_per_state=0,
+            num_idle_states=2, num_running_states=5, num_state_slots=608,
+        )
+        capacity.session_blocks(40, running=True)   # 40
+        capacity.session_states(running=True)       # 5 of the 608 state slots
     """
 
     num_blocks: int
@@ -170,7 +179,8 @@ class KVCacheCapacity:
     """Tokens per block of each KV cache group that takes a block per that many tokens."""
 
     blocks_per_state: int
-    """Blocks one GDN state takes, over every GDN KV cache group; 0 without GDN layers."""
+    """Blocks one GDN state takes, over every GDN KV cache group; 0 without GDN layers, or when
+    the states have their own pool (`num_state_slots`)."""
 
     num_idle_states: int
     """GDN states a session keeps between its calls."""
@@ -178,10 +188,16 @@ class KVCacheCapacity:
     num_running_states: int
     """GDN states a session takes while a call of it runs."""
 
+    num_state_slots: int | None = None
+    """Slots of the GDN states' own pool, which admission may fill; None: the states take blocks."""
+
+    def session_states(self, *, running: bool) -> int:
+        """GDN states a session takes: while a call runs, or between calls."""
+        return self.num_running_states if running else self.num_idle_states
+
     def session_blocks(self, num_tokens: int, *, running: bool) -> int:
         """Blocks a session of ``num_tokens`` tokens takes: while a call runs, or between calls."""
-        num_states = self.num_running_states if running else self.num_idle_states
-        return self.blocks_per_state * num_states + sum(
+        return self.blocks_per_state * self.session_states(running=running) + sum(
             math.ceil(num_tokens / block_size)
             for block_size in self.attention_block_sizes
         )
