@@ -104,15 +104,16 @@ _STATE_ENTRY_ALIGNMENT_BYTES = 16
 
 def _flat_shape_in_dtype(
     shape: tuple[int, ...], dtype: torch.dtype, storage_dtype: torch.dtype
-) -> tuple[int]:
-    """The 1-D shape of a ``storage_dtype`` tensor with the bytes of a ``dtype`` tensor
+) -> tuple[int, int]:
+    """The ``(1, n)`` shape of a ``storage_dtype`` tensor with the bytes of a ``dtype`` tensor
     of ``shape``, padded to ``_STATE_ENTRY_ALIGNMENT_BYTES``; ``_unflatten_state_entry``
     restores the tensor."""
     num_bytes = math.prod(shape) * dtype.itemsize
     num_bytes = (
         -(-num_bytes // _STATE_ENTRY_ALIGNMENT_BYTES) * _STATE_ENTRY_ALIGNMENT_BYTES
     )
-    return (num_bytes // storage_dtype.itemsize,)
+    # SGLang's state layout names axis 1 of every conv entry as its TP axis.
+    return (1, num_bytes // storage_dtype.itemsize)
 
 
 def _unflatten_state_entry(
@@ -121,7 +122,7 @@ def _unflatten_state_entry(
     """View a ``_flat_shape_in_dtype`` pool entry, one row per slot, as the ``dtype``
     tensor of ``shape`` per slot, with dense per-slot rows."""
     num_elements = math.prod(shape) * dtype.itemsize // storage.element_size()
-    return storage[:, :num_elements].view(dtype).unflatten(-1, shape)
+    return storage[:, 0, :num_elements].view(dtype).unflatten(-1, shape)
 
 
 class TorchTitanKDAAttnBackend(TorchTitanLinearAttnBackend):

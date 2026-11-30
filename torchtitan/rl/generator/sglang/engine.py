@@ -33,6 +33,7 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.scheduler_components.request_list import move
 from sglang.srt.managers.scheduler import (
     allocate_distinct_stream,
     is_war_barrier_enabled,
@@ -42,7 +43,7 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_parallel, publish, SpawnRanks
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import PortArgs, ServerArgs
-from sglang.srt.utils.common import next_power_of_2
+from sglang.srt.utils.triton_utils import next_power_of_2
 
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
@@ -109,6 +110,7 @@ _TORCHTITAN_SERVER_ARGS = frozenset(
         # SGLangEngine._awaiting_prefill).
         "max_queued_requests",
         "enable_unified_memory",
+        "hybrid_cache_checkpoints_level",
     }
 )
 
@@ -472,6 +474,9 @@ class SGLangEngine(GenerationEngine):
             # KV and GDN / KDA states share one pool, so memory one does not use can
             # hold the other (see the README). SGLang builds it for hybrid models only.
             server_kwargs["enable_unified_memory"] = True
+            # Publish each request's states at every chunk and decode tracking
+            # boundary, so a held follower finds its leader's prompt (add_requests).
+            server_kwargs["hybrid_cache_checkpoints_level"] = 3
         if self.config.cuda_graph == "full":
             # Full graphs also capture attention, whose eager CPU cost otherwise
             # dominates small prefills. SGLang runs a prefill batch eagerly if it
@@ -622,9 +627,12 @@ class SGLangEngine(GenerationEngine):
         admitted = {request.rid for request in sglang_requests}
         # SGLang queues a request that fails validation (e.g. a prompt too long) as
         # aborted, to report at its next schedule; take it back out.
-        invalid = self._scheduler.waiting_queue.take(
-            lambda req: req.rid in admitted and isinstance(req.to_finish, FINISH_ABORT)
-        )
+        invalid = [
+            req
+            for req in self._scheduler.waiting_queue
+            if req.rid in admitted and isinstance(req.to_finish, FINISH_ABORT)
+        ]
+        self._scheduler.waiting_queue._leave(invalid)
         rejected.extend((req.rid, ValueError(req.to_finish.message)) for req in invalid)
         arrival_times = {
             request.request_id: request.arrival_time for request in requests
@@ -643,7 +651,9 @@ class SGLangEngine(GenerationEngine):
                 held.add(req.rid)
             else:
                 self._awaiting_prefill[key] = (req, [])
-        self._scheduler.waiting_queue.take(lambda req: req.rid in held)
+        self._scheduler.waiting_queue._leave(
+            [req for req in self._scheduler.waiting_queue if req.rid in held]
+        )
         for finished, abort_message in self._output_collector.take():
             if finished.request_id in admitted:
                 assert (
@@ -730,7 +740,7 @@ class SGLangEngine(GenerationEngine):
                     released.extend(followers)
             # join() keeps the followers' wait queue entry times, which SGLang uses to
             # order requests of equal priority, so they keep their place in line.
-            scheduler.waiting_queue.join(released)
+            move(released, scheduler.waiting_queue)
         finished, self._finished = self._finished, []
         finished.extend(request for request, _ in self._output_collector.take())
         return finished
