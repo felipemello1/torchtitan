@@ -57,6 +57,7 @@ from torchtitan.rl.generator.vllm.config import (
 )
 from torchtitan.rl.generator.vllm.engine import (
     _build_sampling_params,
+    _RequestCounts,
     _extract_request_metrics_inputs,
     _finished_request,
     _validate_platform,
@@ -158,6 +159,7 @@ def _request_output(
 ):
     return SimpleNamespace(
         request_id=request_id,
+        prompt_token_ids=[1, 2],
         num_cached_tokens=0,
         metrics=SimpleNamespace(
             first_token_latency=0.012,
@@ -191,7 +193,11 @@ def _vllm_engine(
     engine._session_kv_evictor = Mock()
     engine._is_tp_rank_0 = True
     engine._generator_name = "generator_0"
-    engine._num_non_finite_aborts = 0
+    engine._request_counts = _RequestCounts()
+    engine._request_counts_at_log_stats = _RequestCounts()
+    engine._last_turns = {}
+    engine._kv_block_size = 4
+    engine._offload_connector = None
     engine._request_sessions = {}
     engine._non_finite_abort_sessions = {}
     engine._vision_processor = None
@@ -544,6 +550,44 @@ def test_a_session_retries_a_non_finite_turn_under_a_new_cache_salt():
     assert salt_of_next_request("r3", "group=3/rollout=0") == "6"
 
 
+def test_log_stats_counts_the_reusable_history_prefilled_again(caplog):
+    # KV blocks of 4 tokens. Turn 1: prompt 6 + reply 3 = 9 tokens of which 8 have KV -> 8
+    # reusable. Turn 2 starts with them; vLLM cached 4, so it computed 4 of the 8 again.
+    engine = _vllm_engine()
+    engine._session_kv_evictor = Mock(
+        num_sessions=0, num_evicted_blocks=0, num_evicted_live_session_blocks=0
+    )
+    turn_1 = list(range(1, 7))
+    turn_2 = [*turn_1, 7, 8, 9, 10, 11]
+
+    def finish_turn(request_id, prompt_token_ids, reply_token_ids, num_cached_tokens):
+        request = _engine_request(request_id, min_policy_version=6)
+        request.prompt = Prompt(token_ids=prompt_token_ids)
+        engine.add_requests([request])
+        request_output = _request_output(
+            request_id=request_id, outputs=[_sample(token_ids=reply_token_ids)]
+        )
+        request_output.prompt_token_ids = prompt_token_ids
+        request_output.num_cached_tokens = num_cached_tokens
+        engine._engine.step = lambda: [request_output]
+        engine.step()
+
+    finish_turn("r0", turn_1, (7, 8, 9), num_cached_tokens=0)
+    finish_turn("r1", turn_2, (12,), num_cached_tokens=4)
+    with caplog.at_level(logging.INFO, logger=vllm_engine_module.__name__):
+        engine.log_stats(step=1)
+        engine.release_sessions([], [3])
+        engine.log_stats(step=2)
+
+    assert (
+        "generator_0 at step 1: 0 requests aborted for a non-finite logprob since the last "
+        "step (0 in total), 0 sessions released, reusable history: 8 tokens, 50.00% computed, "
+        "host-loaded: 0.00% of 17 prompt tokens, preemptions: 0" in caplog.text
+    )
+    assert "at step 2: 0 requests aborted" in caplog.text
+    assert "1 sessions released, reusable history: 0 tokens" in caplog.text
+
+
 def test_admission_with_kv_reset_does_not_salt_prompt():
     engine = _vllm_engine(reset_kv_cache_on_model_state_dict_load=True)
     engine._vision_processor = _FakeVisionProcessor()
@@ -834,7 +878,7 @@ def test_step_aborts_requests_whose_summed_logprob_is_not_finite(caplog):
     ]
     assert aborted_internal_ids == [internal_ids["nan-running"]]
     assert list(output_processor.request_states) == [internal_ids["ok"]]
-    assert engine._num_non_finite_aborts == 2
+    assert engine._request_counts.num_non_finite_aborts == 2
     assert (
         "generator_0: aborted request nan-running: the first NaN or -inf logprob is at "
         "generated token index 0 of 1" in caplog.text

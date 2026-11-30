@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import math
@@ -475,9 +476,11 @@ class VLLMEngine(GenerationEngine):
         # TP rank 0 logs what all ranks do alike, e.g. an abort, once.
         self._is_tp_rank_0 = rank % tp_degree == 0
         self._generator_name = generator_name
-        # Requests aborted for a non-finite logprob: in total, and at the last `log_stats`.
-        self._num_non_finite_aborts = 0
-        self._num_non_finite_aborts_at_last_log = 0
+        # Counts since the engine started, and a copy taken at the last `log_stats`.
+        self._request_counts = _RequestCounts()
+        self._request_counts_at_log_stats = _RequestCounts()
+        # Each open session's last turn: its group, and its reusable history's length and hash.
+        self._last_turns: dict[str, tuple[int, int, int]] = {}
         # The routing session and group of each request in vLLM, by our request id.
         self._request_sessions: dict[str, tuple[str, int]] = {}
         # Sessions with a turn aborted for a non-finite logprob: their group and abort count.
@@ -503,12 +506,16 @@ class VLLMEngine(GenerationEngine):
         # Every rank evicts the same blocks from its own scheduler; only the engine loop
         # thread touches them. With SimpleCPU offload it also sends CPU release hints.
         scheduler = self._engine.engine_core.engine_core.scheduler
-        self._session_kv_evictor = VLLMSessionKVEvictor(
-            scheduler=scheduler,
-            offload_connector=scheduler.connector
+        self._offload_connector = (
+            scheduler.connector
             if isinstance(config.kv_offload, SimpleCPUKVOffloadConfig)
-            else None,
+            else None
         )
+        self._session_kv_evictor = VLLMSessionKVEvictor(
+            scheduler=scheduler, offload_connector=self._offload_connector
+        )
+        # A prefix-cache hit covers whole KV blocks (a hybrid model's block holds a GDN state).
+        self._kv_block_size = self._engine.vllm_config.cache_config.block_size
 
     @staticmethod
     def _setup(
@@ -913,6 +920,7 @@ class VLLMEngine(GenerationEngine):
             # A request can finish in the step that gave it its non-finite logprob.
             if math.isfinite(completion_output.cumulative_logprob):
                 finished_requests.append(_finished_request(request_output))
+                self._count_prompt(request_output)
             else:
                 finished_requests.append(
                     self._aborted_request(
@@ -978,7 +986,7 @@ class VLLMEngine(GenerationEngine):
             gen3: aborted request g7/r0: the first NaN or -inf logprob is at generated token index
             811 of 812
         """
-        self._num_non_finite_aborts += 1
+        self._request_counts.num_non_finite_aborts += 1
         # Count the session's aborts, which salt its next requests.
         session = self._request_sessions.get(request_id)
         if session is not None:
@@ -1009,6 +1017,51 @@ class VLLMEngine(GenerationEngine):
             ),
         )
 
+    def _count_prompt(self, request_output: RequestOutput) -> None:
+        """Add a finished request's prompt tokens to the counts, and keep its turn for its
+        session's next turn.
+
+        Its reusable history is the part of its session's last turn a prefix-cache hit can
+        reach: prompt + reply less the last reply token (whose KV was never computed), rounded
+        down to the KV block. It counts if this prompt starts with that part. Example, blocks of
+        1,664 tokens:
+
+            last turn   prompt 30,000 + reply 900 -> 30,899 tokens of KV -> the first 29,952
+            this turn   prompt 32,000 that starts with those 29,952, 28,288 cached -> 1,664 computed
+        """
+        prompt = request_output.prompt_token_ids
+        counts = self._request_counts
+        counts.num_prompt_tokens += len(prompt)
+        if request_output.metrics is not None:
+            counts.num_preemptions += request_output.metrics.num_preemptions
+        session = self._request_sessions.get(request_output.request_id)
+        # A late request of a released group has no session.
+        if session is None:
+            return
+
+        session_id, group_id = session
+        last_turn = self._last_turns.get(session_id)
+        if last_turn is not None:
+            _, num_reusable_tokens, reusable_hash = last_turn
+            if (
+                len(prompt) >= num_reusable_tokens
+                and hash(tuple(prompt[:num_reusable_tokens])) == reusable_hash
+            ):
+                counts.num_reusable_tokens += num_reusable_tokens
+                counts.num_computed_reusable_tokens += max(
+                    num_reusable_tokens - (request_output.num_cached_tokens or 0), 0
+                )
+
+        turn = (*prompt, *request_output.outputs[0].token_ids)
+        num_reusable_tokens = (
+            (len(turn) - 1) // self._kv_block_size * self._kv_block_size
+        )
+        self._last_turns[session_id] = (
+            group_id,
+            num_reusable_tokens,
+            hash(turn[:num_reusable_tokens]),
+        )
+
     def release_sessions(self, session_ids: list[str], group_ids: list[int]) -> None:
         if not session_ids and not group_ids:
             return
@@ -1016,6 +1069,10 @@ class VLLMEngine(GenerationEngine):
         for session_id, (group_id, _) in list(self._non_finite_abort_sessions.items()):
             if session_id in released_session_ids or group_id in released_group_ids:
                 del self._non_finite_abort_sessions[session_id]
+        for session_id, (group_id, _, _) in list(self._last_turns.items()):
+            if session_id in released_session_ids or group_id in released_group_ids:
+                del self._last_turns[session_id]
+                self._request_counts.num_released_sessions += 1
         self._session_kv_evictor.release(session_ids=session_ids, group_ids=group_ids)
 
     def kv_cache_capacity(self) -> KVCacheCapacity:
@@ -1073,17 +1130,34 @@ class VLLMEngine(GenerationEngine):
         )
 
     def log_stats(self, step: int) -> None:
-        num_new_aborts = (
-            self._num_non_finite_aborts - self._num_non_finite_aborts_at_last_log
-        )
-        self._num_non_finite_aborts_at_last_log = self._num_non_finite_aborts
+        """Log the counts since the previous step (`_RequestCounts`, this rank's requests), for
+        the run's monitor, in `SGLangEngine.log_stats`' format:
+
+            generator_3 at step 12: 1 requests aborted for a non-finite logprob since the last
+            step (5 in total), 37 sessions released, reusable history: 8765432 tokens, 0.42%
+            computed, host-loaded: 1.10% of 9876543 prompt tokens, preemptions: 0
+        """
+        # Called on the actor's thread while the engine loop steps: a copy taken mid-update
+        # is off by one request.
+        counts = self._request_counts
+        if self._offload_connector is not None:
+            counts.num_host_loaded_tokens = self._offload_connector.num_loaded_tokens
+        window = counts.since(self._request_counts_at_log_stats)
+        self._request_counts_at_log_stats = dataclasses.replace(counts)
         logger.info(
             "%s at step %d: %d requests aborted for a non-finite logprob since the last step "
-            "(%d in total)",
+            "(%d in total), %d sessions released, reusable history: %d tokens, %.2f%% "
+            "computed, host-loaded: %.2f%% of %d prompt tokens, preemptions: %d",
             self._generator_name,
             step,
-            num_new_aborts,
-            self._num_non_finite_aborts,
+            window.num_non_finite_aborts,
+            counts.num_non_finite_aborts,
+            window.num_released_sessions,
+            window.num_reusable_tokens,
+            _percent(window.num_computed_reusable_tokens, window.num_reusable_tokens),
+            _percent(window.num_host_loaded_tokens, window.num_prompt_tokens),
+            window.num_prompt_tokens,
+            window.num_preemptions,
         )
         logger.info(
             "Session KV at step %d: %d live sessions; evicted so far: %d blocks of ended "
@@ -1132,6 +1206,39 @@ class VLLMEngine(GenerationEngine):
     def _get_model(self):
         """The ``VLLMModelWrapper`` the engine runs."""
         return self._engine.model_executor.driver_worker.get_model()
+
+
+@dataclass(slots=True)
+class _RequestCounts:
+    """Finished requests' prompt tokens and other counts, since the engine started.
+
+    Reusable history is what a session's next turn could read from its last turn
+    (`VLLMEngine._count_prompt`); "computed" is the part of it vLLM prefilled again.
+    """
+
+    num_prompt_tokens: int = 0
+    # Prompt tokens the CPU offload connector loaded, at admission.
+    num_host_loaded_tokens: int = 0
+    num_reusable_tokens: int = 0
+    num_computed_reusable_tokens: int = 0
+    # Times vLLM preempted the finished requests.
+    num_preemptions: int = 0
+    num_non_finite_aborts: int = 0
+    # Released sessions with a finished turn.
+    num_released_sessions: int = 0
+
+    def since(self, earlier: _RequestCounts) -> _RequestCounts:
+        """The counts after `earlier`, a copy of these taken before."""
+        return _RequestCounts(
+            **{
+                name: getattr(self, name) - getattr(earlier, name)
+                for name in self.__slots__
+            }
+        )
+
+
+def _percent(part: int, total: int) -> float:
+    return 100 * part / total if total else 0.0
 
 
 def _build_sampling_params(sampling: SamplingConfig) -> SamplingParams:

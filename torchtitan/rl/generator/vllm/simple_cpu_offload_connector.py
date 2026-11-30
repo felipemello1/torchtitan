@@ -17,7 +17,9 @@ from vllm.v1.core.kv_cache_utils import (
     get_block_hash,
     make_block_hash_with_group_id,
 )
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.request import Request
 
 
 class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
@@ -39,6 +41,14 @@ class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
             # TODO(acisseJZhong): vLLM has no TP-scoped save quorum, so this sets the
             # private _expected_worker_count: https://github.com/vllm-project/vllm/issues/69786
             self.scheduler_manager._expected_worker_count = get_tp_group().world_size
+        # Prompt tokens this connector loaded from CPU into admitted requests (scheduler side).
+        self.num_loaded_tokens = 0
+
+    def update_state_after_alloc(
+        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+    ) -> None:
+        self.num_loaded_tokens += num_external_tokens
+        super().update_state_after_alloc(request, blocks, num_external_tokens)
 
     def get_pending_save_ids(self) -> set[int]:
         """Snapshot queued/in-flight saves, including the next finish-time batch."""
