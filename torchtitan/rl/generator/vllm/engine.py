@@ -500,6 +500,7 @@ class VLLMEngine(GenerationEngine):
         # Counts since the engine started, and a copy taken at the last `log_stats`.
         self._request_counts = _RequestCounts()
         self._request_counts_at_log_stats = _RequestCounts()
+        self._has_logged_stats = False
         # Each open session's last turn: its group, and its reusable history's length and hash.
         self._last_turns: dict[str, tuple[int, int, int]] = {}
         # The routing session and group of each request in vLLM, by our request id.
@@ -1176,6 +1177,7 @@ class VLLMEngine(GenerationEngine):
             Session KV after step 12: 52 live sessions; evicted so far: ...
             CPU KV cache after step 12, so far, blocks of all KV groups: 5000 stored, 40 loaded; ...
 
+        The first call's window starts at the engine's start-up: "generator_3 before step 13: ...".
         Host-loaded tokens count when a request is admitted, prompt tokens when it finishes.
         """
         # Called on the actor's thread while the engine loop steps: a copy taken mid-update
@@ -1185,12 +1187,18 @@ class VLLMEngine(GenerationEngine):
             counts.num_host_loaded_tokens = self._offload_connector.num_loaded_tokens
         window = counts.since(self._request_counts_at_log_stats)
         self._request_counts_at_log_stats = dataclasses.replace(counts)
+        window_label = (
+            f"during step {step}"
+            if self._has_logged_stats
+            else f"before step {step + 1}"
+        )
+        self._has_logged_stats = True
         logger.info(
-            "%s during step %d: %d requests aborted for a non-finite logprob since the last step "
+            "%s %s: %d requests aborted for a non-finite logprob since the last step "
             "(%d in total), %d sessions released, reusable history: %d tokens, %.2f%% "
             "computed, host-loaded: %.2f%% of %d prompt tokens, preemptions: %d",
             self._generator_name,
-            step,
+            window_label,
             window.num_non_finite_aborts,
             counts.num_non_finite_aborts,
             window.num_released_sessions,

@@ -196,6 +196,7 @@ def _vllm_engine(
     engine._generator_name = "generator_0"
     engine._request_counts = _RequestCounts()
     engine._request_counts_at_log_stats = _RequestCounts()
+    engine._has_logged_stats = False
     engine._last_turns = {}
     engine._kv_block_size = 4
     engine._offload_connector = None
@@ -580,8 +581,9 @@ def test_log_stats_counts_the_reusable_history_prefilled_again(caplog):
         engine.release_sessions([], [3])
         engine.log_stats(step=2)
 
+    # The first window starts at the engine's start-up.
     assert (
-        "generator_0 during step 1: 0 requests aborted for a non-finite logprob since the last "
+        "generator_0 before step 2: 0 requests aborted for a non-finite logprob since the last "
         "step (0 in total), 0 sessions released, reusable history: 8 tokens, 50.00% computed, "
         "host-loaded: 0.00% of 17 prompt tokens, preemptions: 0" in caplog.text
     )
@@ -590,7 +592,7 @@ def test_log_stats_counts_the_reusable_history_prefilled_again(caplog):
 
 
 def test_sync_log_step_logs_the_engine_stats_of_the_step_that_ended(caplog):
-    # The controller calls sync_log_step(5) as step 5 starts: the counts are step 4's.
+    # The controller calls sync_log_step(6) as step 6 starts: the counts are step 5's.
     engine = _vllm_engine()
     engine._session_kv_evictor = Mock(
         num_sessions=0, num_evicted_blocks=0, num_evicted_live_session_blocks=0
@@ -602,9 +604,12 @@ def test_sync_log_step_logs_the_engine_stats_of_the_step_that_ended(caplog):
 
     with caplog.at_level(logging.INFO, logger=vllm_engine_module.__name__):
         asyncio.run(generator.sync_log_step(5))
+        asyncio.run(generator.sync_log_step(6))
 
-    assert "generator_0 during step 4: " in caplog.text
-    assert "Session KV after step 4: " in caplog.text
+    # A resumed run's first window covers the engine's start-up and runs up to step 5.
+    assert "generator_0 before step 5: " in caplog.text
+    assert "generator_0 during step 5: " in caplog.text
+    assert "Session KV after step 5: " in caplog.text
 
 
 def test_log_stats_logs_the_cpu_kv_cache_counters(caplog):
