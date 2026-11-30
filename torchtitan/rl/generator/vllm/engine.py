@@ -176,6 +176,9 @@ class VLLMEngine(GenerationEngine):
         cuda_graph: VLLMCudaGraphConfig = field(default_factory=VLLMCudaGraphConfig)
         """CUDA graph capture settings for the vLLM engine."""
 
+        # TODO: with the session KV holder, free blocks above the watermark also cache idle
+        # sessions, so a lower watermark can cost prefix hits. Measure with the vllm.cpu_kv
+        # metrics before advising either way.
         watermark: float = 0.1
         """vLLM's ``EngineArgs.watermark``: the fraction of KV cache blocks that must stay
         free after admitting a waiting or preempted request. vLLM's default is 0.0.
@@ -452,6 +455,8 @@ class VLLMEngine(GenerationEngine):
         self._is_tp_rank_0 = rank % tp_degree == 0
         self._generator_name = generator_name
         stat_loggers = None
+        # Set by the factory `_build_stat_loggers` returns, when vLLM calls it.
+        self._otel_stat_logger: VllmOtelStatLogger | None = None
         if self._is_tp_rank_0:
             stat_loggers = self._build_stat_loggers(
                 StatLoggerContext(
@@ -470,16 +475,23 @@ class VLLMEngine(GenerationEngine):
         )
         # Every rank holds the same blocks in its own scheduler; only the engine loop thread
         # touches them.
+        scheduler = self._engine.engine_core.engine_core.scheduler
+        offload_connector = (
+            scheduler.connector
+            if config.kv_transfer_config is not None
+            and config.kv_transfer_config.kv_connector == "SimpleCPUOffloadConnector"
+            else None
+        )
         self._session_kv_holder: VLLMSessionKVHolder | None = None
+        # vLLM's request id for each of ours in flight (it may add a suffix), for the holder.
+        self._internal_request_ids: dict[str, str] = {}
         if config.session_kv_holder is not None:
-            scheduler = self._engine.engine_core.engine_core.scheduler
             self._session_kv_holder = config.session_kv_holder.build(
-                scheduler=scheduler,
-                offload_connector=scheduler.connector
-                if config.kv_transfer_config is not None
-                and config.kv_transfer_config.kv_connector
-                == "SimpleCPUOffloadConnector"
-                else None,
+                scheduler=scheduler, offload_connector=offload_connector
+            )
+        if self._otel_stat_logger is not None:
+            self._otel_stat_logger.observe_kv_reuse(
+                holder=self._session_kv_holder, connector=offload_connector
             )
 
     @staticmethod
@@ -594,6 +606,8 @@ class VLLMEngine(GenerationEngine):
         #   previous completion, cannot reuse anything past the previous prompt.
         # - None: every full block boundary, as before v0.29. Blocks are still freed
         #   when the request moves past them; hashed ones stay reusable until evicted.
+        # TODO: with CPU offload, a session reuses only its latest boundary's GDN states.
+        # vllm.cpu_kv.gdn_state_blocks shows how many older ones the CPU keeps.
         engine_kwargs["prefix_cache_retention_interval"] = None
         if self.config.kv_transfer_config is not None:
             extra = self.config.kv_transfer_config.kv_connector_extra_config
@@ -671,11 +685,12 @@ class VLLMEngine(GenerationEngine):
             return None
 
         def build_stat_logger(vllm_config, engine_index):
-            return stat_logger_config.build(
+            self._otel_stat_logger = stat_logger_config.build(
                 vllm_config=vllm_config,
                 engine_index=engine_index,
                 context=context,
             )
+            return self._otel_stat_logger
 
         return [build_stat_logger]
 
@@ -740,6 +755,7 @@ class VLLMEngine(GenerationEngine):
                         request.routing_session_id,
                         request.group_id,
                     )
+                    self._internal_request_ids[request.request_id] = internal_request_id
             except (ValueError, VLLMClientError) as exc:
                 rejected_requests.append((request.request_id, exc))
         return rejected_requests
@@ -865,7 +881,13 @@ class VLLMEngine(GenerationEngine):
         finished_requests += self._abort_running_requests_with_non_finite_logprobs()
 
         if self._session_kv_holder is not None:
-            self._session_kv_holder.after_step()
+            # Both abort paths, so the holder keeps no aborted turn's prefix longest.
+            aborted_request_ids = set()
+            for request in finished_requests:
+                internal_request_id = self._internal_request_ids.pop(request.request_id)
+                if request.finish_reason == "abort":
+                    aborted_request_ids.add(internal_request_id)
+            self._session_kv_holder.after_step(aborted_request_ids)
         return finished_requests
 
     def _abort_running_requests_with_non_finite_logprobs(self) -> list[FinishedRequest]:
