@@ -138,10 +138,10 @@ class InterGeneratorRouter(Configurable):
         Example: ``InterGeneratorRouter.Config(admission=KVRoomAdmission.Config())``. It needs
         generator data parallelism 1 and engines that report ``kv_cache_capacity()`` (SGLang:
         a ``mamba_max_states_per_path`` cap for linear attention, 1 by default; see its README). Metrics:
-        ``admission/groups_waiting``, ``admission/charged_kv_fraction``,
-        ``admission/charged_state_fraction`` when GDN states have a pool of their own (SGLang
-        with unified memory off), and the pause gauges (``admission/paused_sessions``,
-        ``admission/longest_pause_s``, ...)."""
+        ``admission/groups_waiting``, ``admission/charged_kv_fraction`` and its split by session
+        (``admission/charged_kv_fraction/idle/mean``, ...), ``admission/charged_state_fraction``
+        when GDN states have a pool of their own (SGLang with unified memory off), and the pause
+        gauges (``admission/paused_sessions``, ``admission/longest_pause_s``, ...)."""
 
         def __post_init__(self) -> None:
             if (
@@ -353,9 +353,10 @@ class InterGeneratorRouter(Configurable):
             await asyncio.sleep(_ADMISSION_RETRY_S)
 
     def admission_metrics(self) -> list[m.Metric]:
-        """Groups waiting for KV room, the fullest generator's charged fraction of its KV
-        blocks, and of its GDN state slots if they have a pool of their own, and the pause
-        gauges; log each generator's line. Empty without ``admission``; raises if the
+        """Groups waiting for KV room; each generator's charged fraction of its KV blocks (also
+        split into what its running, idle and not-called sessions charge), and of its GDN state
+        slots if they have a pool of their own, as the max and the mean over generators; the
+        pause gauges. Logs each generator's line. Empty without ``admission``; raises if the
         admission tick task died."""
         if self._admission is None:
             return []
@@ -374,16 +375,18 @@ class InterGeneratorRouter(Configurable):
             for count, reported in zip(counts, self._reported_counts, strict=True)
         )
         self._reported_counts = counts
+        charged_kv_fractions = admission.charged_kv_fractions()
+        paused_fractions = admission.paused_fractions()
         metrics = [
             m.Metric("admission/groups_waiting", m.NoReduce(len(self._waiting_groups))),
             m.Metric(
-                "admission/charged_kv_fraction",
-                m.Max.from_list(admission.charged_kv_fractions()),
+                "admission/charged_kv_fraction", m.Max.from_list(charged_kv_fractions)
             ),
             m.Metric(
-                "admission/paused_fraction",
-                m.Max.from_list(admission.paused_fractions()),
+                "admission/charged_kv_fraction", m.Mean.from_list(charged_kv_fractions)
             ),
+            m.Metric("admission/paused_fraction", m.Max.from_list(paused_fractions)),
+            m.Metric("admission/paused_fraction", m.Mean.from_list(paused_fractions)),
             m.Metric(
                 "admission/paused_sessions", m.NoReduce(admission.num_paused_sessions)
             ),
@@ -399,13 +402,27 @@ class InterGeneratorRouter(Configurable):
             m.Metric("admission/swaps", m.Sum(new_swaps)),
             m.Metric("admission/reclaims", m.Sum(new_reclaims)),
         ]
+        # E.g. admission/charged_kv_fraction/idle/mean: what idle sessions charge, over the pool.
+        for kind, fractions in admission.charged_kv_fractions_by_kind().items():
+            metrics += [
+                m.Metric(
+                    f"admission/charged_kv_fraction/{kind}", m.Max.from_list(fractions)
+                ),
+                m.Metric(
+                    f"admission/charged_kv_fraction/{kind}", m.Mean.from_list(fractions)
+                ),
+            ]
         state_fractions = admission.charged_state_fractions()
         if state_fractions:
-            metrics.append(
+            metrics += [
                 m.Metric(
                     "admission/charged_state_fraction", m.Max.from_list(state_fractions)
-                )
-            )
+                ),
+                m.Metric(
+                    "admission/charged_state_fraction",
+                    m.Mean.from_list(state_fractions),
+                ),
+            ]
         return metrics
 
     def _admission_tick(self) -> None:

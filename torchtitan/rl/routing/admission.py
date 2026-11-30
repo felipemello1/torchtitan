@@ -32,6 +32,8 @@ _IDLE_RECLAIM_S = 600.0
 # A session that has not called, or whose call runs, is charged the mean first prompt of this many
 # recent training sessions, and the mean reply over this many recent calls.
 _NUM_RECENT_CALLS = 64
+# The kinds of unpaused session `_charges_by_kind` splits a generator's charge into.
+_CHARGE_KINDS = ("running", "idle", "not_called")
 
 
 class KVRoomAdmission(Configurable):
@@ -529,6 +531,20 @@ class KVRoomAdmission(Configurable):
             for capacity, charge in zip(self._capacities, self._charges(), strict=True)
         ]
 
+    def charged_kv_fractions_by_kind(self) -> dict[str, list[float]]:
+        """`charged_kv_fractions` split by what the sessions do; per generator, the kinds sum
+        to its charged fraction.
+
+            {"running": [0.21, 0.0], "idle": [0.27, 0.0], "not_called": [0.26, 0.15]}
+        """
+        fractions = {kind: [] for kind in _CHARGE_KINDS}
+        for capacity, charge_by_kind in zip(
+            self._capacities, self._charges_by_kind(), strict=True
+        ):
+            for kind, charge in charge_by_kind.items():
+                fractions[kind].append(charge.num_blocks / capacity.num_blocks)
+        return fractions
+
     def charged_state_fractions(self) -> list[float]:
         """Per generator whose GDN states have a pool of their own, its charged states over
         that pool's slots; empty if none has one."""
@@ -585,9 +601,10 @@ class KVRoomAdmission(Configurable):
 
     def generator_lines(self) -> list[str]:
         """One line per generator, for a per-step log: charged fractions of its pools, the
-        paused charge, and its paused and reclaimed sessions.
+        paused charge, its paused and reclaimed sessions, and the charged blocks by kind.
 
-            generator 3: kv 0.95, states 0.40, paused 0.07, 6 paused, 1 reclaimed
+            generator 3: kv 0.95, states 0.40, paused 0.07, 6 paused, 1 reclaimed; kv = running
+            0.55 + idle 0.35 + not_called 0.05
         """
         paused_fractions = self.paused_fractions()
         num_paused = [0] * len(self._capacities)
@@ -600,18 +617,23 @@ class KVRoomAdmission(Configurable):
                 )
 
         lines = []
-        for index, (capacity, charge) in enumerate(
-            zip(self._capacities, self._charges(), strict=True)
+        for index, (capacity, charge_by_kind) in enumerate(
+            zip(self._capacities, self._charges_by_kind(), strict=True)
         ):
+            charge = sum(charge_by_kind.values(), _Charge())
             states = (
                 ""
                 if capacity.num_state_slots is None
                 else f", states {charge.num_states / capacity.num_state_slots:.2f}"
             )
+            kv_by_kind = " + ".join(
+                f"{kind} {kind_charge.num_blocks / capacity.num_blocks:.2f}"
+                for kind, kind_charge in charge_by_kind.items()
+            )
             lines.append(
                 f"generator {index}: kv {charge.num_blocks / capacity.num_blocks:.2f}{states}, "
                 f"paused {paused_fractions[index]:.2f}, {num_paused[index]} paused, "
-                f"{num_reclaimed[index]} reclaimed"
+                f"{num_reclaimed[index]} reclaimed; kv = {kv_by_kind}"
             )
         return lines
 
@@ -620,17 +642,34 @@ class KVRoomAdmission(Configurable):
     def _charges(self) -> list[_Charge]:
         """Each generator's unpaused sessions' blocks and GDN states, those that have not called
         included."""
+        return [
+            sum(charge_by_kind.values(), _Charge())
+            for charge_by_kind in self._charges_by_kind()
+        ]
+
+    def _charges_by_kind(self) -> list[dict[str, _Charge]]:
+        """`_charges`, split per generator by what each session does (the class docstring's
+        charge table):
+
+            running      a call of it runs
+            idle         it waits between calls
+            not_called   it has not called yet
+        """
         first_prompts = self._first_prompts or self._validation_first_prompts
         num_new_session_tokens = _mean(first_prompts) + _mean(self._replies)
-        charges = [_Charge() for _ in self._capacities]
+        charges = [
+            {kind: _Charge() for kind in _CHARGE_KINDS} for _ in self._capacities
+        ]
         for group in self._groups.values():
             capacity = self._capacities[group.generator]
-            charge = charges[group.generator]
+            charge_by_kind = charges[group.generator]
             for session in group.sessions.values():
                 if session.paused_at is not None or session.reclaimed:
                     continue
-                charge += self._session_charge(
-                    capacity, session, running=bool(session.running_request_ids)
+                running = bool(session.running_request_ids)
+                kind = "running" if running else "idle"
+                charge_by_kind[kind] += self._session_charge(
+                    capacity, session, running=running
                 )
 
             # Sessions that have not called yet; retried attempts can open more than the group.
@@ -638,12 +677,11 @@ class KVRoomAdmission(Configurable):
             #   shrink its siblings' charge. Needs the rollout with each call; Verifiers' generation
             #   server doesn't get it yet (the TODO at its rollouter's session release).
             num_not_called = max(0, group.num_sessions - group.num_started)
-            charge += _Charge(
+            charge_by_kind["not_called"] += _Charge(
                 num_blocks=num_not_called
                 * capacity.session_blocks(num_new_session_tokens, running=True),
                 num_states=num_not_called * capacity.session_states(running=True),
             )
-            charges[group.generator] = charge
         return charges
 
     def _session_charge(
