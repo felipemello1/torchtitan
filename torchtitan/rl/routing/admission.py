@@ -16,7 +16,8 @@ from torchtitan.config import Configurable
 from torchtitan.rl.generator.engine import KVCacheCapacity
 
 # A group is placed while its generator's charged KV, the group's included, stays under this
-# share of the generator's blocks. The rest absorbs placed sessions' growth.
+# share of the generator's blocks, and of its state slots. The rest absorbs placed sessions'
+# growth and what the charge leaves out.
 _ADMIT_FRACTION = 0.95
 # A session that has not called, or whose call runs, is charged the mean first prompt and the
 # mean reply over this many recent ones.
@@ -30,13 +31,14 @@ class KVRoomAdmission(Configurable):
 
     The router's calls, for group 7 of 2 rollouts:
 
-        admission.place(7, num_sessions=2)  # -> 1, the generator with the most room; None: wait
+        admission.place(7, num_sessions=2)  # -> 1, the least charged generator after it; None: wait
         admission.start_call("r0", session_id="7/0", group_id=7, num_prompt_tokens=4000)  # -> 1
         admission.end_call("r0", num_reply_tokens=500)
         admission.release_session("7/0")  # -> 1, the generator that holds its KV
         admission.release_groups([7])
 
-    What each session of a placed group charges (`KVCacheCapacity.session_blocks`):
+    What each session of a placed group charges, in blocks (`KVCacheCapacity.session_blocks`)
+    and GDN states (`KVCacheCapacity.session_states`):
 
         a call of it runs      its latest prompt + the mean reply, running
         idle between calls     its last prompt + that call's reply, idle
@@ -50,6 +52,7 @@ class KVRoomAdmission(Configurable):
     generator that has no placed group, or, once a first prompt was seen, one where
 
         charged blocks + the group's  <= 95% x num_blocks
+        charged states + the group's  <= 95% x num_state_slots    (states in a pool of their own)
 
     Args:
         capacities: Each generator's KV cache capacity, by generator index.
@@ -70,23 +73,32 @@ class KVRoomAdmission(Configurable):
         self._replies: deque[int] = deque(maxlen=_NUM_RECENT_CALLS)
 
     def place(self, group_id: int, *, num_sessions: int) -> int | None:
-        """Place a new group on the generator with the most block room left after it, if one
-        fits; return that generator's index, or None."""
+        """Place a new group on the generator with the smallest charged fraction after it, if
+        one fits; return that generator's index, or None."""
         num_new_session_tokens = _mean(self._first_prompts) + _mean(self._replies)
-        best, best_room = None, None
+        best, best_fraction = None, None
         for index, (capacity, charge) in enumerate(
             zip(self._capacities, self._charges(), strict=True)
         ):
-            room = (
-                _ADMIT_FRACTION * capacity.num_blocks
-                - charge.num_blocks
-                - num_sessions
-                * capacity.session_blocks(num_new_session_tokens, running=True)
+            num_group_blocks = num_sessions * capacity.session_blocks(
+                num_new_session_tokens, running=True
             )
-            # Before any first prompt, the charge of a group that has not called is 0.
-            fits = charge.num_groups == 0 or (bool(self._first_prompts) and room >= 0)
-            if fits and (best_room is None or room > best_room):
-                best, best_room = index, room
+            num_group_states = num_sessions * capacity.session_states(running=True)
+            fraction = (charge.num_blocks + num_group_blocks) / capacity.num_blocks
+
+            if capacity.num_state_slots is not None:
+                # The states have a pool of their own: the fuller of the two pools decides.
+                state_fraction = (
+                    charge.num_states + num_group_states
+                ) / capacity.num_state_slots
+                fraction = max(fraction, state_fraction)
+
+            # Before any first prompt, a group that has not called charges 0 blocks.
+            fits = charge.num_groups == 0 or (
+                bool(self._first_prompts) and fraction <= _ADMIT_FRACTION
+            )
+            if fits and (best_fraction is None or fraction < best_fraction):
+                best, best_fraction = index, fraction
 
         if best is not None:
             self._groups[group_id] = _PlacedGroup(
@@ -167,15 +179,24 @@ class KVRoomAdmission(Configurable):
             for session_id in group.sessions:
                 del self._session_groups[session_id]
 
-    def charged_fractions(self) -> list[float]:
+    def charged_kv_fractions(self) -> list[float]:
         """Per generator, its charged blocks over its blocks."""
         return [
             charge.num_blocks / capacity.num_blocks
             for capacity, charge in zip(self._capacities, self._charges(), strict=True)
         ]
 
+    def charged_state_fractions(self) -> list[float]:
+        """Per generator whose GDN states have a pool of their own, its charged states over
+        that pool's slots; empty if none has one."""
+        return [
+            charge.num_states / capacity.num_state_slots
+            for capacity, charge in zip(self._capacities, self._charges(), strict=True)
+            if capacity.num_state_slots is not None
+        ]
+
     def _charges(self) -> list[_Charge]:
-        """Each generator's placed groups, and the blocks they charge."""
+        """Each generator's placed groups, and the blocks and GDN states they charge."""
         mean_reply = _mean(self._replies)
         num_new_session_tokens = _mean(self._first_prompts) + mean_reply
         charges = [_Charge() for _ in self._capacities]
@@ -189,6 +210,7 @@ class KVRoomAdmission(Configurable):
                 charge.num_blocks += capacity.session_blocks(
                     num_tokens, running=running
                 )
+                charge.num_states += capacity.session_states(running=running)
 
             # Sessions that have not called yet; retried attempts can open more than the group.
             # TODO: count started rollouts, not sessions, so a rollout's extra sessions don't
@@ -198,6 +220,7 @@ class KVRoomAdmission(Configurable):
             charge.num_blocks += num_not_called * capacity.session_blocks(
                 num_new_session_tokens, running=True
             )
+            charge.num_states += num_not_called * capacity.session_states(running=True)
         return charges
 
 
@@ -238,6 +261,7 @@ class _Charge:
 
     num_groups: int = 0
     num_blocks: int = 0
+    num_states: int = 0
 
 
 def _mean(values: deque[int]) -> int:
