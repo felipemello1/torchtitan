@@ -574,6 +574,10 @@ class InterGeneratorRouter(Configurable):
         sl.set_step(step)
         await self._fanout("sync_log_step", step)
 
+    async def log_engine_stats(self, step: int) -> None:
+        """Have every generator log its engine's stats for step `step` (`Generator.log_engine_stats`)."""
+        await self._fanout("log_engine_stats", step)
+
     async def release_session(self, routing_session_id: str, *, group_id: int) -> None:
         """Forget a routing session after its rollout's last generation call, and tell its
         generator to release the session's cached KV.

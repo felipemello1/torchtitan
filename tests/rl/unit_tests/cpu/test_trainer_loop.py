@@ -109,8 +109,14 @@ def _controller(
     controller.trainer = TrainerHandle(
         all_ranks=trainer, rank0=trainer, by_dp_rank=[trainer]
     )
+
+    async def log_engine_stats(step):
+        events.append(f"engine stats {step}")
+
     controller.generator_router = SimpleNamespace(
-        sync_log_step=_Endpoint(), pull_model_state_dict=_Endpoint(pull)
+        sync_log_step=_Endpoint(),
+        pull_model_state_dict=_Endpoint(pull),
+        log_engine_stats=_Endpoint(log_engine_stats),
     )
     controller.batcher = SimpleNamespace(
         sync_log_step=SimpleNamespace(broadcast=lambda step: None),
@@ -208,6 +214,8 @@ def test_push_then_pull_then_release_after_each_optimizer_step() -> None:
         "push end",
         "pull 2",
         "release 5 trained",
+        # No sync_log_step follows the last step: its engine stats are logged after its pull.
+        "engine stats 2",
     ]
     # Each optimizer step saves the buffer's state next to the rollouter's keys
     saved_state = {"step": 0, "group_buffer": {"demand": 29}}
@@ -253,7 +261,7 @@ def test_last_push_and_pull_finish_before_the_loop_returns() -> None:
     events: list[str] = []
     _run(_controller(events), num_training_steps=1)
 
-    assert events[-3:] == ["push end", "pull 1", "release 5 trained"]
+    assert events[-4:] == ["push end", "pull 1", "release 5 trained", "engine stats 1"]
 
 
 def test_push_time_is_logged_at_its_step_and_pull_time_one_step_late() -> None:

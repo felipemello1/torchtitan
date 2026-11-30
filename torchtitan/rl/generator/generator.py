@@ -381,11 +381,12 @@ class Generator(Configurable):
         sl.set_step(step, relative_step=relative_step)
         # The controller calls this as step `step` starts, so the engine's counts since the last
         # call are what it did during step `step - 1` (W&B's row `step - 1`).
-        # TODO: the last step's window is never logged (no call follows it), and after a resume the
-        #   first window ("during step S") covers the engine's start-up. Fixing both needs a final
-        #   controller sync after its loop (it moves every actor's step) and a reset-only method
-        #   in the vLLM and SGLang engines.
         self._engine_loop.log_engine_stats(step - 1)
+
+    async def log_engine_stats(self, step: int) -> None:
+        """Log the engine's stats for step `step`: the controller calls it after its last step,
+        which no `sync_log_step` follows."""
+        self._engine_loop.log_engine_stats(step)
 
     async def start_engine_loop(self) -> None:
         """Start the background engine loop on every rank (one-time, idempotent)."""
