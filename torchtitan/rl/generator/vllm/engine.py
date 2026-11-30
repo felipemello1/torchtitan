@@ -294,7 +294,7 @@ class VLLMEngine(GenerationEngine):
         - With `cuda_graph.mode="FULL"`, every target step up to the largest capture size
           replays a FULL graph; the drafter replays piecewise graphs (`VLLMCudaGraphConfig.mode`).
         - Prefix-cache hits keep their last KV block (vLLM's `disable_eagle_block_drop`), so a
-          turn recomputes only its new tokens.
+          turn recomputes only its new tokens and those past its last full block.
         - With `kv_cache_dtype="fp8"`, needs an FA4 whose forward takes `query_len_in_heads`
           (verify rows run as one SwapAB call).
         - Not supported with `debug.batch_invariant`, generator data parallelism > 1,
@@ -424,12 +424,6 @@ class VLLMEngine(GenerationEngine):
                     "kv_cache_dtype='fp8' is untested with MLA attention, but layers "
                     f"{mla_layers[:2]} use it; set kv_cache_dtype='auto'"
                 )
-            import flash_attn.cute
-
-            # Once per generator process: an FA4 copy earlier on PYTHONPATH replaces the venv's.
-            logger.info(
-                f"fp8 KV cache: flash_attn.cute from {flash_attn.cute.__file__}"
-            )
             if config.num_speculative_tokens > 0 and not fa4_takes_query_len_in_heads():
                 # fp8 verify rows run as one FA4 call with query_len_in_heads (`_verify_rows_as_decode`).
                 # TODO: once a released FA4 takes query_len_in_heads (Dao-AILab/flash-attention#3217),
@@ -440,6 +434,12 @@ class VLLMEngine(GenerationEngine):
                     "Install an FA4 with query_len_in_heads (Dao-AILab/flash-attention#3217), or set "
                     "num_speculative_tokens=0 or kv_cache_dtype='auto'"
                 )
+            import flash_attn.cute
+
+            # Once per generator process: an FA4 copy earlier on PYTHONPATH replaces the venv's.
+            logger.info(
+                f"fp8 KV cache: flash_attn.cute from {flash_attn.cute.__file__}"
+            )
         if config.num_speculative_tokens > 0 and vision_processor is not None:
             # TODO: vLLM's drafter reads the image token id from the target's config
             # (SpecDecodeBaseProposer.load_model); support vision models once tested.
@@ -691,8 +691,7 @@ class VLLMEngine(GenerationEngine):
                 # Keep each prefix hit's last block. vLLM drops it with drafts, so every turn recomputes
                 # 1-2 blocks of its history (1,664 tokens each with an fp8 cache). Keeping it can only
                 # lower acceptance: the draft's KV at the block's last token came from the next token.
-                # TODO: settle the upstream shape with #6287, which leaves this key out (research
-                #   discussion 203, vllm_stack/PLAN.md decision 2). Drop the key at the first vLLM pin
+                # TODO: #6287 leaves this key out; settle it there. Drop the key at the first vLLM pin
                 #   past vllm-project/vllm#66234, which removes the drop.
                 "disable_eagle_block_drop": True,
             }
@@ -1014,8 +1013,8 @@ class VLLMEngine(GenerationEngine):
             generator_3: aborted request g7/r0: the first NaN or -inf logprob is at generated
             token index 811 of 812
         """
-        # TODO: also log the prompt's cache split (GPU hit / CPU load / computed), as r8's run
-        #   did; it needs the KV connector's per-request load count.
+        # TODO: also log the prompt's cache split (GPU hit / CPU load / computed); it needs the KV
+        #   connector's per-request load count.
         self._request_counts.num_non_finite_aborts += 1
         # Count the session's aborts, which salt its next requests.
         session = self._request_sessions.get(request_id)
