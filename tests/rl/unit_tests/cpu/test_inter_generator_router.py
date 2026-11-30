@@ -584,3 +584,5 @@ def test_admission_routes_calls_to_the_placed_generator():
     assert keys["admission/groups_waiting"] == 0
     # gen0's group has not called: 1 x ceil((100 + 50) / 10) = 15 of 100 blocks.
     assert keys["admission/charged_kv_fraction/max"] == pytest.approx(0.15)
+    # No GDN state pool of its own (no states at all here), so no state gauge.
+    assert "admission/charged_state_fraction/max" not in keys
