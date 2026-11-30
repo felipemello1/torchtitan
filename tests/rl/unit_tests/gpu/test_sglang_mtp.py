@@ -377,17 +377,24 @@ class TestSGLangMTP(unittest.TestCase):
     dist.is_initialized() or "RANK" in os.environ, "requires torchrun launcher"
 )
 class TestSGLangMTPSmallPool(unittest.TestCase):
-    """The engine's admission rules with drafts, on a KV pool a few requests fill: the
+    """The engine's admission rules with drafts, on a pool a few requests fill: the
     watermark (SGLangEngine.Config.watermark), the preemption switches, the capacity
     admission reads, and a GDN state cache that runs fewer requests than max_num_seqs.
     Also what the engine logs about a session's turns: its reusable history, and the
     prompt split of an abort. Builds only the engine.
 
-    The pool is just above max_context_length (4,096 tokens), so one request can fill 90%
-    of it. Each test drives its own requests and leaves nothing running.
+    KV and GDN states share SGLang's unified pool, 58,920 tokens; a state takes 2,726 of
+    them. A running request holds about 5 states, a finished session 2:
+
+        3 requests of 3,000 tokens run    15 states + 9,000 KV tokens: 9,010 tokens free
+
+    Each test starts from an empty cache, drives its own requests and leaves nothing
+    running.
     """
 
-    MAX_TOTAL_TOKENS = 4400
+    # Sets the pool to 58,920 tokens: its 20 state slots leave KV_TOKENS.
+    MAX_TOTAL_TOKENS = 7132
+    KV_TOKENS = 4400
     MAX_NUM_BATCHED_TOKENS = 2048
     MAX_NUM_SEQS = 8
     # SGLang sets aside 5 GDN state slots per running request, so it runs at most 4.
@@ -411,7 +418,8 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
             "0.8B",
             trainer_parallelism=ParallelismConfig(data_parallel_shard_degree=1),
             generator_parallelism=InferenceParallelismConfig(),
-            seq_len=4096,
+            # Room for a 7,000-token prompt.
+            seq_len=8192,
         )
         cls.engine = SGLangEngine.Config(
             cuda_graph="breakable",
@@ -444,20 +452,54 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
             output_dir=tempfile.gettempdir(),
         )
         cls.scheduler = cls.engine._scheduler
-        cls.pool_tokens = cls.scheduler.max_total_num_tokens
+        allocator = cls.scheduler.token_to_kv_pool_allocator
+        cls.pool_tokens = allocator.size
+        cls.state_tokens = allocator.admission_rules().state_slot_cost
         cls.watermark_tokens = int(0.1 * cls.pool_tokens)
 
         tokenizer = AutoTokenizer.from_pretrained(checkpoint)
         rl_root = Path(__file__).resolve().parents[4] / "torchtitan" / "rl"
         text = "\n".join(path.read_text() for path in sorted(rl_root.rglob("*.md")))
         cls.token_ids = tokenizer.encode(text)
-        cls.next_token = 0
+
+    def setUp(self):
+        # The tests' numbers count from an empty cache.
+        self.assertTrue(self.scheduler.flush_cache(empty_cache=False))
+        type(self).next_token = 0
 
     def _prompt(self, num_tokens: int) -> list[int]:
-        """Text no earlier request sent, so no prefix is cached."""
+        """Text no request sent since the cache was emptied, so no prefix is cached."""
         start = self.next_token
         type(self).next_token += num_tokens
-        return self.token_ids[start : start + num_tokens]
+        prompt = self.token_ids[start : start + num_tokens]
+        self.assertEqual(len(prompt), num_tokens)
+        return prompt
+
+    def _free_tokens(self) -> int:
+        """What SGLang's prefill admission counts as free: unused tokens, and cached KV it
+        can evict (cached GDN states it can evict do not count)."""
+        allocator = self.scheduler.token_to_kv_pool_allocator
+        return (
+            allocator.available_size() + self.scheduler.tree_cache.full_evictable_size()
+        )
+
+    def _admission_tokens(self, num_prompt_tokens: int) -> int:
+        """What SGLang's prefill admission sets aside for a new turn: its prompt, its
+        reply, a page and one state slot (its other state slots come later)."""
+        return num_prompt_tokens + self.MAX_TOKENS + 1 + self.state_tokens
+
+    def _run_first_turns(self, session_ids: list[str], num_prompt_tokens: int) -> None:
+        """Run one turn of each new session, at most max_num_seqs at a time, and keep the
+        sessions, so their KV and GDN states stay cached."""
+        finished: dict[str, FinishedRequest] = {}
+        for start in range(0, len(session_ids), self.MAX_NUM_SEQS):
+            requests = [
+                self._request(session_id, num_prompt_tokens, group_id=1)
+                for session_id in session_ids[start : start + self.MAX_NUM_SEQS]
+            ]
+            self.assertEqual(self.engine.add_requests(requests), [])
+            while self.engine.has_unfinished_requests():
+                self._step(finished)
 
     def _request(
         self, request_id: str, num_prompt_tokens: int, *, group_id: int
@@ -495,8 +537,9 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
         turn_group_id: int,
     ):
         """Start `num_running` requests, then a new turn once they all run; return each
-        request's result, and the steps at which the turn left SGLang's waiting queue and
-        the first running request finished."""
+        request's result, the steps at which the turn left SGLang's waiting queue and the
+        first running request finished, and the free tokens (`_free_tokens`) the turn
+        found."""
         finished: dict[str, FinishedRequest] = {}
         running_ids = [f"running{i}" for i in range(num_running)]
         requests = [
@@ -508,7 +551,9 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
         self.assertEqual(self.engine.add_requests(requests), [])
         while self._running() != set(running_ids):
             self._step(finished)
-        self.assertEqual(finished, {})
+            # A request that ends before the others run would keep this loop waiting.
+            self.assertEqual(finished, {})
+        free_tokens = self._free_tokens()
 
         turn = self._request("turn", num_turn_prompt_tokens, group_id=turn_group_id)
         self.assertEqual(self.engine.add_requests([turn]), [])
@@ -522,32 +567,43 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
                 turn_admitted_at = step
         self.engine.release_sessions([*running_ids, "turn"], [])
         print(
-            f"  turn admitted at step {turn_admitted_at}, first finish {first_finish_at}"
+            f"  {free_tokens} tokens free, turn admitted at step {turn_admitted_at}, "
+            f"first finish {first_finish_at}"
         )
-        return finished, turn_admitted_at, first_finish_at
+        return finished, turn_admitted_at, first_finish_at, free_tokens
 
     def test_kv_cache_capacity_leaves_out_the_watermark_and_a_chunk(self):
         # The other tests' numbers assume this pool.
-        self.assertEqual(self.pool_tokens, self.MAX_TOTAL_TOKENS)
+        self.assertEqual(
+            self.pool_tokens - self.NUM_STATE_SLOTS * self.state_tokens, self.KV_TOKENS
+        )
         capacity = self.engine.kv_cache_capacity()
         self.assertEqual(
             capacity.num_blocks,
             self.pool_tokens - self.watermark_tokens - self.MAX_NUM_BATCHED_TOKENS,
         )
+        self.assertEqual(capacity.blocks_per_state, self.state_tokens)
 
     def test_a_turn_over_the_watermark_waits_for_a_running_request_to_leave(self):
-        # 3 running requests hold 75% of the pool. The turn fits the free room but leaves
-        # less than the watermark (440) free:
-        #   free before the turn   4,400 - 3 x 1,100 - up to 3 x 64 decoded - SGLang's reply
-        #                          reserve: 954 (at the turn's first check) to 1,081 tokens
-        #   the turn               735 prompt + 64 reply + 1 = 800 > 1,081 - 440
-        finished, turn_admitted_at, first_finish_at = self._turn_while_requests_run(
+        # 3 running requests of 3,000 tokens leave about 9,010 tokens free. The turn fits
+        # that room but leaves less than the watermark (5,892) free:
+        #   the turn   500 prompt + 64 reply + 1 + a state slot (2,726) = 3,291
+        #              > 9,010 - 5,892 = 3,118
+        (
+            finished,
+            turn_admitted_at,
+            first_finish_at,
+            free_tokens,
+        ) = self._turn_while_requests_run(
             num_running=3,
-            num_running_prompt_tokens=self.pool_tokens // 4,
+            num_running_prompt_tokens=3000,
             running_group_id=1,
-            num_turn_prompt_tokens=735,
+            num_turn_prompt_tokens=500,
             turn_group_id=1,
         )
+        turn_tokens = self._admission_tokens(500)
+        self.assertLess(free_tokens - self.watermark_tokens, turn_tokens)
+        self.assertLessEqual(turn_tokens, free_tokens - 3 * self.MAX_TOKENS)
         self.assertGreaterEqual(turn_admitted_at, first_finish_at)
         # Admitted within a few steps of the room coming back.
         self.assertLessEqual(turn_admitted_at, first_finish_at + 3)
@@ -558,7 +614,7 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
         # group 50: SGLang's default preemption would retract a running request for it.
         # Only a request that leaves makes room.
         num_running = self.scheduler.max_running_requests
-        finished, turn_admitted_at, first_finish_at = self._turn_while_requests_run(
+        finished, turn_admitted_at, first_finish_at, _ = self._turn_while_requests_run(
             num_running=num_running,
             num_running_prompt_tokens=700,
             running_group_id=50,
@@ -606,44 +662,50 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
         )
 
     def test_nothing_running_admits_a_turn_over_the_watermark(self):
-        # 3,910 + 64 + 1 = 3,975 tokens leave 425 of 4,400 free, under the 440 watermark.
-        num_prompt_tokens = self.pool_tokens - self.watermark_tokens - 50
+        # 8 idle sessions, run one at a time, keep 16 state slots: about 15,300 tokens count
+        # as free. A 7,000-token turn takes 9,791 and leaves about 5,500, under the 5,892
+        # watermark.
+        # TODO: with 9 idle sessions (18 of the 20 state slots) the turn fits but never
+        #   starts; cause not found yet.
+        idle_ids = [f"idle{i}" for i in range(8)]
+        for idle_id in idle_ids:
+            self._run_first_turns([idle_id], 200)
+        free_tokens = self._free_tokens()
+        turn_tokens = self._admission_tokens(7000)
+        self.assertLess(free_tokens - turn_tokens, self.watermark_tokens)
+        self.assertGreaterEqual(free_tokens, turn_tokens)
+
         finished: dict[str, FinishedRequest] = {}
         self.assertEqual(
-            self.engine.add_requests(
-                [self._request("alone", num_prompt_tokens, group_id=1)]
-            ),
-            [],
+            self.engine.add_requests([self._request("alone", 7000, group_id=1)]), []
         )
         self._step(finished)
         self.assertNotIn("alone", self._waiting())
         while self.engine.has_unfinished_requests():
             self._step(finished)
         self.assertEqual(len(finished["alone"].token_ids), self.MAX_TOKENS)
-        self.engine.release_sessions(["alone"], [])
+        self.engine.release_sessions([*idle_ids, "alone"], [])
 
     def test_idle_sessions_do_not_hold_back_a_turn(self):
-        # Three finished turns stay cached for their sessions: 3 x 30% of the pool.
-        finished: dict[str, FinishedRequest] = {}
-        idle_ids = [f"idle{i}" for i in range(3)]
-        self.assertEqual(
-            self.engine.add_requests(
-                [
-                    self._request(request_id, self.pool_tokens * 3 // 10, group_id=1)
-                    for request_id in idle_ids
-                ]
-            ),
-            [],
-        )
-        while self.engine.has_unfinished_requests():
-            self._step(finished)
+        # Six finished turns stay cached for their sessions: their states and about
+        # 21,400 KV tokens.
+        idle_ids = [f"idle{i}" for i in range(6)]
+        self._run_first_turns(idle_ids, 3500)
 
         # One request runs; a new turn needs room only the idle sessions' KV can give.
+        finished: dict[str, FinishedRequest] = {}
         self.assertEqual(
             self.engine.add_requests([self._request("runs", 200, group_id=1)]), []
         )
         while "runs" not in self._running():
             self._step(finished)
+        unused_tokens = self.scheduler.token_to_kv_pool_allocator.available_size()
+        turn_tokens = self._admission_tokens(600)
+        self.assertLess(unused_tokens - self.watermark_tokens, turn_tokens)
+        self.assertLessEqual(
+            turn_tokens,
+            self._free_tokens() - self.MAX_TOKENS - self.watermark_tokens,
+        )
         self.assertEqual(
             self.engine.add_requests([self._request("turn", 600, group_id=1)]), []
         )
@@ -659,9 +721,9 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
     def test_a_turn_after_an_eviction_reports_its_computed_reusable_history(self):
         """Three sessions of one turn, 1,000 prompt + 64 reply tokens, then their next turns:
 
-        kept      next turn at once                       1,024 reusable, 0 computed
-        changed   ... with the reply's last token changed  1,024 reusable, 0 computed
-        evicted   a 3,910-token request evicts it first   1,024 reusable, all computed
+        kept      next turn at once                         1,024 reusable, 0 computed
+        changed   ... with the reply's last token changed   1,024 reusable, 0 computed
+        evicted   8 new sessions evict its state first      1,024 reusable, all computed
         """
         finished: dict[str, FinishedRequest] = {}
 
@@ -697,14 +759,11 @@ class TestSGLangMTPSmallPool(unittest.TestCase):
             reply = run(request)
             self.assertEqual(len(reply.token_ids), self.MAX_TOKENS)
             if session_id == "evicted":
-                run(
-                    self._request(
-                        "filler",
-                        self.pool_tokens - self.watermark_tokens - 50,
-                        group_id=1,
-                    )
-                )
-                self.engine.release_sessions(["filler"], [])
+                # 8 new sessions need more state slots than the pool has left: SGLang
+                # evicts the oldest cached states, this session's among them.
+                filler_ids = [f"filler{i}" for i in range(self.MAX_NUM_SEQS)]
+                self._run_first_turns(filler_ids, 200)
+                self.engine.release_sessions(filler_ids, [])
             logged_counts()
             turn = next_turn(session_id, request, reply)
             line = logged_counts()
