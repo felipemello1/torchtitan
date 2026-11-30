@@ -688,12 +688,10 @@ class VLLMEngine(GenerationEngine):
 
     def log_stats(self, step: int) -> None:
         logger.info(
-            "Session KV at step %d: %d live sessions; evicted so far: %d blocks of ended "
-            "sessions and replaced requests, %d blocks live sessions no longer need",
+            "Session KV at step %d: %d live sessions, %d blocks evicted so far",
             step,
             self._session_kv_evictor.num_sessions,
             self._session_kv_evictor.num_evicted_blocks,
-            self._session_kv_evictor.num_evicted_live_session_blocks,
         )
 
     def load_model_state_dict(

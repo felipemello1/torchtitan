@@ -31,6 +31,10 @@ logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
+# Released groups the engine loop remembers, so that a late request of one starts no session. A
+# late request arrives seconds after its group's release; 4,096 groups span far longer.
+NUM_RELEASED_GROUP_IDS_KEPT = 4096
+
 
 class EngineLoopThread:
     """A daemon thread running its own event loop, where the engine and the engine loop live.
@@ -103,9 +107,7 @@ class EngineLoop:
     Threading: the engine and everything the loop touches (queue, replies, dispatcher) live on
     the engine loop thread, whose event loop is `event_loop`. `generate` and `load_model_state_dict`
     run on the caller's event loop and reach the loop only through the thread-safe queue and the
-    `concurrent.futures.Future`s it resolves. `release_groups` is an exception: it pops cache-salt
-    pins directly; each pop, like the loop's `setdefault`, is a single dict operation, atomic
-    under the GIL.
+    `concurrent.futures.Future`s it resolves.
 
     A model state dict load rides the same loop: `load_model_state_dict` puts a
     `ModelStateDictLoadMessage` on the queue, which rank 0 turns into a
@@ -167,6 +169,8 @@ class EngineLoop:
         # a group makes no more generation calls, so entries live until it calls
         # `release_groups`.
         self._group_min_policy_versions: dict[int, int] = {}
+        # RANK 0: recently released groups, oldest first (dict order).
+        self._released_group_ids: dict[int, None] = {}
 
         # Rank 0: messages `generate` and `load_model_state_dict` put; the loop takes them off to decide.
         self._queue = EngineLoopQueue(event_loop)
@@ -215,11 +219,6 @@ class EngineLoop:
 
     def release_groups(self, group_ids: list[int]) -> None:
         """RANK 0: drop the pinned cache salts and release the cached KV of finished rollout groups."""
-        # A pop can land partway through `_decide_next_action`'s stamping loop, so requests of a
-        # released group in one batch can get different versions. If every batch must see one
-        # consistent snapshot of the pins, send releases through the queue instead.
-        for group_id in group_ids:
-            self._group_min_policy_versions.pop(group_id, None)
         # Once the queue closes (shutdown or a crash), nothing is left to release.
         if self._rank == 0:
             self._queue.put(
@@ -480,6 +479,11 @@ class EngineLoop:
             if isinstance(message, SessionReleaseMessage):
                 released_session_ids.extend(message.session_ids)
                 released_group_ids.extend(message.group_ids)
+                for group_id in message.group_ids:
+                    self._group_min_policy_versions.pop(group_id, None)
+                    self._released_group_ids[group_id] = None
+                while len(self._released_group_ids) > NUM_RELEASED_GROUP_IDS_KEPT:
+                    del self._released_group_ids[next(iter(self._released_group_ids))]
                 continue
             # Skip a call its caller already cancelled; once running, the reply ignores cancellation, so only
             # the loop resolves it.
@@ -522,7 +526,13 @@ class EngineLoop:
         else:
             # `LoopAction.STEP`: admit whatever is pending (may be empty -> just keep stepping in-flight work).
             for request in pending_engine_requests:
-                if self._reset_kv_cache_on_model_state_dict_load:
+                if request.group_id in self._released_group_ids:
+                    # A late request of a released group (an abandoned attempt still in transit):
+                    # no session and no pin, which nothing would release. Group ids are used once,
+                    # so a released id only comes back with a late request.
+                    request.routing_session_id = None
+                    request.min_policy_version = self.policy_version
+                elif self._reset_kv_cache_on_model_state_dict_load:
                     # Each load resets all KV, so requests need no pin or salt.
                     request.min_policy_version = self.policy_version
                 else:

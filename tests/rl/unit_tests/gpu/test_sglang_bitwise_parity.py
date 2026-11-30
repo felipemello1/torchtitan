@@ -31,6 +31,9 @@ Test bitwise parity between the SGLang generator and the TorchTitan trainer.
       As in vLLM, a prompt of max_context_length - 1 tokens runs and stops at
       max_context_length tokens in total, and a prompt of max_context_length
       tokens is rejected.
+  8. test_a_request_without_a_session_opens_none (TestSGLangBitwiseParityVarlen only):
+      A request without a session id (a late request of a released group) opens
+      no SGLang session.
 
 Debug models with random weights start from the trainer's weights, loaded through the
 same in-place model state dict load.
@@ -417,6 +420,48 @@ class TestSGLangBitwiseParityVarlen(SGLangBitwiseParityTestBase):
         )
         self.assertEqual(len(finished[0].token_ids), 1)
 
+    def test_a_request_without_a_session_opens_none(self):
+        """The engine loop sends a late request of a released group without a session id.
+        SGLang opens no session for it, and the engine keeps none for the group's release:
+
+            routing_session_id "late/0"   SGLang opens "late/0"; the group's release closes it
+            routing_session_id None       no session
+        """
+        # Used by no other test.
+        group_id = 10**6
+
+        def open_session_ids() -> set[str]:
+            return set(
+                self.engine._scheduler.tree_cache.session_refs._session_generations
+            )
+
+        def run(request_id: str, routing_session_id: str | None) -> None:
+            request = EngineRequest(
+                request_id=request_id,
+                prompt=Prompt(token_ids=self.prompt_ids[0]),
+                sampling=SamplingConfig(
+                    temperature=1.0, max_tokens=4, seed=7, stop_token_ids=[]
+                ),
+                group_id=group_id,
+                routing_session_id=routing_session_id,
+                arrival_time=time.time(),
+            )
+            request.min_policy_version = self.policy_version
+            self.assertEqual(self.engine.add_requests([request]), [])
+            while self.engine.has_unfinished_requests():
+                self.engine.step()
+
+        run("live", "late/0")
+        self.assertIn("late/0", open_session_ids())
+        self.assertEqual(self.engine._group_sessions[group_id], {"late/0"})
+        self.engine.release_sessions([], [group_id])
+        self.assertNotIn("late/0", open_session_ids())
+
+        num_open_sessions = len(open_session_ids())
+        run("late", None)
+        self.assertEqual(len(open_session_ids()), num_open_sessions)
+        self.assertNotIn(group_id, self.engine._group_sessions)
+
 
 def _qwen3_moe_debug_tp2_ep2_config() -> Controller.Config:
     """The Qwen3 MoE debug model with EP 2 over TP 2, on both sides."""
@@ -499,51 +544,6 @@ class TestSGLangBitwiseParityGDN(SGLangBitwiseParityTestBase):
         self.assertIsInstance(
             self.engine._scheduler.token_to_kv_pool_allocator, ChainAllocator
         )
-
-    def test_a_late_request_of_a_released_group_starts_no_session(self):
-        """A request of a released group (an abandoned attempt still in transit) reaches SGLang
-        without a session id: without the skip, SGLang reopens the session and nothing closes it.
-
-            request of the live group       session "late/0", kept for the group's release
-            request after the release       no session, nothing kept
-        """
-        scheduler = self.engine._scheduler
-        # Used by no other test: a released group id stays released.
-        group_id = 10**6
-        received_session_ids = []
-        process_input_requests = scheduler.process_input_requests
-
-        def record(requests):
-            received_session_ids.extend(request.session_id for request in requests)
-            return process_input_requests(requests)
-
-        def run(request_id: str, session_id: str) -> None:
-            request = EngineRequest(
-                request_id=request_id,
-                prompt=Prompt(token_ids=self.prompt_ids[0]),
-                sampling=SamplingConfig(
-                    temperature=1.0, max_tokens=4, seed=7, stop_token_ids=[]
-                ),
-                group_id=group_id,
-                routing_session_id=session_id,
-                arrival_time=time.time(),
-            )
-            request.min_policy_version = self.policy_version
-            self.assertEqual(self.engine.add_requests([request]), [])
-            while self.engine.has_unfinished_requests():
-                self.engine.step()
-
-        scheduler.process_input_requests = record
-        try:
-            run("live", "late/0")
-            self.assertEqual(self.engine._group_sessions[group_id], {"late/0"})
-            self.engine.release_sessions([], [group_id])
-            run("late", "late/1")
-        finally:
-            scheduler.process_input_requests = process_input_requests
-
-        self.assertEqual(received_session_ids, ["late/0", None])
-        self.assertNotIn(group_id, self.engine._group_sessions)
 
 
 class TestSGLangBitwiseParityGDNHiCache(TestSGLangBitwiseParityGDN):

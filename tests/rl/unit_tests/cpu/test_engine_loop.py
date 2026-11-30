@@ -576,7 +576,7 @@ def test_step_with_kv_reset_uses_current_version_without_pins(runner) -> None:
     assert engine_loop._group_min_policy_versions == {}
 
 
-def test_release_groups_drops_pins(runner) -> None:
+def test_a_late_request_of_a_released_group_gets_no_session_and_no_pin(runner) -> None:
     engine_loop = _bare_loop(event_loop=runner.get_loop())
     engine_loop.policy_version = 3
     _admit(runner, engine_loop, _request("t0", group_id=1, routing_session_id="s0"))
@@ -584,13 +584,19 @@ def test_release_groups_drops_pins(runner) -> None:
 
     # Releasing a group this generator never served is a no-op.
     engine_loop.release_groups([1, 9])
-
-    assert engine_loop._group_min_policy_versions == {2: 3}
     engine_loop.policy_version = 4
-    assert (
-        _admit(runner, engine_loop, _request("t2", group_id=1, routing_session_id="s0"))
-        == 4
-    )
+    # A late request (an abandoned attempt still in transit) runs at the current version.
+    late = _request("t2", group_id=1, routing_session_id="s0")
+    assert _admit(runner, engine_loop, late) == 4
+    assert late.routing_session_id is None
+    assert engine_loop._group_min_policy_versions == {2: 3}
+
+    # Queued before its group's release, in the same decision: late too, since every rank
+    # releases before it admits.
+    late = _request("t3", group_id=2, routing_session_id="s1")
+    _decide(runner, engine_loop, [], late, SessionReleaseMessage(group_ids=[2]))
+    assert (late.routing_session_id, late.min_policy_version) == (None, 4)
+    assert engine_loop._group_min_policy_versions == {}
 
 
 # --- engine loop thread ---
@@ -963,9 +969,10 @@ def test_generate_endpoint_queues_a_request_with_the_default_sampling(
         assert (request.group_id, request.routing_session_id) == (4, "s1")
 
         await generator.release_groups([4])
-        assert generator._engine_loop._group_min_policy_versions == {}
         await asyncio.wait_for(generator.close(), _TIMEOUT_S)
         await asyncio.wait_for(waiting, _TIMEOUT_S)
+        # The loop drops the pin when it takes the release, before the close behind it.
+        assert generator._engine_loop._group_min_policy_versions == {}
 
     asyncio.run(run())
 
