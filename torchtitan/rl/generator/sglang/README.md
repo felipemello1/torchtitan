@@ -83,6 +83,7 @@ scripts/install_rl_env.sh --sglang
 | KDA linear attention (Kimi K3) | Supported; see below |
 | MTP speculative decoding (Qwen3.5) | Supported at TP 1 and DP 1 for GDN models without MoE; see below |
 | MLA (DeepSeek V3) | Supported with per-head K/V in the KV cache, as the vLLM engine runs MLA in batch-invariant mode; SGLang's compressed-latent MLA cache is not used |
+| fp8 KV cache (`SGLangEngine.Config.kv_cache_dtype="fp8"`) | Supported on SM100-family GPUs at TP 1 and DP 1, outside batch-invariant mode, with or without HiCache or MTP drafts; tested on GDN models (Qwen3.5). Raises for sliding-window layers, MLA layers (DeepSeek V3, Kimi K3) and the Mooncake HiCache storage backend (untested). Attention runs FA4's fp8 forward |
 | Flex attention, attention sinks (GPT-OSS) | Not supported |
 | MoE with expert parallelism over the DP and TP ranks, Dist-MoE | Supported; see below |
 | Sequence parallelism | Not supported |
@@ -367,6 +368,8 @@ which emits 1 to 4 tokens.
   recurrence), not the trainer's Attention Gym kernels. So logprobs are not
   bitwise equal to the trainer's or to those without drafts;
   `tests/rl/unit_tests/gpu/test_sglang_mtp.py` bounds the gap.
+- With `kv_cache_dtype="fp8"`, the draft's KV cache is fp8 too, and the logprob
+  gap to the trainer about doubles, as without drafts.
 - Memory: for each running request, ReplaySSM keeps a ring of up to 16 accepted
   tokens' records on top of the request's state slot, and folds it in when
   full. On Qwen3.5-27B at 3 drafts, that is 12 MiB per request, plus 11 MiB
