@@ -200,8 +200,7 @@ replay count.
 
 ### KV and states share one pool
 
-For GDN and KDA models, the engine turns on SGLang's unified memory (not with
-MTP drafts, see below): the full
+For GDN and KDA models, the engine turns on SGLang's unified memory: the full
 attention layers' KV cache and the GDN / KDA states share one pool, so memory
 that no state uses can hold KV, and the other way around. SGLang sets aside 5
 state slots per running request (the request takes 3: a live slot and the 2 track
@@ -403,19 +402,20 @@ which emits 1 to 4 tokens.
   tokens' records on top of the request's state slot, and folds it in when
   full. On Qwen3.5-27B at 3 drafts, that is 12 MiB per request, plus 11 MiB
   of conv windows (SGLang's default verify would keep 4 full states: 576 MiB).
-  At the pinned SGLang the unified pool has no rings, so with drafts the engine
-  leaves unified memory off, and SGLang splits memory between KV and states by a
-  fixed ratio (`mamba_full_memory_ratio`). Qwen3.5-27B, one GB300,
-  `gpu_memory_limit=0.8`: 1.40M KV tokens. Without drafts, KV and states share
-  one pool, so KV can also use the memory that no state uses.
+  The pinned SGLang's unified pool has no rings, so the registry adds them
+  (`_patch_unified_replayssm_rings`), and KV and states share one pool with or
+  without drafts. Qwen3.5-27B, fp8 KV, one GB300, `gpu_memory_limit=0.9`: 5.47M
+  tokens, a state taking 4,422 of them (SGLang's separate pools: 3.28M KV tokens
+  next to 541 state slots).
 - Running requests: SGLang keeps at most (state slots) / 5 of them, with or
   without drafts (Qwen3.5-27B as above, 256 asked: 98 kept with drafts, 110
   without). The engine warns ("SGLang runs at most 98 requests at once, fewer
   than max_num_seqs=256") and runs what SGLang keeps; the other requests wait in
   SGLang's queue. The cap moves with free GPU memory.
 - HiCache: the host pool also keeps the draft layer's KV (SGLang's packed MTP
-  host pool). A session's turn loaded back from host memory gives the same
-  tokens and logprobs as one cached on the GPU (Qwen3.5-0.8B, fp8, seeded).
+  host pool; `_patch_hicache_packed_fused_draft` turns it on for the unified
+  pool). A session's turn loaded back from host memory gives the same tokens and
+  logprobs as one cached on the GPU (Qwen3.5-0.8B, fp8, seeded).
 - With `DebugConfig(seed=...)`, the same seed gives the same tokens; they differ
   from the tokens without drafts.
 - Speed: Qwen3.5-27B on one GB300, 54 multi-turn agent sessions of 27K-60K

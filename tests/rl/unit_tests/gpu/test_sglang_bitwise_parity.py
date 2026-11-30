@@ -1156,8 +1156,9 @@ def _qwen3_5_0_8b_tp1_config() -> Controller.Config:
 @unittest.skipUnless(MTP_MODEL_ENV in os.environ, f"set {MTP_MODEL_ENV}")
 class TestSGLangMTPFp8KVCacheGDNHiCache(TestSGLangFp8KVCacheGDNHiCache):
     """``TestSGLangFp8KVCacheGDNHiCache`` with 3 MTP drafts per decode step, on
-    Qwen3.5-0.8B's checkpoint: HiCache backs up the drafter's KV with the model's
-    (SGLang's packed MTP host pool), and a host load-back resumes the drafts.
+    Qwen3.5-0.8B's checkpoint: the unified pool holds the ReplaySSM rings, HiCache backs
+    up the drafter's KV with the model's (SGLang's packed MTP host pool), and a host
+    load-back resumes the drafts.
 
     Drafts change the decode kernels (SGLang's verify kernels), so logprobs match the
     trainer's within a tolerance, as in test_sglang_mtp.py.
@@ -1183,9 +1184,6 @@ class TestSGLangMTPFp8KVCacheGDNHiCache(TestSGLangFp8KVCacheGDNHiCache):
     # Measured 0.145 with drafts, 0.143 without: the low-probability entries round apart.
     # It guards against top-k read from wrong KV: a broken host load-back or draft verify.
     MAX_MEAN_ABS_TOPK_DIFF = 0.3
-
-    def test_runs_on_unified_memory(self):
-        self.skipTest("with drafts, the engine runs SGLang's separate state pool")
 
 
 def _debug_model_config(

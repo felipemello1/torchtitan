@@ -738,11 +738,10 @@ class SGLangEngine(GenerationEngine):
             for layer in model.layers
         )
         num_speculative_tokens = self.config.num_speculative_tokens
-        if num_speculative_tokens == 0 and has_linear_attention:
+        if has_linear_attention:
             # KV and GDN / KDA states share one pool, so memory one does not use can
             # hold the other (see the README). SGLang builds it for hybrid models only.
-            # With drafts, ReplaySSM needs SGLang's separate state pool: the unified
-            # one has no ReplaySSM rings at the pinned SGLang.
+            # With drafts, the registry's patches give it ReplaySSM rings.
             server_kwargs["enable_unified_memory"] = True
         if num_speculative_tokens > 0:
             # TODO: build the draft from a TorchTitan Qwen3.5 MTP module, which drops the
@@ -845,10 +844,12 @@ class SGLangEngine(GenerationEngine):
         if state_pool.mamba_cache.replayssm_d is None:
             raise RuntimeError(
                 "SGLang built no ReplaySSM rings for the GDN verify "
-                "(enable_linear_replayssm_spec); see _patch_replayssm_gate"
+                "(enable_linear_replayssm_spec); see _patch_replayssm_gate and "
+                "_patch_unified_replayssm_rings"
             )
 
-        # Logged at every start: the cap moves with free GPU memory.
+        # Logged at every start: the cap moves with free GPU memory. In the unified pool,
+        # SGLang sizes the cap by this many slots, and states can take more of the pool.
         num_state_slots = get_schedule().max_mamba_cache_size
         # TODO: SGLang has no public field for the slots it sets aside per running request
         #   (its base 3 plus tracking slots), so this calls its private sizing method.
@@ -906,8 +907,8 @@ class SGLangEngine(GenerationEngine):
 
         The tokens are the pool minus the room the engine keeps free:
 
-            27B on one GB300: 3,278,269 - 327,826 (watermark 0.1) - 16,384 (a prefill chunk)
-                              = 2,934,059
+            27B, MTP-3, one GB300: 5,473,117 - 547,311 (watermark 0.1) - 16,384 (a prefill
+                                   chunk) = 4,909,422; a GDN state takes 4,422 of them
         """
         # 0 or less when the pool is no larger than the free room (`KVRoomAdmission.__init__` raises).
         num_blocks = self._num_kv_cache_tokens - self._num_free_floor_tokens
