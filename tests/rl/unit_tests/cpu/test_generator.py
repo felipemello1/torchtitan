@@ -192,6 +192,8 @@ def _vllm_engine(
     engine._is_tp_rank_0 = True
     engine._generator_name = "generator_0"
     engine._num_non_finite_aborts = 0
+    engine._request_sessions = {}
+    engine._non_finite_abort_sessions = {}
     engine._vision_processor = None
     engine._pixel_values_lru_cache = LRUCache(
         1 << 20, getsizeof=lambda pixel_values: pixel_values.nbytes
@@ -511,6 +513,35 @@ def test_admission_salts_prompt_with_min_policy_version():
 
     _, kwargs = cast(_FakeLLMEngine, engine._engine).add_requests[0]
     assert kwargs["prompt"]["cache_salt"] == "6"
+
+
+def test_a_session_retries_a_non_finite_turn_under_a_new_cache_salt():
+    engine = _vllm_engine()
+    engine._engine.step = lambda: [
+        _request_output(
+            request_id="r0",
+            outputs=[
+                SimpleNamespace(**{**vars(_sample()), "cumulative_logprob": math.nan})
+            ],
+        )
+    ]
+
+    def salt_of_next_request(request_id, session_id):
+        request = _engine_request(request_id, min_policy_version=6)
+        request.routing_session_id = session_id
+        engine.add_requests([request])
+        _, kwargs = cast(_FakeLLMEngine, engine._engine).add_requests[-1]
+        return kwargs["prompt"]["cache_salt"]
+
+    assert salt_of_next_request("r0", "group=3/rollout=0") == "6"
+    [aborted] = engine.step()
+    assert aborted.finish_reason == "abort"
+
+    # Its sibling keeps the salt; a release of the group drops the session's count.
+    assert salt_of_next_request("r1", "group=3/rollout=0") == "6/non-finite-abort-1"
+    assert salt_of_next_request("r2", "group=3/rollout=1") == "6"
+    engine.release_sessions([], [3])
+    assert salt_of_next_request("r3", "group=3/rollout=0") == "6"
 
 
 def test_admission_with_kv_reset_does_not_salt_prompt():

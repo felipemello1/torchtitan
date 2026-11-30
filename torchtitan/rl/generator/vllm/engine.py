@@ -478,6 +478,11 @@ class VLLMEngine(GenerationEngine):
         # Requests aborted for a non-finite logprob: in total, and at the last `log_stats`.
         self._num_non_finite_aborts = 0
         self._num_non_finite_aborts_at_last_log = 0
+        # The routing session and group of each request in vLLM, by our request id.
+        self._request_sessions: dict[str, tuple[str, int]] = {}
+        # Sessions with a turn aborted for a non-finite logprob: their group and abort count.
+        # Their later requests take a new cache salt (see `_prompt_to_engine_input`).
+        self._non_finite_abort_sessions: dict[str, tuple[int, int]] = {}
         stat_loggers = None
         if self._is_tp_rank_0:
             stat_loggers = self._build_stat_loggers(
@@ -760,6 +765,12 @@ class VLLMEngine(GenerationEngine):
             except (ValueError, VLLMClientError) as exc:
                 rejected_requests.append((request.request_id, exc))
             else:
+                # None for a late request of a released group: it starts no session.
+                if request.routing_session_id is not None:
+                    self._request_sessions[request.request_id] = (
+                        request.routing_session_id,
+                        request.group_id,
+                    )
                 self._session_kv_evictor.track(
                     internal_request_id,
                     session_id=request.routing_session_id,
@@ -776,6 +787,15 @@ class VLLMEngine(GenerationEngine):
             if self._reset_kv_cache_on_model_state_dict_load
             else str(request.min_policy_version)
         )
+        # A session whose turn was aborted for a non-finite logprob starts over under a new
+        # salt: the cached KV that turn read may be what broke it, and the retry would read it
+        # again. GRPO siblings keep the old salt; one that also reads bad KV in the shared
+        # prompt aborts once, then starts over too.
+        _, num_aborts = self._non_finite_abort_sessions.get(
+            request.routing_session_id, (None, 0)
+        )
+        if num_aborts > 0:
+            cache_salt = f"{cache_salt or ''}/non-finite-abort-{num_aborts}"
         if request.prompt.images:
             return image_prompt_to_engine_input(
                 request.prompt, self._preprocess_images(request), cache_salt=cache_salt
@@ -903,6 +923,9 @@ class VLLMEngine(GenerationEngine):
                 )
         finished_requests += self._abort_running_requests_with_non_finite_logprobs()
 
+        for request in finished_requests:
+            self._request_sessions.pop(request.request_id, None)
+
         self._session_kv_evictor.after_step()
         return finished_requests
 
@@ -956,6 +979,12 @@ class VLLMEngine(GenerationEngine):
             811 of 812
         """
         self._num_non_finite_aborts += 1
+        # Count the session's aborts, which salt its next requests.
+        session = self._request_sessions.get(request_id)
+        if session is not None:
+            session_id, group_id = session
+            _, num_aborts = self._non_finite_abort_sessions.get(session_id, (None, 0))
+            self._non_finite_abort_sessions[session_id] = (group_id, num_aborts + 1)
         if self._is_tp_rank_0:
             # The sampled token's logprob comes first in each position's entries.
             position = next(
@@ -983,6 +1012,10 @@ class VLLMEngine(GenerationEngine):
     def release_sessions(self, session_ids: list[str], group_ids: list[int]) -> None:
         if not session_ids and not group_ids:
             return
+        released_session_ids, released_group_ids = set(session_ids), set(group_ids)
+        for session_id, (group_id, _) in list(self._non_finite_abort_sessions.items()):
+            if session_id in released_session_ids or group_id in released_group_ids:
+                del self._non_finite_abort_sessions[session_id]
         self._session_kv_evictor.release(session_ids=session_ids, group_ids=group_ids)
 
     def kv_cache_capacity(self) -> KVCacheCapacity:
