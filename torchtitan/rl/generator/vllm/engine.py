@@ -500,6 +500,7 @@ class VLLMEngine(GenerationEngine):
         # Counts since the engine started, and a copy taken at the last `log_stats`.
         self._request_counts = _RequestCounts()
         self._request_counts_at_log_stats = _RequestCounts()
+        self._has_logged_stats = False
         # Each open session's last turn: its group, and its reusable history's length and hash.
         self._last_turns: dict[str, tuple[int, int, int]] = {}
         # The routing session and group of each request in vLLM, by our request id.
@@ -1166,13 +1167,17 @@ class VLLMEngine(GenerationEngine):
         )
 
     def log_stats(self, step: int) -> None:
-        """Log the counts since the previous step (`_RequestCounts`, this rank's requests), for
-        the run's monitor, in `SGLangEngine.log_stats`' format:
+        """Log the counts during step `step` (`_RequestCounts`, this rank's requests), for the
+        run's monitor, in `SGLangEngine.log_stats`' format, then the evictor's and the CPU
+        offload connector's totals after it:
 
-            generator_3 at step 12: 1 requests aborted for a non-finite logprob since the last
-            step (5 in total), 37 sessions released, reusable history: 8765432 tokens, 0.42%
-            computed, host-loaded: 1.10% of 9876543 prompt tokens, preemptions: 0
+            generator_3 during step 12: 1 requests aborted for a non-finite logprob since the
+            last step (5 in total), 37 sessions released, reusable history: 8765432 tokens,
+            0.42% computed, host-loaded: 1.10% of 9876543 prompt tokens, preemptions: 0
+            Session KV after step 12: 52 live sessions; evicted so far: ...
+            CPU KV cache after step 12, so far, blocks of all KV groups: 5000 stored, 40 loaded; ...
 
+        The first call's window starts at the engine's start-up: "generator_3 before step 13: ...".
         Host-loaded tokens count when a request is admitted, prompt tokens when it finishes.
         """
         # Called on the actor's thread while the engine loop steps: a copy taken mid-update
@@ -1182,12 +1187,18 @@ class VLLMEngine(GenerationEngine):
             counts.num_host_loaded_tokens = self._offload_connector.num_loaded_tokens
         window = counts.since(self._request_counts_at_log_stats)
         self._request_counts_at_log_stats = dataclasses.replace(counts)
+        window_label = (
+            f"during step {step}"
+            if self._has_logged_stats
+            else f"before step {step + 1}"
+        )
+        self._has_logged_stats = True
         logger.info(
-            "%s at step %d: %d requests aborted for a non-finite logprob since the last step "
+            "%s %s: %d requests aborted for a non-finite logprob since the last step "
             "(%d in total), %d sessions released, reusable history: %d tokens, %.2f%% "
             "computed, host-loaded: %.2f%% of %d prompt tokens, preemptions: %d",
             self._generator_name,
-            step,
+            window_label,
             window.num_non_finite_aborts,
             counts.num_non_finite_aborts,
             window.num_released_sessions,
@@ -1198,13 +1209,31 @@ class VLLMEngine(GenerationEngine):
             window.num_preemptions,
         )
         logger.info(
-            "Session KV at step %d: %d live sessions; evicted so far: %d blocks of ended "
+            "Session KV after step %d: %d live sessions; evicted so far: %d blocks of ended "
             "sessions and replaced requests, %d blocks live sessions no longer need",
             step,
             self._session_kv_evictor.num_sessions,
             self._session_kv_evictor.num_evicted_blocks,
             self._session_kv_evictor.num_evicted_live_session_blocks,
         )
+
+        connector = self._offload_connector
+        if connector is not None:
+            logger.info(
+                "CPU KV cache after step %d, so far, blocks of all KV groups: %d stored, %d "
+                "loaded; hashed GPU blocks vLLM reused for new KV: %d with a CPU copy, %d "
+                "without; broken prefix chains (attention blocks): %d hole (%d tokens), %d "
+                "no_state (%d tokens)",
+                step,
+                connector.num_stored_blocks,
+                connector.num_loaded_blocks,
+                connector.num_reused_gpu_blocks["with_cpu_copy"],
+                connector.num_reused_gpu_blocks["without_cpu_copy"],
+                connector.num_broken_chain_requests["hole"],
+                connector.num_broken_chain_tokens["hole"],
+                connector.num_broken_chain_requests["no_state"],
+                connector.num_broken_chain_tokens["no_state"],
+            )
 
     def load_model_state_dict(
         self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]

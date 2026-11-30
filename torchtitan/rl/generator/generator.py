@@ -376,8 +376,16 @@ class Generator(Configurable):
         return self._engine_loop.policy_version
 
     async def sync_log_step(self, step: int, relative_step: int | None = None) -> None:
-        """Sync the structured-logger step counter from the controller."""
+        """Sync the structured-logger step counter from the controller, and log the engine's
+        stats for step `step - 1`."""
         sl.set_step(step, relative_step=relative_step)
+        # The controller calls this as step `step` starts, so the engine's counts since the last
+        # call are what it did during step `step - 1` (W&B's row `step - 1`).
+        self._engine_loop.log_engine_stats(step - 1)
+
+    async def log_engine_stats(self, step: int) -> None:
+        """Log the engine's stats for step `step`: the controller calls it after its last step,
+        which no `sync_log_step` follows."""
         self._engine_loop.log_engine_stats(step)
 
     async def start_engine_loop(self) -> None:

@@ -77,6 +77,10 @@ class _GeneratorActorEndpoints:
         await super().sync_log_step(step, relative_step)
 
     @concurrent_endpoint
+    async def log_engine_stats(self, step: int) -> None:
+        await super().log_engine_stats(step)
+
+    @concurrent_endpoint
     async def start_engine_loop(self) -> None:
         await super().start_engine_loop()
 

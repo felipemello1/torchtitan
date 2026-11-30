@@ -625,6 +625,12 @@ def test_admission_routes_calls_to_the_placed_generator():
         assert keys["admission/groups_waiting"] == 0
         # gen0's group has not called: 1 x ceil((100 + 50) / 10) = 15 of 100 blocks.
         assert keys["admission/charged_kv_fraction/max"] == pytest.approx(0.15)
+        assert keys["admission/charged_kv_fraction/not_called/max"] == pytest.approx(
+            0.15
+        )
+        assert keys["admission/charged_kv_fraction/running/max"] == 0.0
+        # gen1's only session was released: the mean over the 2 generators is half of gen0's.
+        assert keys["admission/charged_kv_fraction/mean"] == pytest.approx(0.075)
         # No GDN state pool of its own (no states at all here), so no state gauge.
         assert "admission/charged_state_fraction/max" not in keys
         await router.close_generators()
@@ -885,6 +891,10 @@ def test_charged_kv_fraction_leaves_paused_sessions_out():
         # carries them.
         assert keys["admission/charged_kv_fraction/max"] == pytest.approx(0.9139)
         assert keys["admission/paused_fraction/max"] == pytest.approx(0.0941)
+        assert keys["admission/paused_fraction/mean"] == pytest.approx(0.0941)
+        # Every unpaused session waits between calls: idle sessions carry the whole charge.
+        assert keys["admission/charged_kv_fraction/idle/mean"] == pytest.approx(0.9139)
+        assert keys["admission/charged_kv_fraction/running/mean"] == 0.0
         assert keys["admission/paused_sessions"] == 2
         # 3 paused, 1 resumed in the same tick: it never waited.
         assert keys["admission/pauses/sum"] == 2

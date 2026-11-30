@@ -92,6 +92,10 @@ class _InterGeneratorRouterActorEndpoints:
         await super().sync_log_step(step)
 
     @concurrent_endpoint
+    async def log_engine_stats(self, step: int) -> None:
+        await super().log_engine_stats(step)
+
+    @concurrent_endpoint
     async def release_session(self, routing_session_id: str, *, group_id: int) -> None:
         await super().release_session(routing_session_id, group_id=group_id)
 

@@ -80,6 +80,27 @@ def test_places_a_group_where_its_blocks_fit():
     ]
 
 
+def test_the_charge_splits_into_running_idle_and_not_called_sessions():
+    admission = _admission(_capacity())
+    admission.place(0, num_sessions=3, validation=False)
+    admission.start_call("r0", session_id="0/0", group_id=0, num_prompt_tokens=100)
+    admission.start_call("r1", session_id="0/1", group_id=0, num_prompt_tokens=200)
+    admission.end_call("r1", num_reply_tokens=50)
+
+    # Mean first prompt 150, mean reply 50. Running 0/0: ceil((100 + 50) / 10) + 3 x 2 = 21
+    # blocks; idle 0/1: ceil(250 / 10) + 1 x 2 = 27; 0/2 has not called: ceil(200 / 10) + 6 = 26.
+    assert admission.charged_kv_fractions_by_kind() == {
+        "running": [pytest.approx(0.21)],
+        "idle": [pytest.approx(0.27)],
+        "not_called": [pytest.approx(0.26)],
+    }
+    assert admission.charged_kv_fractions() == [pytest.approx(0.74)]
+    assert admission.generator_lines() == [
+        "generator 0: kv 0.74, paused 0.00, 0 paused, 0 reclaimed; "
+        "kv = running 0.21 + idle 0.27 + not_called 0.26"
+    ]
+
+
 def test_a_group_that_fits_the_blocks_but_not_the_state_slots_waits():
     # SGLang with unified memory off: 10 slots for the states, 1 per idle session, 3 per running one.
     capacity = KVCacheCapacity(

@@ -510,6 +510,10 @@ class VLLMSessionKVEvictor:
         # vLLM stores one cached copy as the block itself, several as a dict by block id.
         cached_copies = cached_blocks._cache
         free_block_queue = self._block_pool.free_block_queue
+        # The pool's metrics collector counts the blocks vLLM reuses for new KV
+        # (`SimpleCPUOffloadConnector.bind_gpu_block_pool`): detach it while this drops blocks.
+        metrics_collector = self._block_pool.metrics_collector
+        self._block_pool.metrics_collector = None
         evicted = []
         held_block_hashes = set()
         for block_hash in block_hashes:
@@ -543,6 +547,8 @@ class VLLMSessionKVEvictor:
                     evicted.append(block)
         # Block id order, so every TP rank leaves the same free queue.
         free_block_queue.prepend_n(sorted(evicted, key=lambda block: block.block_id))
+
+        self._block_pool.metrics_collector = metrics_collector
         if live_session:
             self.num_evicted_live_session_blocks += len(evicted)
         else:

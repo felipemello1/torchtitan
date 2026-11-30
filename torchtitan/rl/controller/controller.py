@@ -1676,14 +1676,18 @@ class Controller(Configurable):
         """
         # The previous step's pull, returning its wall time; None before the first.
         pull_task: asyncio.Task[float] | None = None
+        # The step the generators' engine stats window is open for; None if the loop never starts.
+        engine_stats_step: int | None = None
         for step in range(self.start_step + 1, num_training_steps + 1):
             sl.set_step(step)  # propagate the step counter to the actors
             with sl.log_trace_span("sync_log_step"):
                 await self.trainer.all_ranks.sync_log_step.call(step)
+                # The generators log their engine stats for step `step - 1` here.
                 await self.generator_router.sync_log_step.call_one(step)
                 # Not awaited: it would wait behind an in-flight add_group.
                 self.batcher.sync_log_step.broadcast(step)
                 await self._rollouter.sync_log_step(step)
+            engine_stats_step = step
             step_timer = MetricsTimer()
 
             with (
@@ -1876,6 +1880,9 @@ class Controller(Configurable):
         # (`validate_after_training`).
         if pull_task is not None:
             await pull_task
+        # No `sync_log_step` follows the last step, so its engine stats are logged here.
+        if engine_stats_step is not None:
+            await self.generator_router.log_engine_stats.call_one(engine_stats_step)
 
     async def _pull_model_state_dict_and_release_groups(
         self,

@@ -43,6 +43,7 @@ from torchtitan.rl.generator.dispatcher import (
     OutstandingGeneration,
     RequestDispatcher,
 )
+from torchtitan.rl.generator.engine_loop import EngineLoop
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import (
@@ -195,6 +196,7 @@ def _vllm_engine(
     engine._generator_name = "generator_0"
     engine._request_counts = _RequestCounts()
     engine._request_counts_at_log_stats = _RequestCounts()
+    engine._has_logged_stats = False
     engine._last_turns = {}
     engine._kv_block_size = 4
     engine._offload_connector = None
@@ -579,13 +581,60 @@ def test_log_stats_counts_the_reusable_history_prefilled_again(caplog):
         engine.release_sessions([], [3])
         engine.log_stats(step=2)
 
+    # The first window starts at the engine's start-up.
     assert (
-        "generator_0 at step 1: 0 requests aborted for a non-finite logprob since the last "
+        "generator_0 before step 2: 0 requests aborted for a non-finite logprob since the last "
         "step (0 in total), 0 sessions released, reusable history: 8 tokens, 50.00% computed, "
         "host-loaded: 0.00% of 17 prompt tokens, preemptions: 0" in caplog.text
     )
-    assert "at step 2: 0 requests aborted" in caplog.text
+    assert "during step 2: 0 requests aborted" in caplog.text
     assert "1 sessions released, reusable history: 0 tokens" in caplog.text
+
+
+def test_sync_log_step_logs_the_engine_stats_of_the_step_that_ended(caplog):
+    # The controller calls sync_log_step(6) as step 6 starts: the counts are step 5's.
+    engine = _vllm_engine()
+    engine._session_kv_evictor = Mock(
+        num_sessions=0, num_evicted_blocks=0, num_evicted_live_session_blocks=0
+    )
+    generator = Generator.__new__(Generator)
+    generator._engine_loop = EngineLoop.__new__(EngineLoop)
+    generator._engine_loop._engine = engine
+    generator._engine_loop._rank = 0
+
+    with caplog.at_level(logging.INFO, logger=vllm_engine_module.__name__):
+        asyncio.run(generator.sync_log_step(5))
+        asyncio.run(generator.sync_log_step(6))
+
+    # A resumed run's first window covers the engine's start-up and runs up to step 5.
+    assert "generator_0 before step 5: " in caplog.text
+    assert "generator_0 during step 5: " in caplog.text
+    assert "Session KV after step 5: " in caplog.text
+
+
+def test_log_stats_logs_the_cpu_kv_cache_counters(caplog):
+    engine = _vllm_engine()
+    engine._session_kv_evictor = Mock(
+        num_sessions=0, num_evicted_blocks=0, num_evicted_live_session_blocks=0
+    )
+    engine._offload_connector = SimpleNamespace(
+        num_loaded_tokens=64,
+        num_stored_blocks=500,
+        num_loaded_blocks=4,
+        num_reused_gpu_blocks={"with_cpu_copy": 300, "without_cpu_copy": 20},
+        num_broken_chain_requests={"hole": 2, "no_state": 1},
+        num_broken_chain_tokens={"hole": 80, "no_state": 32},
+    )
+
+    with caplog.at_level(logging.INFO, logger=vllm_engine_module.__name__):
+        engine.log_stats(step=3)
+
+    assert (
+        "CPU KV cache after step 3, so far, blocks of all KV groups: 500 stored, 4 loaded; "
+        "hashed GPU blocks vLLM reused for new KV: 300 with a CPU copy, 20 without; broken "
+        "prefix chains (attention blocks): 2 hole (80 tokens), 1 no_state (32 tokens)"
+        in caplog.text
+    )
 
 
 def test_a_request_finishing_after_its_group_release_keeps_no_last_turn():
