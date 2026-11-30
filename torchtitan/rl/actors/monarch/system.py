@@ -14,34 +14,40 @@ from dataclasses import dataclass
 from typing import Any
 
 import torchstore as ts
-from monarch.actor import ProcMesh
-from monarch.rdma import get_rdma_backend
+from monarch.actor import ProcMesh, this_host
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.observability import structured_logger as sl
+from torchtitan.rl._env import apply_rollout_worker_env_defaults
 from torchtitan.rl.actors.monarch.batcher import BatcherActor
 from torchtitan.rl.actors.monarch.generator import GeneratorActor
 from torchtitan.rl.actors.monarch.provisioning import (
+    batcher_host,
     compute_generator_world_size,
     compute_trainer_world_size,
     generator_role_names,
     HostMeshes,
+    rollout_worker_hosts,
     shutdown,
-    spawn_cpu_procs,
     spawn_proc_mesh,
 )
 from torchtitan.rl.actors.monarch.rollout_worker import RolloutWorkerActor
 from torchtitan.rl.actors.monarch.router import InterGeneratorRouterActor
 from torchtitan.rl.actors.monarch.torch_elastic import setup_torch_elastic_env
 from torchtitan.rl.actors.monarch.trainer import TrainerActor
-from torchtitan.rl.actors.system import ActorSystem, ServiceHandle, TrainerHandle
+from torchtitan.rl.actors.system import (
+    ActorSystem,
+    RolloutWorkersHandle,
+    ServiceHandle,
+    TrainerHandle,
+)
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.model_state_dict_transport import (
     ModelStateDictTransport,
     shared_rank_layouts,
 )
-from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
+from torchtitan.rl.rollout.rollouter import BaseRolloutWorker, RolloutWorkerRoles
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.batcher import Batcher
 from torchtitan.rl.trainer.trainer import Trainer
@@ -55,8 +61,10 @@ class MonarchActorSystem(ActorSystem):
     The trainer and each generator get their own GPU proc mesh: on this host,
     partitioned with ``CUDA_VISIBLE_DEVICES``, or on the ``host_meshes`` a
     launcher passes in (e.g. ``MonarchControllerWithLauncher`` in
-    ``launcher/base.py``, with the hosts of a submitted job). The router, the
-    batcher and the rollout worker pool get CPU procs on this host.
+    ``launcher/base.py``, with the hosts of a submitted job). The router gets a CPU
+    proc on this host. The batcher gets one on this host, or with RDMA microbatches on
+    the host ``batcher_host`` picks. The rollout workers spread over the hosts that
+    ``rollout_worker_hosts`` picks for the rollouter's ``worker_roles``.
 
     Example: a ``Controller`` subclass that allocated its hosts as
     ``self.host_meshes``::
@@ -67,7 +75,14 @@ class MonarchActorSystem(ActorSystem):
 
     @dataclass(kw_only=True, slots=True)
     class Config(ActorSystem.Config):
-        pass
+        # TODO: derive this default from each host's CPU count, so it fits each machine. Needs the
+        #   launcher to report each host's cores (Slurm: `SLURM_JOB_CPUS_PER_NODE`). Monarch has no
+        #   CPU query before spawning.
+        max_rollout_workers_per_host: int = 128
+        """The most rollout workers one host may run. Setup raises when `rollouter.worker_roles` would
+        put more on one host. It catches a pool sized by mistake. Example:
+        `rollouter.rollouts_per_worker=1` with 256 training rollouts in flight asks for 256 workers.
+        Each holds ~0.8 GiB of private memory after setup, so 128 on one host take ~100 GiB."""
 
     def __init__(
         self,
@@ -81,7 +96,8 @@ class MonarchActorSystem(ActorSystem):
         self._generator_meshes: list[ProcMesh] = []
         self._router_mesh: ProcMesh | None = None
         self._batcher_mesh: ProcMesh | None = None
-        self._rollout_worker_mesh: ProcMesh | None = None
+        # One proc mesh per host that runs rollout workers.
+        self._rollout_worker_meshes: list[ProcMesh] = []
         self._trainer: Any | None = None
         self._generators: list[ServiceHandle] = []
 
@@ -91,23 +107,18 @@ class MonarchActorSystem(ActorSystem):
         trainer_parallelism: ParallelismConfig,
         generator_parallelism: InferenceParallelismConfig,
         num_generators: int,
-        generator_env: dict[str, str],
     ) -> None:
         self._trainer_mesh, self._generator_meshes = spawn_proc_mesh(
             compute_trainer_world_size(trainer_parallelism),
             compute_generator_world_size(generator_parallelism),
             host_meshes=self._host_meshes,
             num_generators=num_generators,
-            generator_env=generator_env,
         )
         # One process, so the router is a singleton and every caller reaches
         # it with `call_one`. It gets its own mesh rather than sharing the
         # controller's process so routing does not contend with the training
         # loop for the controller's GIL.
-        self._router_mesh = spawn_cpu_procs(1)
-        # Same for the batcher: build + pack would contend for the controller's GIL.
-        # It drops its own buffers (maybe_release_oldest_batch): Monarch's drop must run on the owner's host.
-        self._batcher_mesh = spawn_cpu_procs(1)
+        self._router_mesh = this_host().spawn_procs(per_host={"cpus": 1})
 
         await setup_torch_elastic_env(self._trainer_mesh)
         for generator_mesh in self._generator_meshes:
@@ -174,15 +185,20 @@ class MonarchActorSystem(ActorSystem):
         )
 
     async def spawn_batcher(self, config: Batcher.Config, **kwargs: Any) -> Any:
-        if config.rdma_min_tensor_bytes is not None and get_rdma_backend() == "none":
-            raise ValueError(
-                f"async_loop.batcher.rdma_min_tensor_bytes={config.rdma_min_tensor_bytes}, but "
-                "Monarch has no RDMA backend (no RDMA bindings, or no ibverbs with TCP fallback "
-                "off). Set it to None, or set MONARCH_RDMA_ALLOW_TCP_FALLBACK=1."
-            )
-
-        assert self._batcher_mesh is not None, "provision before spawning"
-        return self._batcher_mesh.spawn("batcher", BatcherActor, config, **kwargs)
+        # Its own process: build + pack would contend for the controller's GIL.
+        # It drops its own buffers (maybe_release_oldest_batch): Monarch's drop must run on the owner's host.
+        # Without RDMA, each batch goes back to the controller, so the batcher stays on the controller's host.
+        host = (
+            this_host()
+            if config.rdma_min_tensor_bytes is None
+            else batcher_host(host_meshes=self._host_meshes)
+        )
+        self._batcher_mesh = host.spawn_procs(per_host={"cpus": 1})
+        batcher = self._batcher_mesh.spawn("batcher", BatcherActor, config, **kwargs)
+        logger.info(
+            "The batcher runs on host %s", await batcher.get_hostname.call_one()
+        )
+        return batcher
 
     async def spawn_rollout_workers(
         self,
@@ -190,23 +206,81 @@ class MonarchActorSystem(ActorSystem):
         *,
         num_workers: int,
         num_threads: int,
-        **kwargs: Any,
-    ) -> Any:
-        self._rollout_worker_mesh = spawn_cpu_procs(num_workers)
-        return self._rollout_worker_mesh.spawn(
-            "rollout_worker",
-            RolloutWorkerActor,
-            worker_config=config,
-            worker_kwargs=kwargs,
-            num_threads=num_threads,
-            structured_logger_init_fn=sl.get_structured_logger_subprocess_init_fn(),
+        worker_roles: RolloutWorkerRoles,
+    ) -> RolloutWorkersHandle:
+        # ======== Pick the hosts and each host's worker count ========
+        hosts = rollout_worker_hosts(
+            host_meshes=self._host_meshes, worker_roles=worker_roles
         )
+        # Split the workers evenly. The first hosts take one extra each until none are left.
+        # 5 workers on 3 hosts: 5 // 3 = 1 each, and 5 % 3 = 2 extra -> [2, 2, 1].
+        min_workers_per_host, num_extra_workers = divmod(num_workers, len(hosts))
+        most_workers_on_a_host = min_workers_per_host + (1 if num_extra_workers else 0)
+        if most_workers_on_a_host > self.config.max_rollout_workers_per_host:
+            raise ValueError(
+                f"rollouter.worker_roles ({worker_roles}) puts {most_workers_on_a_host} of the "
+                f"{num_workers} rollout workers on one of {len(hosts)} host(s), more than "
+                "actor_system.max_rollout_workers_per_host "
+                f"({self.config.max_rollout_workers_per_host}). Please raise "
+                "actor_system.max_rollout_workers_per_host or rollouter.rollouts_per_worker, or "
+                "set more roles to True in rollouter.worker_roles."
+            )
+
+        # ======== Spawn each host's workers ========
+        # Two views of the same workers:
+        #   by_host[i]   every worker on host i, one `.call()` for all of them (setup, log step)
+        #   by_worker[j] worker j alone, for `.call_one()`: the rollouter sends each group to one worker
+        by_host: list[Any] = []
+        by_worker: list[Any] = []
+        for host_index, host in enumerate(hosts):
+            num_host_workers = min_workers_per_host + (
+                1 if host_index < num_extra_workers else 0
+            )
+            if num_host_workers == 0:  # fewer workers than hosts
+                continue
+            procs = host.spawn_procs(
+                per_host={"cpus": num_host_workers},
+                bootstrap=apply_rollout_worker_env_defaults,
+            )
+            # Save the mesh right away, so `stop_rollout_workers` stops it even if a later host
+            # fails to spawn.
+            self._rollout_worker_meshes.append(procs)
+            host_workers = procs.spawn(
+                "rollout_worker",
+                RolloutWorkerActor,
+                worker_config=config,
+                num_threads=num_threads,
+                structured_logger_init_fn=sl.get_structured_logger_subprocess_init_fn(),
+                first_worker_index=len(by_worker),
+            )
+            by_host.append(host_workers)
+            by_worker += [
+                host_workers.flatten("rank").slice(rank=rank)
+                for rank in range(num_host_workers)
+            ]
+
+        logger.info(
+            "Rollout workers per host: %s",
+            [len(host_workers) for host_workers in by_host],
+        )
+        return RolloutWorkersHandle(by_host=by_host, by_worker=by_worker)
 
     async def stop_rollout_workers(self) -> None:
-        worker_mesh = self._rollout_worker_mesh
-        self._rollout_worker_mesh = None
-        if worker_mesh is not None:
-            await worker_mesh.stop()
+        meshes, self._rollout_worker_meshes = self._rollout_worker_meshes, []
+
+        async def stop_mesh(mesh: ProcMesh) -> None:
+            await mesh.stop()
+
+        # Stop the worker meshes of all hosts at once. `stop_mesh` wraps each call in a coroutine: if one
+        # `mesh.stop()` raises right away, `gather` still runs the others.
+        results = await asyncio.gather(
+            *(stop_mesh(mesh) for mesh in meshes), return_exceptions=True
+        )
+        for mesh_index, result in enumerate(results):
+            if isinstance(result, BaseException):
+                logger.error(
+                    "rollout worker mesh %d failed to stop", mesh_index, exc_info=result
+                )
 
     async def initialize_torchstore(self) -> None:
         # StorageVolumes are spawned on the trainer mesh so they are colocated

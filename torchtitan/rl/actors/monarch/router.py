@@ -16,6 +16,7 @@ from monarch.actor import concurrent_endpoint, current_size
 
 from torchtitan.rl.actors.monarch.actor import Actor
 from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 
 
@@ -33,12 +34,42 @@ class _InterGeneratorRouterActorEndpoints:
         super().__init__(config, generators=generators)
 
     @concurrent_endpoint
-    async def reserve(self, request_id: str, *, routing_session_id: str | None) -> Any:
-        return super().reserve(request_id, routing_session_id=routing_session_id)
+    async def reserve(
+        self,
+        request_id: str,
+        *,
+        routing_session_id: str | None,
+        group_id: int,
+        num_prompt_tokens: int,
+    ) -> Any:
+        return await super().reserve(
+            request_id,
+            routing_session_id=routing_session_id,
+            group_id=group_id,
+            num_prompt_tokens=num_prompt_tokens,
+        )
 
     @concurrent_endpoint
-    async def release_reservation(self, request_id: str) -> None:
-        super().release_reservation(request_id)
+    async def cancel_reserve(self, request_id: str) -> None:
+        super().cancel_reserve(request_id)
+
+    @concurrent_endpoint
+    async def release_reservation(
+        self, request_id: str, *, num_tokens: int | None
+    ) -> None:
+        super().release_reservation(request_id, num_tokens=num_tokens)
+
+    @concurrent_endpoint
+    async def acquire_group(
+        self, group_id: int, *, group_size: int, validation: bool
+    ) -> None:
+        await super().acquire_group(
+            group_id, group_size=group_size, validation=validation
+        )
+
+    @concurrent_endpoint
+    async def admission_metrics(self) -> list[m.Metric]:
+        return super().admission_metrics()
 
     @concurrent_endpoint
     async def start_engine_loop(self) -> None:
@@ -53,8 +84,8 @@ class _InterGeneratorRouterActorEndpoints:
         await super().sync_log_step(step)
 
     @concurrent_endpoint
-    async def release_session(self, routing_session_id: str) -> None:
-        await super().release_session(routing_session_id)
+    async def release_session(self, routing_session_id: str, *, group_id: int) -> None:
+        await super().release_session(routing_session_id, group_id=group_id)
 
     @concurrent_endpoint
     async def release_groups(self, group_ids: list[int]) -> None:

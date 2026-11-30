@@ -51,23 +51,18 @@ class _Endpoint:
         return await self.call(*args, **kwargs)
 
 
-def _controller(
-    events: list[str], *, on_push=None, on_pull=None, on_forward_backward=None
-) -> Controller:
+def _controller(events: list[str], *, on_push=None, on_pull=None) -> Controller:
     """A controller with only the state `_trainer_loop` reads; each actor call appends to `events`."""
     version = 0
 
     async def forward_backward(*args):
         events.append(f"fwd_bwd {version + 1}")
-        if on_forward_backward is not None:
-            await on_forward_backward(version + 1)
         return _RankValues({"loss/mean": 1.0})
 
     async def optim_step(**kwargs):
         nonlocal version
         version += 1
         events.append(f"optim {version}")
-        controller.saved_resume_states.append(kwargs["resume_state"])
         return _RankValues(SimpleNamespace(policy_version=version, metrics={}))
 
     async def push():
@@ -96,7 +91,6 @@ def _controller(
     controller.start_step = 0
     controller._trainer_policy_version = 0
     controller._validation_tasks = []
-    controller._model_state_dict_pull_tasks = []
     controller._has_pending_validation = False
     trainer = SimpleNamespace(
         sync_log_step=_Endpoint(),
@@ -122,24 +116,13 @@ def _controller(
     controller._rollouter = SimpleNamespace(
         sync_log_step=sync_log_step,
         commit_training_sample_ids=lambda group_ids: None,
-        curriculum_metrics=lambda: [
-            m.Metric("curriculum/pool/solved", m.NoReduce(3.0))
-        ],
-        state_dict=lambda: {"step": 0},
-    )
-
-    async def record_step_start(*, trainer_policy_version):
-        pass
-
-    controller._group_buffer = SimpleNamespace(
+        state_dict=lambda: {},
         metrics=lambda: [],
-        release_active_groups=release_active_groups,
-        record_step_start=record_step_start,
-        pop_dropped_group_ids=list,
-        state_dict=lambda: {"demand": 29},
+    )
+    controller._group_buffer = SimpleNamespace(
+        metrics=lambda: [], release_active_groups=release_active_groups
     )
     controller._event_loop_lag = SimpleNamespace(flush=lambda: [])
-    controller.saved_resume_states = []
     controller.logged_metrics = []
     controller.metrics_processor = SimpleNamespace(
         log=lambda *, step, is_validation, metrics: controller.logged_metrics.append(
@@ -165,32 +148,18 @@ def _batch_queue(num_batches: int) -> asyncio.Queue:
     return queue
 
 
-async def _teardown(controller: Controller) -> None:
-    """Cancel and gather the pull task as `run()` does, retrieving its error."""
-    tasks = controller._model_state_dict_pull_tasks
-    for task in tasks:
-        task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-
-
 def _run(controller: Controller, *, num_training_steps: int) -> None:
     controller.config.async_loop.num_training_steps = num_training_steps
-
-    async def run() -> None:
-        try:
-            await controller._trainer_loop(
-                _batch_queue(num_training_steps), num_training_steps=num_training_steps
-            )
-        finally:
-            await _teardown(controller)
-
-    asyncio.run(run())
+    asyncio.run(
+        controller._trainer_loop(
+            _batch_queue(num_training_steps), num_training_steps=num_training_steps
+        )
+    )
 
 
 def test_push_then_pull_then_release_after_each_optimizer_step() -> None:
     events: list[str] = []
-    controller = _controller(events)
-    _run(controller, num_training_steps=2)
+    _run(_controller(events), num_training_steps=2)
 
     assert events == [
         "fwd_bwd 1",
@@ -208,19 +177,6 @@ def test_push_then_pull_then_release_after_each_optimizer_step() -> None:
         "pull 2",
         "release 5 trained",
     ]
-    # Each optimizer step saves the buffer's state next to the rollouter's keys
-    saved_state = {"step": 0, "group_buffer": {"demand": 29}}
-    assert controller.saved_resume_states == [saved_state, saved_state]
-
-
-def test_each_step_logs_the_curriculum_metrics() -> None:
-    controller = _controller([])
-    _run(controller, num_training_steps=2)
-
-    assert [
-        "curriculum/pool/solved" in step_metrics
-        for step_metrics in controller.logged_metrics
-    ] == [True, True]
 
 
 def test_forward_backward_waits_for_the_previous_push() -> None:
@@ -287,54 +243,3 @@ def test_failed_validation_fails_training() -> None:
     controller.validate = validate
     with pytest.raises(RuntimeError, match="validation failed"):
         _run(controller, num_training_steps=3)
-
-
-def test_pull_failure_fails_the_loop_instead_of_waiting_for_a_batch() -> None:
-    """A failed pull releases no groups, so a lockstep run gets no next batch."""
-
-    async def failing_pull():
-        raise RuntimeError("pull failed")
-
-    controller = _controller([], on_pull=failing_pull)
-    controller.config.async_loop.num_training_steps = 2
-
-    async def run() -> None:
-        try:
-            await asyncio.wait_for(
-                controller._trainer_loop(_batch_queue(1), num_training_steps=2),
-                timeout=10,
-            )
-        finally:
-            await _teardown(controller)
-
-    with pytest.raises(RuntimeError, match="pull failed"):
-        asyncio.run(run())
-
-
-def test_failed_step_hands_its_in_flight_pull_to_run_for_teardown() -> None:
-    pull_started = asyncio.Event()
-
-    async def hanging_pull():
-        pull_started.set()
-        await asyncio.Event().wait()
-
-    async def failing_forward_backward(step):
-        if step == 2:
-            await pull_started.wait()
-            raise RuntimeError("forward/backward failed")
-
-    controller = _controller(
-        [], on_pull=hanging_pull, on_forward_backward=failing_forward_backward
-    )
-    controller.config.async_loop.num_training_steps = 2
-
-    async def run() -> None:
-        with pytest.raises(RuntimeError, match="forward/backward failed"):
-            await asyncio.wait_for(
-                controller._trainer_loop(_batch_queue(2), num_training_steps=2),
-                timeout=10,
-            )
-        (pull,) = controller._model_state_dict_pull_tasks
-        assert not pull.done()
-
-    asyncio.run(run())

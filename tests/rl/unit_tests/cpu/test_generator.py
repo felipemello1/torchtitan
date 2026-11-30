@@ -24,7 +24,7 @@ import sys
 from contextlib import nullcontext
 from dataclasses import replace
 from types import ModuleType, SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
@@ -46,6 +46,7 @@ from torchtitan.rl.generator.dispatcher import (
     OutstandingGeneration,
     RequestDispatcher,
 )
+from torchtitan.rl.generator.engine import KVCacheBudget
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import EngineRequest, SamplingConfig
@@ -88,8 +89,15 @@ from vllm.utils.cache import LRUCache
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    MambaSpec,
+)
 from vllm.v1.outputs import LogprobsLists
 from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
+from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
 
 class _FakeRenderer:
@@ -259,6 +267,51 @@ def _dispatcher(*, rank=0, dp_degree=1, tp_degree=1, dp_routing_strategy=None):
         intra_generator_router=IntraGeneratorRouter.Config(
             strategy=dp_routing_strategy or LeastLoadedRoutingStrategy.Config()
         ),
+    )
+
+
+def test_kv_cache_budget_reads_the_kv_cache_groups():
+    # Qwen3.8-27B with MTP-3: 1 attention group and 3 Gated-DeltaNet groups in align mode.
+    attention = FullAttentionSpec(
+        block_size=1664, num_kv_heads=2, head_size=256, dtype=torch.bfloat16
+    )
+    gdn = MambaSpec(
+        block_size=1664,
+        shapes=((2, 4, 8192), (32, 128, 128)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_cache_mode="align",
+        num_speculative_blocks=3,
+    )
+    groups = [KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=attention)] + [
+        KVCacheGroupSpec(layer_names=[f"gdn{i}"], kv_cache_spec=gdn) for i in range(3)
+    ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=3411, kv_cache_tensors=[], kv_cache_groups=groups
+    )
+    engine = VLLMEngine.__new__(VLLMEngine)
+    engine._session_kv_holder = SimpleNamespace(free_floor_blocks=381)
+    engine._engine = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(max_model_len=262144),
+            parallel_config=SimpleNamespace(data_parallel_size=1),
+        ),
+        engine_core=SimpleNamespace(
+            engine_core=SimpleNamespace(
+                scheduler=SimpleNamespace(
+                    kv_cache_manager=SimpleNamespace(kv_cache_config=kv_cache_config)
+                )
+            )
+        ),
+    )
+
+    assert engine.kv_cache_budget() == KVCacheBudget(
+        num_blocks=3411,
+        free_floor_blocks=381,
+        attention_block_sizes=(1664,),
+        num_mamba_groups=3,
+        mamba_blocks_per_running_request=4,
+        max_model_len=262144,
+        data_parallel_size=1,
     )
 
 
@@ -1452,6 +1505,77 @@ def test_full_mode_decode_dispatch(
     assert (mode, descriptor.uniform) == expected
 
 
+@pytest.mark.parametrize(
+    "graph_mode, mixed_step",
+    [
+        (CUDAGraphMode.FULL, (CUDAGraphMode.FULL, False)),
+        (CUDAGraphMode.FULL_DECODE_ONLY, (CUDAGraphMode.NONE, False)),
+    ],
+)
+def test_runner_replays_the_verify_graph_only_when_every_row_verifies(
+    graph_mode, mixed_step
+):
+    """k = 3, 4 rows of 4 tokens each:
+
+                                                         FULL                FULL_DECODE_ONLY
+    draft counts [3, 3, 3, 3]                            FULL, uniform       FULL, uniform
+    draft counts [3, 3, 3, -1] (a 4-token prefill row)   FULL, mixed graph   NONE
+    a step without drafts, after an all-verify step      FULL, mixed graph   NONE
+    """
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    config.speculative_config = SimpleNamespace(
+        num_speculative_tokens=3, parallel_drafting=False
+    )
+    config.compilation_config = CompilationConfig(
+        mode=CompilationMode.NONE,
+        cudagraph_mode=graph_mode,
+        cudagraph_capture_sizes=[4, 8, 16],
+        max_cudagraph_capture_size=16,
+    )
+    config.scheduler_config = SchedulerConfig(
+        max_model_len=64,
+        max_num_seqs=4,
+        max_num_batched_tokens=16,
+        is_encoder_decoder=False,
+    )
+    runner = cast(Any, object.__new__(TorchTitanGPUModelRunner))
+    runner.vllm_config = config
+    runner.compilation_config = config.compilation_config
+    runner.model_config = SimpleNamespace(is_encoder_decoder=False)
+    runner.input_batch = SimpleNamespace(lora_id_to_lora_request={})
+    runner.get_model = lambda: SimpleNamespace(set_num_valid_tokens=lambda n: None)
+    runner.attn_groups = []
+    runner.uniform_decode_query_len = 4
+    runner.num_decode_draft_tokens = SimpleNamespace(np=np.full(4, -1, dtype=np.int32))
+    runner.cudagraph_dispatcher = TorchTitanCudagraphDispatcher(config)
+    runner.cudagraph_dispatcher.initialize_cudagraph_keys(graph_mode, 4)
+
+    def dispatch_step(num_decode_draft_tokens: list[int] | None):
+        # vLLM's _prepare_inputs writes the draft counts only on steps with drafts (None: none).
+        def prepare_inputs(self, scheduler_output, num_scheduled_tokens):
+            if scheduler_output.scheduled_spec_decode_tokens:
+                self.num_decode_draft_tokens.np[:4] = num_decode_draft_tokens
+
+        drafts = {"request": [0] * 3} if num_decode_draft_tokens else {}
+        with patch.object(GPUModelRunner, "_prepare_inputs", prepare_inputs):
+            runner._prepare_inputs(
+                SimpleNamespace(scheduled_spec_decode_tokens=drafts), None
+            )
+        mode, descriptor = runner._determine_batch_execution_and_padding(
+            num_tokens=16,
+            num_reqs=4,
+            num_scheduled_tokens_np=np.full(4, 4, dtype=np.int32),
+            max_num_scheduled_tokens=4,
+            use_cascade_attn=False,
+        )[:2]
+        return mode, descriptor.uniform
+
+    assert dispatch_step([3, 3, 3, 3]) == (CUDAGraphMode.FULL, True)
+    assert dispatch_step([3, 3, 3, -1]) == mixed_step
+    dispatch_step([3, 3, 3, 3])
+    assert dispatch_step(None) == mixed_step
+
+
 def test_only_weights_use_cumem_allocator(monkeypatch):
     base_worker_cls = TorchTitanGPUWorker.__mro__[1]
     monkeypatch.setattr(
@@ -1548,10 +1672,6 @@ def test_cuda_graph_config_with_draft_tokens():
         **kwargs
     )
     assert cfg.cudagraph_capture_sizes[-1] == 256
-    # vLLM's GDN builder graphs only uniform verify steps: steps with prefill replay
-    # piecewise graphs.
-    cfg = VLLMCudaGraphConfig(mode="FULL").get_vllm_compilation_config(**kwargs)
-    assert cfg.cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE
 
 
 def test_cuda_graph_full_mode_extends_capture_sizes_to_chunk():

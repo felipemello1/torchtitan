@@ -24,12 +24,14 @@ import torch.distributed as dist
 from vllm import EngineArgs, LLMEngine, SamplingParams
 from vllm.config import AttentionConfig, KVTransferConfig
 from vllm.distributed import get_world_group
+from vllm.distributed.kv_transfer import get_kv_transfer_group
 from vllm.exceptions import VLLMClientError
 from vllm.inputs import EngineInput
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.cache import LRUCache
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
@@ -39,7 +41,11 @@ from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRuntime
 from torchtitan.rl.generator.attention.attention import fa4_takes_query_len_in_heads
-from torchtitan.rl.generator.engine import GenerationEngine, ModelStateDictLoadMode
+from torchtitan.rl.generator.engine import (
+    GenerationEngine,
+    KVCacheBudget,
+    ModelStateDictLoadMode,
+)
 from torchtitan.rl.generator.model import validate_ep_token_dispatchers
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import (
@@ -181,7 +187,8 @@ def _use_mooncake_master(address: str) -> None:
 
 
 def _enable_breakable_cuda_graphs() -> None:
-    """Turn on vLLM's breakable CUDA graphs: piecewise graphs that run attention eagerly.
+    """Turn on vLLM's breakable CUDA graphs: piecewise graphs that run attention eagerly,
+    which the MTP drafter replays.
 
     vLLM makes its attention op a graph break when it imports the op, and only if this
     variable is set then. Raises if the op was imported before.
@@ -358,9 +365,10 @@ class VLLMEngine(GenerationEngine):
           acceptance can fall as the policy drifts.
         - With `session_kv_holder`, prefix hits keep the last block that vLLM drops by
           default for drafts (see `_build_engine_args`).
-        - With `cuda_graph.mode="FULL"`, steps with prefill replay piecewise graphs
-          (`VLLMCudaGraphConfig.mode`).
-        - Not supported with `debug.batch_invariant` or models with a vision encoder."""
+        - With `cuda_graph.mode="FULL"`, every target step replays a FULL graph and the
+          drafter replays piecewise graphs (`VLLMCudaGraphConfig.mode`).
+        - Not supported with `debug.batch_invariant`, generator data parallelism > 1, or
+          models with a vision encoder."""
 
     def __init__(
         self,
@@ -420,6 +428,13 @@ class VLLMEngine(GenerationEngine):
                 f"num_speculative_tokens={config.num_speculative_tokens} needs "
                 "debug.batch_invariant=False: the target verifies 1 + k tokens per step "
                 "with kernels the trainer does not run"
+            )
+        if config.num_speculative_tokens > 0 and parallelism.data_parallel_degree > 1:
+            raise ValueError(
+                f"num_speculative_tokens={config.num_speculative_tokens} needs "
+                f"data_parallel_degree=1, got {parallelism.data_parallel_degree}: drafts at "
+                "DP > 1 are untested (verify graphs padded to a peer rank's size, idle ranks' "
+                "dummy batches)"
             )
 
         if config.kv_cache_dtype == "fp8":
@@ -533,8 +548,14 @@ class VLLMEngine(GenerationEngine):
                 scheduler=scheduler, offload_connector=offload_connector
             )
         if self._otel_stat_logger is not None:
+            # With external_launcher the worker runs in this process: its side of the connector
+            # (the KV transfer group) times the CPU copies.
             self._otel_stat_logger.observe_kv_reuse(
-                holder=self._session_kv_holder, connector=offload_connector
+                holder=self._session_kv_holder,
+                connector=offload_connector,
+                worker_connector=(
+                    get_kv_transfer_group() if offload_connector is not None else None
+                ),
             )
 
     @staticmethod
@@ -1001,6 +1022,50 @@ class VLLMEngine(GenerationEngine):
             return
         if self._session_kv_holder is not None:
             self._session_kv_holder.release(session_ids, group_ids)
+
+    def kv_cache_budget(self) -> KVCacheBudget:
+        """Read the KV cache size and each KV cache group's spec from the scheduler:
+
+        FullAttentionSpec                      a block per block_size tokens of context
+        MambaSpec, mamba_cache_mode="align"    a state block while idle, more while running
+        any other spec                         ValueError: admission doesn't count it
+        """
+        if self._session_kv_holder is None:
+            raise ValueError(
+                "admission needs session_kv_holder: its charge counts the blocks the holder keeps "
+                "for idle sessions"
+            )
+        kv_cache_manager = (
+            self._engine.engine_core.engine_core.scheduler.kv_cache_manager
+        )
+        attention_block_sizes, num_mamba_groups, mamba_blocks_per_running_request = (
+            [],
+            0,
+            0,
+        )
+        for kv_cache_group in kv_cache_manager.kv_cache_config.kv_cache_groups:
+            spec = kv_cache_group.kv_cache_spec
+            if isinstance(spec, FullAttentionSpec):
+                attention_block_sizes.append(spec.block_size)
+            elif isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align":
+                num_mamba_groups += 1
+                mamba_blocks_per_running_request = (
+                    1 + spec.num_speculative_blocks + spec.num_prefill_checkpoint_blocks
+                )
+            else:
+                raise ValueError(
+                    f"admission counts full attention and align-mode Mamba KV cache groups, got "
+                    f"{type(spec).__name__} (mamba_cache_mode={getattr(spec, 'mamba_cache_mode', None)})"
+                )
+        return KVCacheBudget(
+            num_blocks=kv_cache_manager.kv_cache_config.num_blocks,
+            free_floor_blocks=self._session_kv_holder.free_floor_blocks,
+            attention_block_sizes=tuple(attention_block_sizes),
+            num_mamba_groups=num_mamba_groups,
+            mamba_blocks_per_running_request=mamba_blocks_per_running_request,
+            max_model_len=self._engine.vllm_config.model_config.max_model_len,
+            data_parallel_size=self.data_parallel_size,
+        )
 
     def log_stats(self, step: int) -> None:
         if self._session_kv_holder is not None:

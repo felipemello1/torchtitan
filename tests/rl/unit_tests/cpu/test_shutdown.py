@@ -5,8 +5,13 @@
 # LICENSE file in the root directory of this source tree.
 
 import asyncio
+import logging
+import os
+import pathlib
+import sys
 from types import SimpleNamespace
 
+import cloudpickle
 import pytest
 
 from torchtitan.config import OverrideConfig
@@ -20,7 +25,10 @@ from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
+from torchtitan.rl.rollout.rollouter import BaseRolloutWorker, RolloutWorkerRoles
+from torchtitan.rl.rollout.types import RolloutGroup
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
+from torchtitan.rl.trainer.batcher import Batcher
 from torchtitan.tools.utils import get_visible_devices_env_var
 
 
@@ -452,6 +460,7 @@ def test_spawn_proc_mesh_gives_roles_sharing_a_host_mesh_disjoint_gpus(
             trainer=mesh_a,
             generators=[mesh_a, mesh_a, mesh_b, mesh_b, mesh_b, mesh_b],
             gpus_per_node=4,
+            controller_on_first_trainer_host=False,
         ),
         num_generators=6,
         generator_env={"PYTORCH_ALLOC_CONF": "expandable_segments:False"},
@@ -485,6 +494,7 @@ def test_spawn_proc_mesh_checks_gpus_per_host_before_spawning(
                 trainer=meshes["A"],
                 generators=[meshes[name] for name in layout],
                 gpus_per_node=4,
+                controller_on_first_trainer_host=False,
             ),
             num_generators=len(layout),
             generator_env={},
@@ -493,10 +503,132 @@ def test_spawn_proc_mesh_checks_gpus_per_host_before_spawning(
     assert all(mesh.visible_devices == [] for mesh in meshes.values())
 
 
+class _MarkerWorker(BaseRolloutWorker):
+    """Its `close` leaves a file: the test can't read a worker process's memory."""
+
+    def __init__(self, marker_dir: str) -> None:
+        # No rubric or advantage estimator: this worker never scores.
+        self.marker_dir = marker_dir
+
+    async def setup_async(self, **kwargs) -> None:
+        pass
+
+    async def run_group(self, *, group_id: int, **kwargs) -> RolloutGroup:
+        return RolloutGroup(group_id=group_id, rollouts=[])
+
+    async def close(self) -> None:
+        pathlib.Path(self.marker_dir, f"closed-{os.getpid()}").touch()
+
+
+class _MarkerWorkerConfig:
+    def __init__(self, marker_dir: str) -> None:
+        self.marker_dir = marker_dir
+
+    def build(self) -> _MarkerWorker:
+        return _MarkerWorker(self.marker_dir)
+
+
+def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
+    """Before `setup_async` builds the workers, as after a failed setup, `close` has nothing to close
+    and returns. After it, `close` reaches each worker process."""
+
+    async def run():
+        system = MonarchActorSystem(MonarchActorSystem.Config())
+        # The worker processes can't import this test module, so ship the fakes by value.
+        cloudpickle.register_pickle_by_value(sys.modules[__name__])
+        try:
+            workers = await system.spawn_rollout_workers(
+                _MarkerWorkerConfig(str(tmp_path)),
+                num_workers=2,
+                num_threads=1,
+                worker_roles=RolloutWorkerRoles(),
+            )
+            await asyncio.gather(
+                *(host_workers.close.call() for host_workers in workers.by_host)
+            )
+            assert list(tmp_path.glob("closed-*")) == []
+            await asyncio.gather(
+                *(
+                    host_workers.setup_async.call(
+                        tokenizer_config=None,
+                        renderer_config=None,
+                        hf_assets_path="",
+                        paths_on_every_host=[],
+                    )
+                    for host_workers in workers.by_host
+                )
+            )
+            await asyncio.gather(
+                *(host_workers.close.call() for host_workers in workers.by_host)
+            )
+            await system.stop_rollout_workers()
+        finally:
+            cloudpickle.unregister_pickle_by_value(sys.modules[__name__])
+
+    asyncio.run(run())
+    assert len(list(tmp_path.glob("closed-*"))) == 2
+
+
+def test_stop_rollout_workers_stops_every_host_at_once_when_one_fails(caplog):
+    """Each stop waits until every stop has started, so stopping one host after another would
+    hang. Host 0's stop raises as soon as it is called."""
+    started: list[str] = []
+
+    class _FailingMesh:
+        def stop(self):
+            raise RuntimeError("host is gone")
+
+    class _BarrierMesh:
+        def __init__(self, name: str, all_started: asyncio.Event) -> None:
+            self.name = name
+            self.all_started = all_started
+
+        async def stop(self):
+            started.append(self.name)
+            if len(started) == 2:
+                self.all_started.set()
+            await self.all_started.wait()
+
+    async def run() -> MonarchActorSystem:
+        all_started = asyncio.Event()
+        system = MonarchActorSystem(MonarchActorSystem.Config())
+        system._rollout_worker_meshes = [
+            _FailingMesh(),
+            _BarrierMesh("host 1", all_started),
+            _BarrierMesh("host 2", all_started),
+        ]
+        await asyncio.wait_for(system.stop_rollout_workers(), timeout=5)
+        return system
+
+    with caplog.at_level(logging.ERROR, logger=monarch_system.__name__):
+        system = asyncio.run(run())
+
+    assert started == ["host 1", "host 2"]
+    assert [record.getMessage() for record in caplog.records] == [
+        "rollout worker mesh 0 failed to stop"
+    ]
+    assert system._rollout_worker_meshes == []
+
+
+def _cpu_host(name: str, events: list[str]) -> SimpleNamespace:
+    """A host whose `spawn_procs` records "<n> cpu proc on <name>". Its procs spawn an actor whose
+    `get_hostname` returns `name`."""
+
+    async def get_hostname():
+        return name
+
+    actor = SimpleNamespace(get_hostname=SimpleNamespace(call_one=get_hostname))
+
+    def spawn_procs(*, per_host):
+        events.append(f"{per_host['cpus']} cpu proc on {name}")
+        return SimpleNamespace(spawn=lambda *args, **kwargs: actor)
+
+    return SimpleNamespace(spawn_procs=spawn_procs)
+
+
 def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch):
-    """`provision` spawns the GPU meshes on the launcher's hosts, then the router's and
-    the batcher's procs, then sets up torch elastic on each GPU mesh, before any actor
-    is spawned."""
+    """`provision` spawns the GPU meshes on the launcher's hosts, then the router's proc on
+    this host, then sets up torch elastic on each GPU mesh, before any actor is spawned."""
     events: list[str] = []
 
     def spawn_proc_mesh(trainer_world_size, per_generator_world_size, **kwargs):
@@ -512,9 +644,7 @@ def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch)
 
     monkeypatch.setattr(monarch_system, "spawn_proc_mesh", spawn_proc_mesh)
     monkeypatch.setattr(
-        monarch_system,
-        "spawn_cpu_procs",
-        lambda num_procs: events.append(f"cpu procs {num_procs}") or "cpu_mesh",
+        monarch_system, "this_host", lambda: _cpu_host("this host", events)
     )
     monkeypatch.setattr(
         monarch_system, "setup_torch_elastic_env", setup_torch_elastic_env
@@ -532,12 +662,41 @@ def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch)
 
     assert events == [
         "gpu meshes 2+2x2 on host_meshes",
-        "cpu procs 1",
-        "cpu procs 1",
+        "1 cpu proc on this host",
         "torch elastic trainer_mesh",
         "torch elastic generator_mesh_0",
         "torch elastic generator_mesh_1",
     ]
+
+
+@pytest.mark.parametrize(
+    "rdma_min_tensor_bytes, expected",
+    [(None, "this host"), (1024, "the batcher's host in host_meshes")],
+    ids=["by_value", "rdma"],
+)
+def test_spawn_batcher_leaves_the_controller_host_only_with_rdma(
+    monkeypatch, rdma_min_tensor_bytes, expected
+):
+    events: list[str] = []
+    monkeypatch.setattr(
+        monarch_system, "this_host", lambda: _cpu_host("this host", events)
+    )
+    monkeypatch.setattr(
+        monarch_system,
+        "batcher_host",
+        lambda *, host_meshes: _cpu_host(
+            f"the batcher's host in {host_meshes}", events
+        ),
+    )
+    actor_system = MonarchActorSystem.Config().build(host_meshes="host_meshes")
+
+    asyncio.run(
+        actor_system.spawn_batcher(
+            Batcher.Config(rdma_min_tensor_bytes=rdma_min_tensor_bytes)
+        )
+    )
+
+    assert events == [f"1 cpu proc on {expected}"]
 
 
 class _FakeTrainerRanks:

@@ -9,18 +9,36 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+import logging
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from torchtitan.config import Configurable
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.observability import metrics as m
+from torchtitan.rl.routing.admission import KVRoomAdmission
 from torchtitan.rl.routing.strategies import (
     RoutingStrategy,
     StickySessionRoutingStrategy,
 )
 from torchtitan.rl.routing.types import RoutingCandidate, RoutingContext
+
+logger = logging.getLogger(__name__)
+
+# How often admission pauses, resumes and places groups: calls change the ledger between releases.
+_ADMISSION_TICK_S = 1.0
+
+
+@dataclass(kw_only=True, slots=True)
+class _ParkedCall:
+    """A call of a paused session, waiting in `reserve` until admission resumes the session."""
+
+    session_id: str
+    group_id: int
+    resumed: asyncio.Future[None]
 
 
 @dataclass(kw_only=True, slots=True)
@@ -102,6 +120,14 @@ class InterGeneratorRouter(Configurable):
         under different policy versions. A turn whose session is pinned to a
         draining generator waits for it instead of moving to another one."""
 
+        admission: KVRoomAdmission.Config | None = None
+        """When each rollout group starts, and on which generator:
+            None (default):  every group starts at once; `strategy` routes each call
+            set:             a group waits in `acquire_group` until a generator's KV cache has room
+                             for it, and all its calls go there (`KVRoomAdmission`). Needs the vLLM
+                             engine's `session_kv_holder`.
+        Set it for multi-turn rollouts, so their histories stay cached between turns."""
+
     def __init__(
         self,
         config: Config,
@@ -119,16 +145,62 @@ class InterGeneratorRouter(Configurable):
         self._strategy = config.strategy.build()
         self._reservations: dict[str, _GeneratorHandle] = {}
 
-    def reserve(self, request_id: str, *, routing_session_id: str | None) -> Any:
+        # Admission, when configured: `start_engine_loop` builds the policy from the generators' KV
+        # cache sizes and starts the tick task. A waiting group's future resolves once it is placed.
+        self._admission: KVRoomAdmission | None = None
+        self._admission_task: asyncio.Task | None = None
+        self._waiting_groups: dict[int, asyncio.Future[None]] = {}
+        self._parked_calls: dict[str, _ParkedCall] = {}
+        # Admission counters at the last `admission_metrics`, to report each step's increase.
+        self._reported_counts = (0, 0, 0, 0)
+
+    async def reserve(
+        self,
+        request_id: str,
+        *,
+        routing_session_id: str | None,
+        group_id: int,
+        num_prompt_tokens: int,
+    ) -> Any:
         """Pick a generator for one generate call, reserve one load unit on it, and
-        return its rank-0 handle."""
+        return its rank-0 handle. With admission, the call goes to its group's generator, after
+        its session resumes if admission paused it; without, the strategy routes it.
+
+        A caller cancelled while this waits sends `cancel_reserve`."""
         assert (
             request_id not in self._reservations
         ), f"request_id {request_id!r} already has a reservation"
 
         routing_ctx = RoutingContext(session_id=routing_session_id)
         pinned = self._strategy.pinned_candidate(routing_ctx)
-        if pinned is not None and pinned.draining:
+        placed = None
+        if self._admission is not None:
+            self._raise_if_admission_failed()
+            placed = self._admission.generator_of(group_id)
+            if placed is None:
+                raise ValueError(
+                    f"call {request_id!r}: group {group_id} is not placed (call acquire_group first; "
+                    "a released group makes no more calls)"
+                )
+            if routing_session_id is None:
+                raise ValueError(
+                    f"admission charges sessions, but call {request_id!r} of group {group_id} "
+                    "has no routing_session_id"
+                )
+            runs_now = self._admission.start_call(
+                request_id,
+                session_id=routing_session_id,
+                group_id=group_id,
+                num_prompt_tokens=num_prompt_tokens,
+            )
+            if not runs_now:
+                await self._wait_until_resumed(
+                    request_id, session_id=routing_session_id, group_id=group_id
+                )
+            # Skip the strategy: a repin would recompute the context on a generator whose ledger
+            # doesn't hold it. A draining generator holds the call until its load is applied.
+            h = self._generators[placed]
+        elif pinned is not None and pinned.draining:
             # Stay on the draining generator, which queues the turn until its load is
             # applied; the strategy would re-pin the session just because it drains.
             h = pinned
@@ -148,10 +220,173 @@ class InterGeneratorRouter(Configurable):
         #   return the generator index and have callers keep the handle list.
         return h.rank0_actor
 
-    def release_reservation(self, request_id: str) -> None:
+    async def _wait_until_resumed(
+        self, request_id: str, *, session_id: str, group_id: int
+    ) -> None:
+        """Park a paused session's call until `_admission_tick` resumes the session.
+
+        resumed                                   return; the call runs
+        caller cancelled (`cancel_reserve`)       raise CancelledError; nothing stays charged
+        its session or group released             raise RuntimeError
+        """
+        resumed = asyncio.get_running_loop().create_future()
+        self._parked_calls[request_id] = _ParkedCall(
+            session_id=session_id, group_id=group_id, resumed=resumed
+        )
+        try:
+            await resumed
+        except asyncio.CancelledError:
+            # Cancelled by Monarch (parked or just resumed), or by `cancel_reserve` (already uncharged).
+            self._parked_calls.pop(request_id, None)
+            self._admission.cancel_call(request_id)
+            raise
+        if self._parked_calls.pop(request_id, None) is None:
+            # `cancel_reserve` came between the resume and this wake-up, and uncharged it.
+            raise asyncio.CancelledError
+
+    def cancel_reserve(self, request_id: str) -> None:
+        """Undo `reserve` for a caller cancelled while it waited: drop its parked call, or release the
+        reservation made after a resume. Unknown ids are ignored: an exception would fail the actor on
+        this broadcast."""
+        parked = self._parked_calls.pop(request_id, None)
+        if parked is not None:
+            # Uncharge it now: a tick before `reserve` wakes would resume it as a running call.
+            self._admission.cancel_call(request_id)
+            if not parked.resumed.done():
+                parked.resumed.cancel()
+        elif request_id in self._reservations:
+            self.release_reservation(request_id, num_tokens=None)
+
+    def release_reservation(self, request_id: str, *, num_tokens: int | None) -> None:
         """Free the load unit ``reserve`` placed for ``request_id``. Routing
-        bookkeeping only; unlike ``release_session``, it doesn't call a generator."""
-        self._reservations.pop(request_id).reserved_load -= 1
+        bookkeeping only; unlike ``release_session``, it doesn't call a generator.
+
+        Unknown ids are ignored: an exception would fail the actor on this broadcast.
+
+        Args:
+            request_id: The call `reserve` placed.
+            num_tokens: Its prompt + completion tokens, or None if it returned no completion.
+        """
+        handle = self._reservations.pop(request_id, None)
+        if handle is not None:
+            handle.reserved_load -= 1
+        if self._admission is not None:
+            self._admission.end_call(request_id, num_tokens=num_tokens)
+
+    async def acquire_group(
+        self, group_id: int, *, group_size: int, validation: bool
+    ) -> None:
+        """Wait until admission places this rollout group on a generator, after the groups ahead of it
+        (`KVRoomAdmission.place`); return at once without admission. Call it before the group builds its
+        envs, and `release_groups` once the group is done, also if this was cancelled.
+
+        Args:
+            group_id: The group to place.
+            group_size: Rollouts in the group.
+            validation: Whether it is a validation group; these go first, in arrival order.
+        """
+        if self._admission is None:
+            return
+        self._raise_if_admission_failed()
+        self._admission.add_group(
+            group_id, num_sessions=group_size, validation=validation
+        )
+        placed = asyncio.get_running_loop().create_future()
+        self._waiting_groups[group_id] = placed
+        self._admission_tick()
+        await placed
+
+    def admission_metrics(self) -> list[m.Metric]:
+        """Return this step's admission state, and log each generator's; raise if the admission tick task
+        died."""
+        if self._admission is None:
+            return []
+        self._raise_if_admission_failed()
+        admission = self._admission
+        logger.info("admission:\n  %s", "\n  ".join(admission.generator_lines()))
+        fractions = admission.ledger_fractions()
+        paused_fractions = admission.paused_fractions()
+        counts = (
+            admission.num_pauses,
+            admission.num_resumes,
+            admission.num_swaps,
+            admission.num_reclaims,
+        )
+        new_pauses, new_resumes, new_swaps, new_reclaims = (
+            count - reported
+            for count, reported in zip(counts, self._reported_counts, strict=True)
+        )
+        self._reported_counts = counts
+        return [
+            m.Metric(
+                "admission/ledger_fraction/mean",
+                m.NoReduce(sum(fractions) / len(fractions)),
+            ),
+            m.Metric("admission/ledger_fraction/max", m.NoReduce(max(fractions))),
+            m.Metric(
+                "admission/paused_fraction/mean",
+                m.NoReduce(sum(paused_fractions) / len(paused_fractions)),
+            ),
+            m.Metric(
+                "admission/paused_fraction/max", m.NoReduce(max(paused_fractions))
+            ),
+            m.Metric(
+                "admission/groups_waiting", m.NoReduce(admission.num_waiting_groups)
+            ),
+            m.Metric(
+                "admission/paused_sessions", m.NoReduce(admission.num_paused_sessions)
+            ),
+            m.Metric(
+                "admission/reclaimed_sessions",
+                m.NoReduce(admission.num_reclaimed_sessions),
+            ),
+            m.Metric(
+                "admission/longest_pause_s", m.NoReduce(admission.longest_pause_s())
+            ),
+            m.Metric("admission/pauses", m.Sum(new_pauses)),
+            m.Metric("admission/resumes", m.Sum(new_resumes)),
+            m.Metric("admission/swaps", m.Sum(new_swaps)),
+            m.Metric("admission/reclaims", m.Sum(new_reclaims)),
+        ]
+
+    def _admission_tick(self) -> None:
+        """Pause and resume sessions, wake resumed calls, then place waiting groups that fit and wake
+        their `acquire_group`."""
+        # TODO: if unpaused sessions keep losing their held KV (the holder releases idle sessions oldest
+        # first, paused or not), tell the engine which to release first: a `release_first(session_ids)`
+        # call. Arm E (one GB300) saw 1.4 releases per minute, so it is not needed yet.
+        for request_id in self._admission.rebalance(now=time.monotonic()):
+            # Absent if its caller was cancelled during this tick's resume.
+            parked = self._parked_calls.get(request_id)
+            if parked is not None and not parked.resumed.done():
+                parked.resumed.set_result(None)
+        for group_id in self._admission.place():
+            placed = self._waiting_groups.pop(group_id)
+            # Done if its caller was cancelled; `release_groups` still forgets the group.
+            if not placed.done():
+                placed.set_result(None)
+
+    async def _run_admission_ticks(self) -> None:
+        while True:
+            await asyncio.sleep(_ADMISSION_TICK_S)
+            self._admission_tick()
+
+    def _fail_admission_waiters(self, task: asyncio.Task) -> None:
+        """Fail every parked call and waiting group once the tick task ends: no tick would wake them."""
+        if task.cancelled():
+            return
+        error = RuntimeError(f"the admission tick task stopped: {task.exception()!r}")
+        waiters = [parked.resumed for parked in self._parked_calls.values()]
+        waiters += list(self._waiting_groups.values())
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.set_exception(error)
+
+    def _raise_if_admission_failed(self) -> None:
+        """Raise the tick task's error: without ticks, waiting groups would wait forever."""
+        if self._admission_task is not None and self._admission_task.done():
+            self._admission_task.result()
+            raise RuntimeError("the admission tick task stopped")
 
     async def _fanout(
         self,
@@ -224,21 +459,46 @@ class InterGeneratorRouter(Configurable):
         await asyncio.gather(*[_pull_one(h) for h in self._generators])
 
     async def start_engine_loop(self) -> None:
-        """Start the engine loop on every rank of every generator."""
+        """Start the engine loop on every rank of every generator, then admission, if configured, from
+        their KV cache sizes."""
         await self._fanout("start_engine_loop")
+        if self._config.admission is not None:
+            budgets = await asyncio.gather(
+                *(h.rank0_actor.kv_cache_budget.call_one() for h in self._generators)
+            )
+            self._admission = self._config.admission.build(budgets=budgets)
+            self._admission_task = asyncio.create_task(self._run_admission_ticks())
+            self._admission_task.add_done_callback(self._fail_admission_waiters)
 
     async def sync_log_step(self, step: int) -> None:
         """Set the step counter in this process and in every generator rank."""
         sl.set_step(step)
         await self._fanout("sync_log_step", step)
 
-    async def release_session(self, routing_session_id: str) -> None:
+    async def release_session(self, routing_session_id: str, *, group_id: int) -> None:
         """Forget a routing session after its rollout's last generation call, and tell its
-        generator to release the session's held KV."""
+        generator to release the session's held KV.
+
+        Args:
+            routing_session_id: The session's id in its calls.
+            group_id: Its rollout group.
+        """
         pinned = self._strategy.pinned_candidate(
             RoutingContext(session_id=routing_session_id)
         )
         self._strategy.release_session(routing_session_id)
+        if self._admission is not None:
+            # A placed group's calls skip the strategy: release on the generator admission chose.
+            placed = self._admission.release_session(
+                routing_session_id, group_id=group_id
+            )
+            if placed is not None:
+                pinned = self._generators[placed]
+            self._fail_parked_calls(
+                lambda parked: parked.session_id == routing_session_id,
+                reason=f"session {routing_session_id!r} was released",
+            )
+            self._admission_tick()
         # Without a pin (non-sticky routing), `release_groups` frees the held KV at group end.
         if pinned is not None:
             await pinned.rank0_actor.release_sessions.call_one([routing_session_id])
@@ -251,8 +511,35 @@ class InterGeneratorRouter(Configurable):
         #     tagged with it, so they reuse the group's cached prompt after a weight update
         #     (`Generator.release_groups`);
         #   - free the held KV under non-sticky routing (see `release_session`).
+        if self._admission is not None:
+            for group_id in group_ids:
+                self._admission.release_group(group_id)
+                # A group cancelled while it waited: its caller is gone.
+                waiting = self._waiting_groups.pop(group_id, None)
+                if waiting is not None:
+                    waiting.cancel()
+            released = set(group_ids)
+            self._fail_parked_calls(
+                lambda parked: parked.group_id in released,
+                reason=f"groups {group_ids} were released",
+            )
+            self._admission_tick()
         await self._fanout("release_groups", group_ids)
+
+    def _fail_parked_calls(
+        self, released: Callable[[_ParkedCall], bool], *, reason: str
+    ) -> None:
+        """Fail the parked calls of released sessions or groups: they will never resume."""
+        for request_id, parked in list(self._parked_calls.items()):
+            if released(parked):
+                del self._parked_calls[request_id]
+                if not parked.resumed.done():
+                    parked.resumed.set_exception(
+                        RuntimeError(f"{reason} while call {request_id!r} waited")
+                    )
 
     async def close_generators(self) -> list[Any | BaseException]:
         """Close every generator, returning each one's result or exception."""
+        if self._admission_task is not None:
+            self._admission_task.cancel()
         return await self._fanout("close", return_exceptions=True)

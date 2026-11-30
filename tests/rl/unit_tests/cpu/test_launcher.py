@@ -158,7 +158,11 @@ def test_layout_fits_the_hosts(sizes):
     }
 
     # Raises if the roles sharing a mesh need more GPUs than its hosts have.
-    _check_gpus_per_host(layout.host_meshes(meshes), trainer_dp, generator_tp)
+    _check_gpus_per_host(
+        layout.host_meshes(meshes, controller_on_first_trainer_host=False),
+        trainer_dp,
+        generator_tp,
+    )
 
 
 def test_layout_host_meshes_shares_one_object():
@@ -174,7 +178,9 @@ def test_layout_host_meshes_shares_one_object():
     )
     node_0, node_1 = object(), object()
 
-    host_meshes = layout.host_meshes({"node_0": node_0, "node_1": node_1})
+    host_meshes = layout.host_meshes(
+        {"node_0": node_0, "node_1": node_1}, controller_on_first_trainer_host=False
+    )
 
     assert host_meshes.trainer is node_0
     assert host_meshes.generators[0] is node_0
@@ -193,7 +199,10 @@ def test_layout_host_meshes_maps_generators_by_name():
         },
     )
 
-    host_meshes = layout.host_meshes({name: name for name in layout.mesh_nodes})
+    host_meshes = layout.host_meshes(
+        {name: name for name in layout.mesh_nodes},
+        controller_on_first_trainer_host=False,
+    )
 
     assert host_meshes.trainer == "trainer"
     assert host_meshes.generators == ["generator_0", "generator_1"]
@@ -312,8 +321,13 @@ def spawned(monkeypatch):
         pass
 
     monkeypatch.setattr(monarch_system, "spawn_proc_mesh", spawn_proc_mesh)
+    # The router's proc fails to stop.
     monkeypatch.setattr(
-        monarch_system, "spawn_cpu_procs", lambda n: SimpleNamespace(stop=_stop_fails)
+        monarch_system,
+        "this_host",
+        lambda: SimpleNamespace(
+            spawn_procs=lambda *, per_host: SimpleNamespace(stop=_stop_fails)
+        ),
     )
     monkeypatch.setattr(
         monarch_system, "setup_torch_elastic_env", setup_torch_elastic_env
@@ -366,7 +380,7 @@ def test_launch_controller_builds_the_actor_system_on_acquired_hosts(
 
     actor_system = _build_actor_system(config)
     _provision(actor_system)
-    # The CPU meshes fail to stop; stop logs it and goes on.
+    # The router's mesh fails to stop; stop logs it and goes on.
     asyncio.run(actor_system.stop())
 
     assert events == ["acquire_hosts"]
@@ -374,6 +388,7 @@ def test_launch_controller_builds_the_actor_system_on_acquired_hosts(
         trainer="hosts[node_0]",
         generators=["hosts[node_0]", "hosts[node_0]"],
         gpus_per_node=8,
+        controller_on_first_trainer_host=False,
     )
     assert actor_system._host_meshes == host_meshes
     assert spawned["host_meshes"] == host_meshes
