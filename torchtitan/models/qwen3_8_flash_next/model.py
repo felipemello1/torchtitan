@@ -229,6 +229,9 @@ class Qwen38FlashNextModel(Qwen35Model):
                     "gdn_gate",
                     "gated_residual",
                     "indexer_scores",
+                    "ple_hash_ids",
+                    "ple_gate",
+                    "ple_conv",
                 ]
             )
         )
