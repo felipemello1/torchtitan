@@ -236,6 +236,8 @@ class KimiK3Model(Decoder):
                     "fp32_to_bf16_split",
                     "attention_residual",
                     "mla_kv",
+                    "sparse_indexer_scores",
+                    "indexer_loss",
                 ]
             )
         )
