@@ -719,9 +719,11 @@ class BatchWiseLoadBalanceLoss(AuxLoss):
     ) -> torch.Tensor:
         """Compute batch-wise balance and inject its router gradient."""
         E = scores_TE.size(-1)
-        # Cast before summing: casting a Partial tensor is non-linear and
-        # rejected by spmd_types.
-        counts_E = routing_map_TE.to(scores_TE.dtype).sum(dim=0)
+        counts_E, prob_sums_E = _microbatch_load_balance_local_stats(
+            scores_TE,
+            routing_map_TE,
+            padding_mask_T,
+        )
 
         # The rolling-count update is a forward side effect, and the snapshot
         # must match the original forward even if later microbatches' forwards
@@ -748,7 +750,6 @@ class BatchWiseLoadBalanceLoss(AuxLoss):
         # remains local here because parameter-gradient reduction combines
         # these additive score-sum contributions across DP coordinates.
         with spmd_local_context("dp"):
-            prob_sums_E = self._norm_sum_scores_over_tokens(scores_TE, padding_mask_T)
             prob_sums_E = self._reduce_token_partials(prob_sums_E)
             loss = (f_E * prob_sums_E).sum()
             return self.inject(loss, carrier=carrier, denominator=denominator)
