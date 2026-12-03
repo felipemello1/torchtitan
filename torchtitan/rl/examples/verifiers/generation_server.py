@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
+import json
 import logging
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from aiohttp import web
@@ -23,6 +26,11 @@ from torchtitan.rl.rollout.types import GenerateFn, Prompt
 logger = logging.getLogger(__name__)
 
 _SESSION_ID_HEADER = "X-Session-ID"
+
+# Compact JSON: renderers' client finds the routed-experts base64 by the exact bytes
+# `"routed_experts":{"data":"` (`renderers.client.ROUTED_EXPERTS_DATA_PREFIX`), and
+# json.dumps' default separators would write `": "` instead.
+_compact_json_dumps = functools.partial(json.dumps, separators=(",", ":"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +194,12 @@ class GenerationServer(Configurable):
                       "choices": [{"token_ids": [9707, 151645], "finish_reason": "stop",
                                    "completion_logprobs": {"data": "<base64 float32>",
                                                            "shape": [2], "dtype": "float32"}}]}
+
+        With router replay, the choice also holds the experts of the tokens from
+        ``sampling_params.routed_experts_prompt_start`` on (12 prompt tokens, start 10):
+
+            "routed_experts": {"data": "<base64 uint8>", "shape": [3, 48, 8], "start": 10,
+                               "dtype": "uint8"}
         """
         # ======== Check the request ========
         if self.generate_fn is None:
@@ -204,7 +218,9 @@ class GenerationServer(Configurable):
             prompt_token_ids = _validate_token_ids(
                 body.get("token_ids"), field_name="token_ids"
             )
-            sampling = _parse_sampling_config(body.get("sampling_params"))
+            sampling = _parse_sampling_config(
+                body.get("sampling_params"), num_prompt_tokens=len(prompt_token_ids)
+            )
             if body.get("features") is not None:
                 raise ValueError("multimodal features are not supported")
         except (TypeError, ValueError) as error:
@@ -299,24 +315,39 @@ class GenerationServer(Configurable):
         # Pack logprobs as one base64 float32 array for `renderers` (16K tokens encode+decode
         # on CPU: 2.6 ms vs 31 ms for one JSON dict per token).
         logprobs = np.asarray(completion.token_logprobs, dtype=np.float32)
+        choice: dict[str, Any] = {
+            "index": 0,
+            "token_ids": completion.token_ids,
+            "completion_logprobs": {
+                "data": base64.b64encode(logprobs.tobytes()).decode(),
+                "shape": [len(logprobs)],
+                "dtype": "float32",
+            },
+            "finish_reason": completion.finish_reason,
+        }
+        if completion.routed_expert_ids is not None:
+            # TODO: if worker memory runs out on long agent rollouts, keep the rows per session
+            # on the generator and send 4-byte row handles through Verifiers; fetch rows for
+            # trained rollouts only.
+            # TODO: splice the base64 into the body instead of passing it through json.dumps
+            # (112 -> 27 ms per reply at 65k rows). Not done: with new rows per turn a bridged
+            # turn is ~2k rows, 3.5 -> 1.4 ms.
+            rows = completion.routed_expert_ids
+            # "data" first: see `_compact_json_dumps`.
+            choice["routed_experts"] = {
+                "data": base64.b64encode(rows.tobytes()).decode(),
+                "shape": list(rows.shape),
+                "start": sampling.routed_experts_prompt_start,
+                "dtype": str(rows.dtype),
+            }
         return web.json_response(
             {
                 "request_id": completion.request_id,
-                "choices": [
-                    {
-                        "index": 0,
-                        "token_ids": completion.token_ids,
-                        "completion_logprobs": {
-                            "data": base64.b64encode(logprobs.tobytes()).decode(),
-                            "shape": [len(logprobs)],
-                            "dtype": "float32",
-                        },
-                        "finish_reason": completion.finish_reason,
-                    }
-                ],
+                "choices": [choice],
                 "prompt_logprobs": None,
                 "kv_transfer_params": None,
-            }
+            },
+            dumps=_compact_json_dumps,
         )
 
 
@@ -353,7 +384,7 @@ def _validate_token_ids(value: object, *, field_name: str) -> list[int]:
     return value
 
 
-def _parse_sampling_config(value: object):
+def _parse_sampling_config(value: object, *, num_prompt_tokens: int):
     """Convert Verifiers' vLLM sampling payload to TorchTitan config."""
     from torchtitan.rl.generator.types import SamplingConfig
 
@@ -367,11 +398,11 @@ def _parse_sampling_config(value: object):
         "max_tokens",
         "seed",
         "stop_token_ids",
+        "routed_experts_prompt_start",
     }
     protocol_fields = {
         "logprobs",
         "skip_special_tokens",
-        "routed_experts_prompt_start",
     }
     unsupported = set(value) - supported - protocol_fields
     if unsupported:
@@ -395,10 +426,24 @@ def _parse_sampling_config(value: object):
     missing = {"temperature", "top_p", "max_tokens"} - set(value)
     if missing:
         raise ValueError(f"sampling_params must include {sorted(missing)}")
+
+    # Verifiers sets it on a bridged turn, so the reply holds only the rows its trace lacks.
+    # vLLM's own bound, checked here: an HTTP value outside it would fail the generator call.
+    routed_experts_prompt_start = value.get("routed_experts_prompt_start", 0)
+    if (
+        type(routed_experts_prompt_start) is not int
+        or not 0 <= routed_experts_prompt_start <= num_prompt_tokens
+    ):
+        raise ValueError(
+            "sampling_params.routed_experts_prompt_start must be an integer in "
+            f"[0, {num_prompt_tokens}], got {routed_experts_prompt_start!r}"
+        )
+
     return SamplingConfig(
         temperature=float(value["temperature"]),
         top_p=float(value["top_p"]),
         max_tokens=int(value["max_tokens"]),
         seed=value.get("seed"),
         stop_token_ids=stop_token_ids,
+        routed_experts_prompt_start=routed_experts_prompt_start,
     )
