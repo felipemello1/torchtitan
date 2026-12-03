@@ -66,7 +66,7 @@ from torchtitan.rl.generator.vllm.worker import (
     TorchTitanGPUModelRunner,
 )
 from torchtitan.rl.observability import metrics as m
-from torchtitan.rl.rollout.types import Prompt, PromptImage
+from torchtitan.rl.rollout.types import Completion, Prompt, PromptImage
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
 from torchtitan.rl.routing.strategies import LeastLoadedRoutingStrategy
 from vllm.config import (
@@ -989,6 +989,35 @@ def test_routed_experts_config(monkeypatch, tmp_path):
         _request_output(outputs=[_sample(token_ids=(10, 11), routed_experts=rows)])
     )
     assert finished.routed_expert_ids is rows
+
+
+def test_validation_completion_has_no_routed_expert_ids():
+    rows = np.zeros((2, 1, 1), dtype=np.uint8)
+    generator = object.__new__(Generator)
+    generator.config = SimpleNamespace(sampling=SamplingConfig(stop_token_ids=[9]))
+
+    async def generate(group_id: int) -> Completion:
+        completion = Completion(
+            min_policy_version=0,
+            max_policy_version=0,
+            request_id="r0",
+            token_ids=[5],
+            token_logprobs=[-0.1],
+            routed_expert_ids=rows,
+        )
+        generator._engine_loop = SimpleNamespace(
+            generate=AsyncMock(return_value=completion)
+        )
+        return await generator.generate(
+            Prompt(token_ids=[1, 2]),
+            request_id="r0",
+            group_id=group_id,
+            routing_session_id="s0",
+        )
+
+    assert asyncio.run(generate(group_id=3)).routed_expert_ids is rows
+    # Validation groups count down from -1.
+    assert asyncio.run(generate(group_id=-1)).routed_expert_ids is None
 
 
 def test_mooncake_engine_args(monkeypatch, tmp_path):
