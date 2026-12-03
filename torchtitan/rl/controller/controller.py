@@ -884,6 +884,7 @@ class Controller(Configurable):
                 pad_id=self.tokenizer.eos_id,
                 temperature=self._sampling.temperature,
                 num_topk_logprobs=config.num_topk_logprobs,
+                replay_routed_experts=config.generator.return_routed_experts,
                 output_dir=config.dump_folder,
                 enable_structured_logging=config.trainer.debug.enable_structured_logging,
                 vision_processor=config.vision_processor,
