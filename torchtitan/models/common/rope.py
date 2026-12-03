@@ -499,7 +499,8 @@ class CosSinRoPE(RoPE):
     class Config(RoPE.Config):
         pass
 
-    @local_compile("rope", batch_invariant=True)
+    # combo_kernels packs independent q and k rotations when Inductor's combo heuristic allows.
+    @local_compile("rope", batch_invariant=True, options={"combo_kernels": True})
     def forward(
         self,
         query: torch.Tensor,

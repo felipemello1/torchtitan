@@ -206,7 +206,12 @@ class Qwen35Attention(Attention):
         return (out_THV * torch.sigmoid(gate_THV)).reshape(out_THV.shape[0], -1)
 
     # TODO: consider moving this to rope directly.
-    @local_compile("partial_rope", batch_invariant=True)
+    # combo_kernels packs independent q and k rotations when Inductor's combo heuristic allows.
+    @local_compile(
+        "partial_rope",
+        batch_invariant=True,
+        options={"combo_kernels": True},
+    )
     def _partial_rope(
         self,
         xq_THK: torch.Tensor,
