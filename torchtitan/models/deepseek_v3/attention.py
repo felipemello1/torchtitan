@@ -164,6 +164,7 @@ class DeepSeekMLAAttention(Attention):
 
     # Cat options: _RotateTail concatenates q's untouched int32 words with the rotated ones;
     # Inductor's default pointwise cat makes that masked loads, slower than a plain cat.
+    # combo_kernels packs independent q/k kernels when Inductor's combo heuristic allows.
     # No pointwise autotuning, as in ComplexRoPE.forward: RoPE is inlined here, so this region's options apply.
     @local_compile(
         "mla_qk",
@@ -172,6 +173,7 @@ class DeepSeekMLAAttention(Attention):
             "max_pointwise_cat_inputs": 0,
             "max_complex_pointwise_cat_inputs": 0,
             "triton.autotune_pointwise": False,
+            "combo_kernels": True,
         },
     )
     def _apply_rope_to_q_and_k_pe(
