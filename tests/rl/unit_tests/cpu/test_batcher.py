@@ -657,3 +657,40 @@ def test_microbatch_ships_topk_rows_for_loss_tokens_only() -> None:
     second.topk_logprobs = second.topk_logprobs[:1]
     with pytest.raises(ValueError, match="3 top-k rows for 2 loss tokens"):
         batcher._pack_training_samples([first, second])
+
+
+def test_pack_routed_expert_ids(image_paths) -> None:
+    batcher = Batcher.Config(
+        per_sample_pad_multiple=8, rdma_min_tensor_bytes=None
+    ).build(
+        num_tokens_per_microbatch_per_dp_rank=64,
+        max_context_length=32,
+        num_prompts_per_train_step=1,
+        dp_degree=1,
+        pad_id=0,
+        temperature=1.0,
+        num_topk_logprobs=0,
+        replay_routed_experts=True,
+        vision_processor=_VISION_PROCESSOR,
+    )
+    image, placeholder = _prompt_image(image_paths[0], offset=1)
+    samples = [_image_sample(0, [(image, placeholder)], 12), _image_sample(1, [], 5)]
+    for sample in samples:
+        # Input token i routes to expert 300 + i in every layer and slot: uint16 rows.
+        expert_ids = 300 + np.arange(len(sample.token_ids) - 1, dtype=np.uint16)
+        sample.routed_expert_ids = np.repeat(
+            expert_ids[:, None, None], 8, axis=2
+        ).reshape(-1, 2, 4)
+
+    microbatch = batcher._pack_training_samples(samples)
+
+    routed_expert_ids = microbatch.model_kwargs["routed_expert_ids"]
+    assert routed_expert_ids.dtype == torch.int16
+    assert routed_expert_ids.shape == (64, 2, 4)
+    # Samples padded to 16 and 8 tokens: rows at 0..11 and 16..20, zeros elsewhere.
+    expected = [0] * 64
+    expected[0:12] = range(300, 312)
+    expected[16:21] = range(300, 305)
+    assert routed_expert_ids[:, 0, 0].tolist() == expected
+    assert (routed_expert_ids == routed_expert_ids[:, :1, :1]).all()
+    assert "image_files" in microbatch.model_kwargs

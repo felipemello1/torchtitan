@@ -294,6 +294,10 @@ class Batcher(Configurable):
     With `vision_processor` (`Controller.Config.vision_processor`, the one the renderer and
     the generator use), it packs the samples' images as model inputs: each image token's row
     in the image embeddings, and with `build_mrope_positions` M-RoPE positions.
+
+    With `replay_routed_experts` (`Generator.Config.return_routed_experts`), its builder drops
+    rollouts with missing or miscounted expert rows, and it packs the rows as
+    `model_kwargs["routed_expert_ids"]`.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -358,6 +362,7 @@ class Batcher(Configurable):
         pad_id: int,
         temperature: float,
         num_topk_logprobs: int,
+        replay_routed_experts: bool = False,
         register_rdma_microbatch: RegisterRDMAMicrobatch | None = None,
         vision_processor: VisionProcessor.Config | None = None,
     ) -> None:
@@ -370,7 +375,10 @@ class Batcher(Configurable):
                 "which only an actor system provides. Set rdma_min_tensor_bytes=None for an "
                 "in-process batcher."
             )
-        self._training_sample_builder = config.training_sample_builder.build()
+        self._training_sample_builder = config.training_sample_builder.build(
+            replay_routed_experts=replay_routed_experts
+        )
+        self._replay_routed_experts = replay_routed_experts
         self.seq_len = max_context_length
         if num_tokens_per_microbatch_per_dp_rank < max_context_length:
             raise ValueError(
@@ -957,6 +965,8 @@ class Batcher(Configurable):
             input_ids = [10, 11, 20, 21, 0, 0, 0, 0]
             labels    = [11, 12, 21, 22, 0, 0, 0, 0]
             positions = [ 0,  1,  0,  1, 0, 1, 2, 3]
+            # Router replay: each input token's experts (e10: token 10's), zeros on padding.
+            model_kwargs["routed_expert_ids"] = [e10, e11, e20, e21, 0, 0, 0, 0]
         """
         pad_values = {**_PAD_VALUES, "input_ids": self.pad_id, "labels": self.pad_id}
         keys = list(pad_values)
@@ -1065,6 +1075,25 @@ class Batcher(Configurable):
                 positions=positions_tensor,
             )
             vision_processor = self._vision_processor.config
+        if self._replay_routed_experts and training_samples:
+            # Each sample's rows at its offset, zeros on padding (the router keeps its own
+            # experts there). E.g. sample_lens [4, 4], rows [2, 3] -> rows at 0..1 and 4..6.
+            first_rows = training_samples[0].routed_expert_ids
+            routed_expert_ids = np.zeros(
+                (self._num_tokens_per_microbatch, *first_rows.shape[1:]),
+                dtype=first_rows.dtype,
+            )
+            offset = 0
+            for training_sample, sample_len in zip(
+                training_samples, sample_lens, strict=True
+            ):
+                rows = training_sample.routed_expert_ids
+                routed_expert_ids[offset : offset + len(rows)] = rows
+                offset += sample_len
+            # torch can't pickle uint16 tensors; expert ids below 32768 read the same as int16.
+            if routed_expert_ids.dtype == np.uint16:
+                routed_expert_ids = routed_expert_ids.view(np.int16)
+            model_kwargs["routed_expert_ids"] = torch.from_numpy(routed_expert_ids)
         return TrainingMicrobatch(
             input=packed["input_ids"],
             labels=packed["labels"],

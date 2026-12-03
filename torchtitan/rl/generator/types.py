@@ -45,6 +45,11 @@ class SamplingConfig:
     generation time: these are the only ids that end a request (the engine's EOS stops
     are off)."""
 
+    routed_experts_prompt_start: int = 0
+    """With ``Generator.Config.return_routed_experts``: the first token position whose
+    experts the engine returns. The rollout worker sets it per turn, so a turn gets only
+    the rows its sample doesn't have yet; 0 returns them all."""
+
     def __post_init__(self) -> None:
         # TODO(mask-replay): to allow top_p < 1, turn on vLLM's `return_sampling_mask` (needs
         # top_k > 0 and processed logprobs), carry each token's kept ids next to
@@ -114,3 +119,8 @@ class FinishedRequest:
     """[generated_tokens, k] int32; None unless `SamplingConfig.num_topk_logprobs` > 0."""
     topk_logprobs: np.ndarray | None = None
     """[generated_tokens, k] float32 logprobs of `topk_token_ids`."""
+    routed_expert_ids: np.ndarray | None = None
+    """[prompt_tokens + generated_tokens - 1 - start, num_layers, top_k] uint8 or uint16:
+    the experts each token from position ``start`` on was routed to, with ``start =
+    SamplingConfig.routed_experts_prompt_start``. The last generated token never runs
+    forward, so it has no row. None unless ``Generator.Config.return_routed_experts``."""
