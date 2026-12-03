@@ -452,6 +452,26 @@ class ComplexVisionRoPE(RoPE):
                     "ComplexVisionRoPE does not support frequency scaling."
                 )
 
+    # Autotuning picks the block size, which changes FMA contraction choices
+    # across runs; combo_kernels packs independent q and k rotations.
+    @local_compile(
+        "vision_rope",
+        batch_invariant=True,
+        options={
+            "triton.autotune_pointwise": False,
+            "combo_kernels": True,
+        },
+    )
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        *,
+        inverse: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return super().forward(query, key, positions, inverse=inverse)
+
     @staticmethod
     def apply_rotary_emb(
         query: torch.Tensor,
@@ -588,6 +608,23 @@ class CosSinVisionRoPE(RoPE):
                 )
             if self.scaling is not None:
                 raise ValueError("CosSinVisionRoPE does not support frequency scaling.")
+
+    # Disable Triton FP fusion so compiled forward/backward stay bitwise with
+    # eager; combo_kernels packs independent q and k rotations when allowed.
+    @local_compile(
+        "vision_rope",
+        batch_invariant=True,
+        options={"combo_kernels": True, "triton.enable_fp_fusion": False},
+    )
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        *,
+        inverse: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return super().forward(query, key, positions, inverse=inverse)
 
     @staticmethod
     def apply_rotary_emb(
