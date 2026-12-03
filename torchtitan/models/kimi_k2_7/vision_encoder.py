@@ -90,8 +90,21 @@ def _compute_learned_pos_embeds(
     height, width, dim = pos_embed.shape
     pos: dict[int, torch.Tensor] = {}
 
-    # (dim, height, width) for F.interpolate; .float() for bicubic.
-    grid_table = pos_embed.permute(2, 0, 1).unsqueeze(0).float()
+    # (1, dim, height, width) for F.interpolate; fp32 required for bicubic.
+    # Bilinear uses ATen's fast NHWC kernel on a true channels_last view;
+    # bicubic has no NHWC kernel, so contiguous NCHW avoids uncoalesced reads.
+    if interpolation_mode == "bilinear":
+        grid_table = pos_embed.unsqueeze(0).permute(0, 3, 1, 2).float()
+    else:
+        grid_table = (
+            pos_embed.permute(2, 0, 1)
+            .unsqueeze(0)
+            .to(
+                dtype=torch.float32,
+                memory_format=torch.contiguous_format,
+                copy=True,
+            )
+        )
 
     hw_to_indices: dict[tuple[int, int], list[int]] = {}
     for i, (_, h, w) in enumerate(grids):

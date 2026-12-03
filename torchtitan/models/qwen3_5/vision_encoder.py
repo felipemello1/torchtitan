@@ -74,12 +74,13 @@ def _compute_learned_pos_embeds(
             hw_to_indices[key] = []
         hw_to_indices[key].append(i)
 
-    # Reshape pos_embed to 2D grid for F.interpolate:
-    # (num_position_embeddings, dim) → (1, dim, grid_side, grid_side)
+    # Reshape pos_embed to a channels_last 4D view for F.interpolate:
+    # (num_position_embeddings, dim) → (1, dim, grid_side, grid_side).
+    # True channels_last routes bilinear interpolation to ATen's NHWC kernel
+    # instead of the uncoalesced NCHW path.
     pos_grid = (
-        learned_pos_embed.reshape(num_grid_per_side, num_grid_per_side, -1)
-        .permute(2, 0, 1)
-        .unsqueeze(0)
+        learned_pos_embed.reshape(1, num_grid_per_side, num_grid_per_side, -1)
+        .permute(0, 3, 1, 2)
         .float()
     )
 
