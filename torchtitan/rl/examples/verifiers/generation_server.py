@@ -60,7 +60,8 @@ class GenerationServer(Configurable):
                                 <---- token ids + logprobs ----------  <-- Completion --
 
     Verifiers keeps each completion's tokens and logprobs in its trace, and, when its train client
-    asks for top logprobs (score centering or top-k/top-p sampling), each token's top-k head.
+    asks for top logprobs (score centering or top-k/top-p sampling), each token's sampler support:
+    its top-k head, or its kept set.
     This server keeps what a trace has no field for: each session's policy versions and
     generator metrics.
     """
@@ -155,9 +156,11 @@ class GenerationServer(Configurable):
         self, *, session_id: str, group_id: int, sampling: SamplingConfig
     ) -> None:
         """Accept model calls for `session_id`, as calls of rollout group `group_id`. A call
-        whose temperature, top-k or top-p differ from `sampling` (an env's own) answers 422."""
+        whose temperature, top-k or top-p differ from `sampling` (an env's own) answers 422.
+        A repeat call for an open session starts its generation metadata over."""
         self.group_ids[session_id] = group_id
         self.sampling_by_session[session_id] = sampling
+        self.generation_metadata.pop(session_id, None)
 
     def end_session(self, *, session_id: str) -> VerifiersGenerationMetadata | None:
         """Refuse further calls for `session_id`, and return its generation metadata."""
@@ -313,6 +316,8 @@ class GenerationServer(Configurable):
         # The session may have ended during `generate_fn`: Verifiers stopped waiting for this call,
         # so its tokens are not in the rollout. Skip its metadata (see the TODO in
         # `VerifiersRolloutWorker._run_single_rollout`).
+        # TODO: skip a failed attempt's call that ends after its session restarted too. Today it
+        #   folds in here. Needs a per-session restart count, read before `generate_fn`.
         if session_id in self.group_ids:
             previous = self.generation_metadata.get(session_id)
             self.generation_metadata[session_id] = VerifiersGenerationMetadata(
@@ -345,8 +350,8 @@ class GenerationServer(Configurable):
                 )
             }
             if sampling.filters_vocab:
-                # The top-k rows are the kept sets (padded with -inf): `renderers` takes each
-                # token's head as its kept set and checks that its logprobs sum to 1.
+                # The top-k rows are the kept sets (padded with -inf). The mask marks them as
+                # kept sets for `renderers` (`renderers.client._parse_replayed_support`).
                 logprobs_field["sampling_mask"] = _packed_sampling_mask(completion)
         else:
             logprobs = np.asarray(completion.token_logprobs, dtype=np.float32)
