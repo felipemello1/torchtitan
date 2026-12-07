@@ -214,6 +214,7 @@ def test_lm_head_transform_swaps_only_lm_head():
         )
     # The head keeps 2 pieces: summed over the vocab, a third doesn't help.
     assert config.lm_head.backward_mode == "hi_mid"
+    assert config.lm_head.split_forward_sum
     # It turns on the split's local_compile region.
     assert "fp32_to_bf16_split" in config.local_compile.regions
     # Converting an already converted head is a no-op.
@@ -222,11 +223,15 @@ def test_lm_head_transform_swaps_only_lm_head():
     assert config.lm_head == converted
     # The flag is configurable.
     config.lm_head = lm_head_before
-    LMHeadFP32OutputTransform(backward_mode="hi_mid_lo").transform(config)
+    LMHeadFP32OutputTransform(
+        backward_mode="hi_mid_lo", split_forward_sum=False
+    ).transform(config)
     assert config.lm_head.backward_mode == "hi_mid_lo"
-    # A later default pass keeps the converted head's backward_mode.
+    assert not config.lm_head.split_forward_sum
+    # A later default pass keeps the converted head's settings.
     LMHeadFP32OutputTransform().transform(config)
     assert config.lm_head.backward_mode == "hi_mid_lo"
+    assert not config.lm_head.split_forward_sum
 
     # A Linear subclass would lose its own fields and forward, e.g. a soft cap.
     config.lm_head = SoftCappedLinear.Config(

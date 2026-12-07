@@ -29,7 +29,7 @@ class HiMidLoLinear(Linear):
     """``Linear`` with an fp32 output and close to fp32 gradients, at close to bf16 speed. Useful
     for layers that need higher precision, e.g. an LM head or a MoE router gate.
 
-    Forward: bf16 input and weight, a bf16 GEMM that accumulates in fp32, fp32 output.
+    Forward: bf16 input and weight, bf16 GEMMs that accumulate in fp32, fp32 output.
     Backward: approximates an fp32 backward with bf16 GEMMs, and returns grad_weight in fp32.
 
     Falls back to slower fp32 matmuls when:
@@ -48,9 +48,17 @@ class HiMidLoLinear(Linear):
         notice. It matters most for small out_features, e.g. a router, not an LM head: the GEMM's
         own rounding grows with out_features and hides the gain."""
 
+        split_forward_sum: bool = False
+        """How the forward sums over in_features (see ``_split_sum_bf16_gemm``).
+        False: one bf16 GEMM. True: one bf16 GEMM per ``_MAX_GEMM_IN_FEATURES`` in_features, added
+        in fp32. True makes Qwen3.5-27B's LM-head logits 4x and grad_weight 5x closer to fp64, for
+        about +2-3% LM-head training time (GB300). On a [256, 2048] router it adds 0.1-5 us per
+        call, and with up to 128 tokens one GEMM is already as exact (1.0e-6 vs 1.1e-6 split)."""
+
     def __init__(self, config: Config):
         super().__init__(config)
         self.num_pieces = {"hi_mid": 2, "hi_mid_lo": 3}[config.backward_mode]
+        self.split_forward_sum = config.split_forward_sum
 
     def _linear(
         self,
@@ -67,6 +75,7 @@ class HiMidLoLinear(Linear):
             weight,
             self.num_pieces,
             uses_inplace_wgrad_accum(self.inplace_wgrad_accum, weight, self),
+            self.split_forward_sum,
         )
         output = output.reshape(*input.shape[:-1], -1)
         return output if bias is None else output + bias.flatten().float()
@@ -83,18 +92,21 @@ class _HiMidLoLinearFunction(torch.autograd.Function):
         weight: torch.Tensor,
         num_pieces: int,
         inplace_wgrad_accum: bool,
+        split_forward_sum: bool,
     ) -> torch.Tensor:
-        """``output = input @ weight.T``: a bf16 GEMM that accumulates in fp32 and returns fp32.
+        """``output = input @ weight.T``: bf16 GEMMs that accumulate in fp32 and return fp32.
 
         ``torch.mm(..., out_dtype=torch.float32)`` has no autograd formula ("derivative for
         aten::mm is not implemented"), hence this Function:
 
             input (bf16) --+
-                           +--> bf16 GEMM, fp32 accumulate --> output (fp32)
-            weight (bf16) -+
+                           +--> bf16 GEMMs, fp32 accumulate --> output (fp32)
+            weight (bf16) -+                                  (see _split_sum_bf16_gemm)
 
-        The product of two bf16 numbers is exact in fp32, so upcasting input and weight first
-        would add no precision, only an fp32 copy of the weight. Accumulating in fp32 is enough.
+        The product of two bf16 numbers is exact in fp32. The error comes from the GEMM's fp32
+        running sum, which ``split_forward_sum`` shortens. An fp32 matmul on upcast copies is more
+        exact (table in ``_split_sum_bf16_gemm``), but 13x slower for an LM head's forward and
+        backward.
         """
         weight_OD = weight.flatten(0, -2)
         ctx.weight_shape = weight.shape
@@ -113,8 +125,12 @@ class _HiMidLoLinearFunction(torch.autograd.Function):
         # clear its .grad, and saved-tensor hooks may unpack a different one. A leaf parameter
         # does not reference its graph, so this forms no cycle.
         ctx.weight_param = weight if inplace_wgrad_accum else None
+
         if ctx.use_bf16_gemm:
+            if split_forward_sum:
+                return _split_sum_bf16_gemm(input_TD, weight_OD)
             return torch.mm(input_TD, weight_OD.T, out_dtype=torch.float32)
+
         # Slow fallback: upcast the input and weight to fp32.
         return torch.mm(input_TD.float(), weight_OD.float().T)
 
@@ -202,7 +218,7 @@ class _HiMidLoLinearFunction(torch.autograd.Function):
                 grad_weight = hi.T @ x + mid.T @ x                   one small GEMM per piece
         """
         input_TD, weight_OD = ctx.saved_tensors
-        needs_grad_input, needs_grad_weight, _, _ = ctx.needs_input_grad
+        needs_grad_input, needs_grad_weight = ctx.needs_input_grad[:2]
         # .float() is a no-op unless autocast made the fallback's output bf16.
         grad_output_TO = grad_output_TO.float()
         num_tokens, out_features = grad_output_TO.shape
@@ -243,7 +259,61 @@ class _HiMidLoLinearFunction(torch.autograd.Function):
         # runs inside a torch.compile region: https://github.com/pytorch/pytorch/pull/197381
         if grad_weight_OD is not None and grad_weight_OD.shape != ctx.weight_shape:
             grad_weight_OD = grad_weight_OD.view(ctx.weight_shape)
-        return grad_input_TD, grad_weight_OD, None, None
+        return grad_input_TD, grad_weight_OD, None, None, None
+
+
+# _split_sum_bf16_gemm gives each GEMM at most this many in_features. Why 1280: its docstring.
+_MAX_GEMM_IN_FEATURES = 1280
+
+
+def _split_sum_bf16_gemm(
+    input_TD: torch.Tensor, weight_OD: torch.Tensor
+) -> torch.Tensor:
+    """``input @ weight.T`` in fp32: one bf16 GEMM per ``_MAX_GEMM_IN_FEATURES`` in_features, each
+    added into the output by addmm, which adds in fp32 like a separate ``+``.
+
+    The tensor core's fp32 running sum comes out too close to 0, more so the longer the sum.
+    Shorter sums lose less:
+
+        in_features 5120, one GEMM:   mm(x, W.T)                                 1 sum of 5120
+        split:                        mm(x[:, :1280], W[:, :1280].T)
+                                      + mm(x[:, 1280:2560], W[:, 1280:2560].T)
+                                      + ...                                       4 sums of 1280
+
+    Qwen3.5-27B LM head, 16384 tokens in 8 chunks of 2048, relative error vs fp64, GB300. One
+    GEMM's logits are about 5.4e-6 of their size too close to 0, and the error leans the same way
+    in every chunk, so grad_weight (after the 2-piece backward) adds it up:
+
+                                  logits    grad_weight    forward, one chunk
+        1 GEMM over 5120          5.9e-6    7.4e-5         2.96 ms
+        2 GEMMs over 2560         3.1e-6    3.1e-5         2.99 ms
+        4 GEMMs over 1280         1.4e-6    1.5e-5         3.46 ms
+        8 GEMMs over 640          6.4e-7    1.1e-5         6.20 ms
+        fp32 forward (IEEE)       8.4e-7    1.1e-5
+
+    Each GEMM after the first reads and writes the whole fp32 output, so narrow slices make the
+    forward memory-bound: 1280 costs +17% here, 640 doubles the time.
+    """
+    input_slices = input_TD.split(_MAX_GEMM_IN_FEATURES, dim=-1)
+    weight_slices = weight_OD.split(_MAX_GEMM_IN_FEATURES, dim=-1)
+    output_TO = torch.mm(input_slices[0], weight_slices[0].T, out_dtype=torch.float32)
+
+    # TODO: one GEMM that adds each partial sum into fp32 registers, as DeepSeek-V3's FP8 GEMM
+    # promotes its partial sums, would skip these extra passes over the fp32 output (+17%
+    # forward on Qwen3.5-27B's LM head). Needs a custom kernel.
+
+    # TODO: under torch.compile, addmm(out=) writes a new fp32 output instead of adding in place:
+    # +1.9 GiB per 2048-token chunk of Qwen3.5-27B's head. Inductor can't reuse the buffer yet.
+    for input_slice, weight_slice in zip(input_slices[1:], weight_slices[1:]):
+        torch.addmm(
+            output_TO,
+            input_slice,
+            weight_slice.T,
+            out_dtype=torch.float32,
+            out=output_TO,
+        )
+
+    return output_TO
 
 
 def _fp32_backward(
@@ -297,11 +367,9 @@ def _wide_backward(
         # TODO: sum out_features in 8192-wide chunks with addmm(out=). Even fp32 accumulation
         # rounds at every add, and over a 152k vocab the errors grow: chunking cuts grad_input
         # error 2.1e-4 -> 1.2e-5 (bf16 values equal to the exact gradient's: 96.2% -> 99.6%) for
-        # +3% backward time (GB300). Inductor can't lower addmm(out_dtype=) yet
-        # (https://github.com/pytorch/pytorch/pull/190936), so wrap it in a custom op.
-        # Better still: a fused kernel that splits grad_output in registers and adds each
-        # partial sum in fp32 outside the tensor core, as vLLM does for a router:
-        # https://github.com/vllm-project/vllm/pull/55899.
+        # +3% backward time (GB300). Better still: a fused kernel that splits grad_output in
+        # registers and adds each partial sum in fp32 outside the tensor core, as vLLM does for
+        # a router: https://github.com/vllm-project/vllm/pull/55899.
         grad_input_PTD = torch.mm(stacked_PTO, weight_OD, out_dtype=torch.float32)
         grad_input_PTD = grad_input_PTD.unflatten(0, (num_pieces, num_tokens))
         grad_input_TD = grad_input_PTD.sum(dim=0).to(input_TD.dtype)
@@ -323,7 +391,8 @@ def _wide_backward(
             # temporary (2.3 GiB per Qwen3-8B chunk).
             # TODO: eager only. graph_trainer's compiled pass
             # (https://github.com/pytorch/torchtitan/pull/4768) only adds a bf16 GEMM into a
-            # bf16 .grad. fp32 into fp32 would also need Inductor to compile addmm(out_dtype=).
+            # bf16 .grad. fp32 into fp32 would also need Inductor to run addmm(out_dtype=) in
+            # place: compiled, it writes a new output.
             grad_OD = grad.view(-1, grad.shape[-1])
             torch.addmm(
                 grad_OD,

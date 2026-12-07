@@ -34,13 +34,17 @@ class LMHeadFP32OutputTransform(ModelConfigTransform):
     notice. It matters most for small out_features, e.g. a router, not an LM head: the GEMM's
     own rounding grows with out_features and hides the gain."""
 
+    split_forward_sum: bool = True
+    """See ``HiMidLoLinear.Config.split_forward_sum``. True by default: grad_weight sums over
+    every token, so a forward error that leans the same way in each one adds up."""
+
     def transform(self, model):
         found = False
         for fqn, linear_config, parent, attr in model.traverse(Linear.Config):
             if fqn.rsplit(".", 1)[-1] != self._TARGET:
                 continue
             found = True
-            # Already converted, e.g. by a recipe: keep its backward_mode.
+            # Already converted, e.g. by a recipe: keep its settings.
             if isinstance(linear_config, HiMidLoLinear.Config):
                 continue
             if type(linear_config) is not Linear.Config:
@@ -55,6 +59,7 @@ class LMHeadFP32OutputTransform(ModelConfigTransform):
                 f.name: getattr(linear_config, f.name) for f in fields(linear_config)
             }
             kwargs["backward_mode"] = self.backward_mode
+            kwargs["split_forward_sum"] = self.split_forward_sum
             new_config = HiMidLoLinear.Config(**kwargs)
             if isinstance(parent, list):
                 parent[attr] = new_config

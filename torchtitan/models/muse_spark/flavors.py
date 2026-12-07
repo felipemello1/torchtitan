@@ -941,6 +941,7 @@ def _muse_spark_config(
             in_features=dim,
             out_features=vocab_size,
             bias=False,
+            split_forward_sum=True,
             output_multiplier=output_multiplier,
             output_soft_cap_temp=output_soft_cap_temp,
             param_init=_output_linear_init(dim),
