@@ -28,27 +28,34 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUD
 
 @pytest.mark.parametrize("backward_mode", ["hi_mid", "hi_mid_lo"])
 @pytest.mark.parametrize(
-    ("input_dtype", "weight_dtype"),
+    ("input_dtype", "weight_dtype", "split_forward_sum"),
     [
-        (torch.bfloat16, torch.bfloat16),
-        (torch.float32, torch.float32),
-        (torch.float32, torch.bfloat16),
-        (torch.bfloat16, torch.float32),
+        (torch.bfloat16, torch.bfloat16, False),
+        # Only bf16 x bf16 runs the bf16 GEMMs, so only it can split: 1280 + 1280 + 440.
+        (torch.bfloat16, torch.bfloat16, True),
+        (torch.float32, torch.float32, False),
+        (torch.float32, torch.bfloat16, False),
+        (torch.bfloat16, torch.float32, False),
     ],
 )
-def test_hi_mid_lo_linear_compiles(input_dtype, weight_dtype, backward_mode):
+def test_hi_mid_lo_linear_compiles(
+    input_dtype, weight_dtype, split_forward_sum, backward_mode
+):
+    # Each case compiles HiMidLoLinear.forward again: stay under the recompile limit.
+    torch._dynamo.reset()
     layer = HiMidLoLinear.Config(
-        in_features=128,
+        in_features=3000,
         out_features=16,
         bias=True,
         backward_mode=backward_mode,
+        split_forward_sum=split_forward_sum,
         # torch.compile cannot trace adding into weight.grad in place.
         inplace_wgrad_accum=False,
     ).build()
     layer = layer.to(device="cuda", dtype=weight_dtype)
     compiled = torch.compile(layer, fullgraph=True)
     input_TD = torch.randn(
-        32, 128, device="cuda", dtype=input_dtype, requires_grad=True
+        32, 3000, device="cuda", dtype=input_dtype, requires_grad=True
     )
 
     output_TO = compiled(input_TD)
@@ -61,17 +68,25 @@ def test_hi_mid_lo_linear_compiles(input_dtype, weight_dtype, backward_mode):
     assert layer.weight.grad.dtype is weight_dtype
 
 
-def _lm_head(in_features: int = 256, out_features: int = 1024) -> HiMidLoLinear:
+def _lm_head(
+    in_features: int = 256, out_features: int = 1024, split_forward_sum: bool = False
+) -> HiMidLoLinear:
     lm_head = HiMidLoLinear.Config(
-        in_features=in_features, out_features=out_features
+        in_features=in_features,
+        out_features=out_features,
+        split_forward_sum=split_forward_sum,
     ).build()
     torch.nn.init.normal_(lm_head.weight, std=0.02)
     return lm_head.to(device="cuda", dtype=torch.bfloat16)
 
 
-def test_forward_matches_fp64_reference():
-    lm_head = _lm_head()
-    x = torch.randn(3, 5, 256, device="cuda", dtype=torch.bfloat16)
+# Split over 3000 in_features: GEMMs over 1280, 1280 and 440 of them, added in fp32.
+@pytest.mark.parametrize(
+    ("in_features", "split_forward_sum"), [(256, False), (3000, True)]
+)
+def test_forward_matches_fp64_reference(in_features, split_forward_sum):
+    lm_head = _lm_head(in_features=in_features, split_forward_sum=split_forward_sum)
+    x = torch.randn(3, 5, in_features, device="cuda", dtype=torch.bfloat16)
     reference = F.linear(x.double(), lm_head.weight.double())
 
     out = lm_head(x)
@@ -83,6 +98,29 @@ def test_forward_matches_fp64_reference():
 
 def _relative_error(actual, exact):
     return ((actual.double() - exact).norm() / exact.norm()).item()
+
+
+@pytest.mark.parametrize("compile", [False, True])
+def test_split_forward_keeps_small_products_after_a_large_one(compile):
+    """Each output is 1 * 1, then 3840 products of 2^-30 past the first 1280 in_features. Added
+    one by one to a running sum near 1, each 2^-30 is below half its last bit: a single GEMM
+    drops them. Split, the GEMMs over the later in_features sum them exactly (1280 * 2^-30 =
+    10 * 2^-23 each), and the fp32 adds keep them, so the output is exact."""
+    # Earlier tests compiled HiMidLoLinear.forward up to the recompile limit.
+    torch._dynamo.reset()
+    lm_head = _lm_head(in_features=5120, out_features=4096, split_forward_sum=True)
+    pattern = torch.zeros(5120, device="cuda")
+    pattern[0] = 1
+    pattern[1280:] = 2**-15
+    with torch.no_grad():
+        lm_head.weight.copy_(pattern.expand_as(lm_head.weight))
+    x = pattern.expand(1024, -1).contiguous().bfloat16()
+
+    forward = torch.compile(lm_head, fullgraph=True) if compile else lm_head
+    with torch.no_grad():
+        out = forward(x)
+
+    assert torch.equal(out, torch.full_like(out, 1 + 3840 * 2**-30))
 
 
 def _backward_errors_vs_bf16_floor(function, num_tokens, in_features, out_features):
@@ -123,7 +161,7 @@ def test_backward_error_stays_at_bf16_rounding_floor(
 ):
     ratios = _backward_errors_vs_bf16_floor(
         lambda input, weight: hi_mid_lo_linear._HiMidLoLinearFunction.apply(
-            input, weight, num_pieces, False
+            input, weight, num_pieces, False, False
         ),
         num_tokens,
         in_features,
@@ -138,7 +176,9 @@ def test_compiled_backward_keeps_mid():
     # Compile a wrapper: compiling any ``Function.apply`` directly breaks later compiles of other
     # autograd Functions in the same process (test_qwen3_5_deltanet fails after it).
     def linear(input, weight):
-        return hi_mid_lo_linear._HiMidLoLinearFunction.apply(input, weight, 2, False)
+        return hi_mid_lo_linear._HiMidLoLinearFunction.apply(
+            input, weight, 2, False, False
+        )
 
     # fullgraph=True: the LM-head backward must trace without a break.
     ratios = _backward_errors_vs_bf16_floor(
@@ -165,7 +205,7 @@ def test_third_piece_keeps_what_two_pieces_drop(num_pieces, num_tokens, compile)
 
     def linear(input, weight):
         return hi_mid_lo_linear._HiMidLoLinearFunction.apply(
-            input, weight, num_pieces, False
+            input, weight, num_pieces, False, False
         )
 
     (torch.compile(linear) if compile else linear)(x, weight).backward(grad_output)
@@ -228,7 +268,7 @@ def test_backward_compiles_the_split_once_per_pieces_layout_and_alignment():
                 requires_grad=True,
             )
             output = hi_mid_lo_linear._HiMidLoLinearFunction.apply(
-                x, weight, num_pieces, False
+                x, weight, num_pieces, False, False
             )
             torch.autograd.grad(output, (x, weight), torch.randn_like(output))
 
@@ -236,7 +276,7 @@ def test_backward_compiles_the_split_once_per_pieces_layout_and_alignment():
 
 
 def _forward_backward(x, weight, grad_output):
-    output = hi_mid_lo_linear._HiMidLoLinearFunction.apply(x, weight, 2, False)
+    output = hi_mid_lo_linear._HiMidLoLinearFunction.apply(x, weight, 2, False, False)
     return torch.autograd.grad(output, (x, weight), grad_output)
 
 
@@ -279,7 +319,7 @@ def test_weight_grad_stays_fp32_when_grad_dtype_is_fp32(
     grad_output = torch.randn(num_tokens, out_features, device="cuda")
 
     hi_mid_lo_linear._HiMidLoLinearFunction.apply(
-        x, weight, num_pieces, False
+        x, weight, num_pieces, False, False
     ).backward(grad_output)
 
     exact = grad_output.double().T @ x.double()
@@ -294,7 +334,9 @@ def test_backward_handles_zero_tokens():
         16, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True
     )
 
-    hi_mid_lo_linear._HiMidLoLinearFunction.apply(x, weight, 3, False).sum().backward()
+    hi_mid_lo_linear._HiMidLoLinearFunction.apply(
+        x, weight, 3, False, False
+    ).sum().backward()
 
     assert x.grad.shape == x.shape
     assert torch.equal(weight.grad, torch.zeros_like(weight.grad))
