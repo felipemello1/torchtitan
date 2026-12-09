@@ -36,7 +36,11 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.package-data]
-torchtitan = ["py.typed"]
+torchtitan = [
+    "py.typed",
+    "rl/examples/verifiers/r2e_gym/prompts/*.j2",
+    "rl/examples/verifiers/r2e_gym/prompts/*.json",
+]
 torchtitan_recipes = ["py.typed"]
 
 [tool.setuptools.packages.find]
