@@ -22,9 +22,14 @@ from renderers import PlaceholderRange
 from torchtitan.config import Configurable
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import Rollout, RolloutGroup
-from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
+from torchtitan.rl.rollout.types import PromptImage, RolloutStatus, RolloutTurnID
 
 logger = logging.getLogger(__name__)
+
+_OVERLONG_STATUSES = (
+    RolloutStatus.TRUNCATED_LENGTH,
+    RolloutStatus.TRUNCATED_PROMPT_TOO_LONG,
+)
 
 
 @dataclass(kw_only=True, slots=True)
@@ -201,6 +206,11 @@ class TrainingSampleBuilder(Configurable):
         drop_zero_std_reward_groups: bool = True
         """Drop zero-reward-variance groups;"""
 
+        drop_overlong_rollouts: bool = False
+        """Drop rollouts that ran out of tokens (`TRUNCATED_LENGTH`, `TRUNCATED_PROMPT_TOO_LONG`)
+        from training. Their rewards still count in the group's advantages and zero-std check.
+        `TRUNCATED_MAX_TURNS` still trains."""
+
     def __init__(self, config: Config) -> None:
         self.config = config
 
@@ -251,6 +261,25 @@ class TrainingSampleBuilder(Configurable):
             return TrainingSampleGroup(
                 group_id=rollout_group.group_id, training_samples=[], metrics=metrics
             )
+
+        # ======== Drop overlong rollouts ========
+        if self.config.drop_overlong_rollouts:
+            kept_rollouts = [
+                rollout
+                for rollout in rollouts_to_train
+                if rollout.status not in _OVERLONG_STATUSES
+            ]
+            num_overlong = len(rollouts_to_train) - len(kept_rollouts)
+
+            if num_overlong:
+                metrics.append(
+                    m.Metric(
+                        "training_sample_builder/num_rollouts_dropped/overlong",
+                        m.Sum(float(num_overlong)),
+                    )
+                )
+
+            rollouts_to_train = kept_rollouts
 
         # ======== Build the training samples ========
         # One rollout may branch into multiple trainable training_samples.
