@@ -1,0 +1,586 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""CPU unit tests for the MLPerf v6.1 R2E-Gym + OpenHands Verifiers integration."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+pytest.importorskip("verifiers")
+
+import verifiers.v1 as vf
+from aiohttp import web
+
+from torchtitan.rl.examples.verifiers.r2e_gym.harness import (
+    _local_endpoint,
+    _ToolExecutor,
+    build_openhands_tools,
+    OpenHandsCodeActHarness,
+    OpenHandsCodeActHarnessConfig,
+    render_openhands_system_prompt,
+    render_openhands_user_prompt,
+)
+from torchtitan.rl.examples.verifiers.r2e_gym.taskset import (
+    _ARCHIVE_BEGIN,
+    _ARCHIVE_END,
+    grade_r2e_test_output,
+    parse_log_pytest,
+    R2EGymTask,
+    R2EGymTaskData,
+    R2EGymTaskset,
+    R2EGymTasksetConfig,
+)
+from verifiers.v1.clients import ModelContext
+from verifiers.v1.configs.client import EvalClientConfig
+from verifiers.v1.errors import SandboxError
+from verifiers.v1.runtimes import ProgramResult
+from verifiers.v1.runtimes.egress import EgressProxy
+
+
+class _FakeRuntime:
+    """Minimal async Runtime stand-in backed by an in-memory file dict."""
+
+    def __init__(self, files: dict[str, bytes] | None = None) -> None:
+        self.files: dict[str, bytes] = dict(files or {})
+        self.commands: list[list[str]] = []
+        self.cwd = "/testbed"
+        self.backend: Any = None
+
+    async def read(self, path: str, max_bytes: int | None = None) -> bytes:
+        data = self.files[path]
+        if max_bytes is not None and len(data) > max_bytes:
+            raise SandboxError(f"read {path!r}: over the {max_bytes} byte limit")
+        return data
+
+    async def write(self, path: str, data: bytes) -> None:
+        self.files[path] = data
+
+    async def run(self, command: list[str], env: dict[str, str]) -> ProgramResult:
+        del env
+        self.commands.append(command)
+        if command[:2] == ["sh", "-c"] and len(command) >= 5:
+            target = command[4]
+            if "if [ -d" in command[2]:
+                if target in self.files:
+                    return ProgramResult(exit_code=0, stdout="file\n", stderr="")
+                is_dir = target == "/testbed" or any(
+                    file_path.startswith(target.rstrip("/") + "/")
+                    for file_path in self.files
+                )
+                return ProgramResult(
+                    exit_code=0,
+                    stdout="dir\n" if is_dir else "missing\n",
+                    stderr="",
+                )
+            if "find " in command[2]:
+                listing = "\n".join(sorted(self.files)) + "\n"
+                return ProgramResult(exit_code=0, stdout=listing, stderr="")
+
+        if command and command[0] == "timeout":
+            script = command[-1]
+            if "cd /testbed/sub" in script:
+                self.cwd = "/testbed/sub"
+            marker_line = [line for line in script.splitlines() if "__OH_CWD_" in line][
+                0
+            ]
+            marker = marker_line.split('printf "\\n', 1)[1].split("%s", 1)[0]
+            return ProgramResult(
+                exit_code=0,
+                stdout=f"ok\n{marker}{self.cwd}{marker}\n",
+                stderr="",
+            )
+        return ProgramResult(exit_code=0, stdout="", stderr="")
+
+
+def test_prompts_and_tools_match_mlperf_contract() -> None:
+    system_prompt = render_openhands_system_prompt()
+    assert "OpenHands agent" in system_prompt
+    assert "SECURITY_RISK_ASSESSMENT" in system_prompt
+
+    user_prompt = render_openhands_user_prompt(
+        "Fix off-by-one bug in foo.py",
+        workspace_path="/testbed",
+        base_commit="abc123",
+    )
+    assert "Fix off-by-one bug in foo.py" in user_prompt
+    assert "/testbed" in user_prompt
+
+    tools = build_openhands_tools(command_timeout=60, workspace_path="/testbed")
+    assert [tool["function"]["name"] for tool in tools] == [
+        "execute_bash",
+        "think",
+        "finish",
+        "task_tracker",
+        "str_replace_editor",
+    ]
+    assert "60 seconds" in (
+        tools[0]["function"]["parameters"]["properties"]["timeout"]["description"]
+    )
+    assert "/testbed" in (
+        tools[4]["function"]["parameters"]["properties"]["path"]["description"]
+    )
+
+
+def test_parse_log_pytest_and_grade_with_ansi_colors() -> None:
+    log = (
+        "=========================== short test summary info ============================\n"
+        "\x1b[32mPASSED\x1b[0m r2e_tests/test_a.py::test_one\n"
+        "FAILED r2e_tests/test_b.py::test_two - AssertionError: boom\n"
+    )
+    parsed = parse_log_pytest(log)
+    assert parsed == {"test_one": "PASSED", "test_two": "FAILED"}
+
+    expected = json.dumps({"\x1b[32mtest_one\x1b[0m": "PASSED", "test_two": "PASSED"})
+    assert grade_r2e_test_output(log, expected) == 0.0
+
+    passing_log = log.replace("FAILED", "PASSED")
+    assert grade_r2e_test_output(passing_log, expected) == 1.0
+
+
+def test_taskset_loads_mlperf_jsonl(tmp_path: Path) -> None:
+    jsonl = tmp_path / "r2e_sample.jsonl"
+    rows = []
+    for index in range(3):
+        inst = {
+            "instance_id": f"repo_task_{index}",
+            "repo": "numpy",
+            "repo_name": "numpy/numpy",
+            "base_commit": f"deadbeef{index}",
+            "docker_image": f"namanjain12/repo_final:tag_{index}",
+            "problem_statement": f"Fix issue #{index}",
+            "expected_output_json": json.dumps({"test_1": "PASSED"}),
+            "unused_large_blob": "x" * 1000,
+        }
+        rows.append(
+            {
+                "responses_create_params": {
+                    "metadata": {"instance_dict": json.dumps(inst)}
+                }
+            }
+        )
+    jsonl.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+
+    taskset = R2EGymTaskset(R2EGymTasksetConfig(jsonl_path=str(jsonl)))
+    tasks = list(taskset.load())
+    assert len(tasks) == 3
+    assert tasks[1].key == "repo_task_1"
+    assert tasks[1].data.image == "namanjain12/repo_final:tag_1"
+    assert "Fix issue #1" in (tasks[1].data.prompt or "")
+
+
+def test_task_setup_hides_and_resolved_grades_and_fails_on_missing_tests() -> None:
+    task = R2EGymTask(
+        data=R2EGymTaskData(
+            id="task_1",
+            name="task_1",
+            instance_id="task_1",
+            repo="numpy",
+            repo_name="numpy/numpy",
+            expected_output_json=json.dumps({"test_1": "PASSED"}),
+            image="test:latest",
+            workdir="/testbed",
+            prompt="Fix it",
+        )
+    )
+
+    class _GradingRuntime(_FakeRuntime):
+        def __init__(self, hide_exit: int = 0) -> None:
+            super().__init__()
+            self.hide_exit = hide_exit
+
+        async def run(self, command: list[str], env: dict[str, str]) -> ProgramResult:
+            script = command[2] if len(command) >= 3 else ""
+            if _ARCHIVE_BEGIN in script:
+                if self.hide_exit != 0:
+                    return ProgramResult(
+                        exit_code=self.hide_exit,
+                        stdout="",
+                        stderr="R2E_ERROR: missing run_tests.sh",
+                    )
+                payload = base64.b64encode(b"fake-tarball").decode("ascii")
+                return ProgramResult(
+                    exit_code=0,
+                    stdout=f"{_ARCHIVE_BEGIN}\n{payload}\n{_ARCHIVE_END}\n",
+                    stderr="",
+                )
+            if "/root/run_tests.sh" in script:
+                assert any(path.startswith("/tmp/.r2e_tests_") for path in self.files)
+                return ProgramResult(
+                    exit_code=0,
+                    stdout=(
+                        "=== short test summary info ===\n"
+                        "PASSED r2e_tests/test_x.py::test_1\n"
+                    ),
+                    stderr="",
+                )
+            return await super().run(command, env)
+
+    class _FakeTrace:
+        def __init__(self, trace_id: str) -> None:
+            self.id = trace_id
+            self.metrics: dict[str, float] = {}
+
+        def record_metric(self, key: str, value: float) -> None:
+            self.metrics[key] = value
+
+    async def _exercise() -> None:
+        trace = _FakeTrace("trace-1")
+        runtime = _GradingRuntime()
+        await task.setup(trace, runtime)
+        assert "trace-1" in task._hidden_tests_by_trace
+        score = await task.resolved(runtime, trace)
+        assert score == 1.0
+        assert "trace-1" not in task._hidden_tests_by_trace
+
+        broken_trace = _FakeTrace("trace-broken")
+        with pytest.raises(RuntimeError, match="failed to hide R2E-Gym tests"):
+            await task.setup(broken_trace, _GradingRuntime(hide_exit=2))
+
+        with pytest.raises(RuntimeError, match="missing hidden tests archive"):
+            await task.resolved(runtime, broken_trace)
+
+    asyncio.run(_exercise())
+
+
+def test_tool_executor_editor_and_bash_edge_cases() -> None:
+    runtime = _FakeRuntime(
+        {
+            "/testbed/a.py": b"def f(x):\n    return x + 1\n",
+            "/testbed/huge.bin": b"a" * (11 * 1024 * 1024),
+        }
+    )
+    executor = _ToolExecutor(runtime=runtime, workspace="/testbed", cwd="/testbed")
+
+    async def _exercise() -> None:
+        # str_replace rejects empty old_str instead of raising IndexError.
+        empty_err = await executor.run_editor(
+            {
+                "command": "str_replace",
+                "path": "/testbed/a.py",
+                "old_str": "",
+                "new_str": "x",
+            }
+        )
+        assert empty_err.startswith("ERROR:")
+
+        # create does not push onto undo history; undo_edit reports no history.
+        created = await executor.run_editor(
+            {
+                "command": "create",
+                "path": "/testbed/new.py",
+                "file_text": "line1\n",
+            }
+        )
+        assert "created successfully" in created
+        no_undo = await executor.run_editor(
+            {"command": "undo_edit", "path": "/testbed/new.py"}
+        )
+        assert no_undo.startswith("ERROR: No edit history")
+
+        # insert rejects bool insert_line and preserves blank lines.
+        bool_err = await executor.run_editor(
+            {
+                "command": "insert",
+                "path": "/testbed/new.py",
+                "insert_line": True,
+                "new_str": "bad",
+            }
+        )
+        assert bool_err.startswith("ERROR:")
+
+        inserted = await executor.run_editor(
+            {
+                "command": "insert",
+                "path": "/testbed/new.py",
+                "insert_line": 1,
+                "new_str": "a\n\nb",
+            }
+        )
+        assert "has been edited" in inserted
+        assert runtime.files["/testbed/new.py"] == b"line1\na\n\nb\n"
+
+        # Undo restores pre-insert content cleanly.
+        undone = await executor.run_editor(
+            {"command": "undo_edit", "path": "/testbed/new.py"}
+        )
+        assert "undone successfully" in undone
+        assert runtime.files["/testbed/new.py"] == b"line1\n"
+
+        # Files exceeding 10 MiB return a tool error instead of raising SandboxError.
+        huge_err = await executor.run_editor(
+            {"command": "view", "path": "/testbed/huge.bin"}
+        )
+        assert huge_err.startswith("ERROR: read ")
+
+        # execute_bash rejects is_input="true", tolerates non-finite timeout,
+        # and falls back to workspace if cwd was deleted.
+        interactive = await executor.run_bash({"command": "C-c", "is_input": "true"})
+        assert "No interactive process" in interactive
+
+        non_finite = await executor.run_bash(
+            {"command": "echo hi", "timeout": float("inf")}
+        )
+        assert "exit code 0" in non_finite
+        assert "2>/dev/null || cd /testbed" in runtime.commands[-1][-1]
+
+    asyncio.run(_exercise())
+
+
+def test_local_endpoint_rewrites_real_egress_proxy_and_host_aliases() -> None:
+    proxy = EgressProxy(policy=None)
+    runtime = _FakeRuntime()
+    runtime.backend = SimpleNamespace(_proxy=proxy)
+
+    # Real Verifiers EgressProxy stores _Callback objects in _callbacks.
+    linux_url = proxy.callback_url("http://127.0.0.1:45678/v1", "172.17.0.1")
+    assert _local_endpoint(linux_url, runtime) == "http://127.0.0.1:45678/v1"
+
+    macos_url = proxy.callback_url("http://127.0.0.1:45679/v1", "vf.host.internal")
+    assert _local_endpoint(macos_url, runtime) == "http://127.0.0.1:45679/v1"
+
+    assert (
+        _local_endpoint("http://host.docker.internal:8123/v1", runtime)
+        == "http://127.0.0.1:8123/v1"
+    )
+
+
+def test_openhands_harness_runs_all_five_tools_in_process() -> None:
+    async def _scenario() -> None:
+        turns_seen: list[list[dict[str, Any]]] = []
+        scripted_responses: list[dict[str, Any]] = [
+            # Turn 1: plain text -> harness injects OpenHands continuation prompt.
+            {"role": "assistant", "content": "Let me inspect the repo."},
+            # Turn 2: think + task_tracker + str_replace_editor + execute_bash.
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": "think",
+                            "arguments": json.dumps({"thought": "plan fix"}),
+                        },
+                    },
+                    {
+                        "id": "c2",
+                        "type": "function",
+                        "function": {
+                            "name": "task_tracker",
+                            "arguments": json.dumps(
+                                {
+                                    "command": "plan",
+                                    "task_list": [
+                                        {
+                                            "id": "1",
+                                            "title": "fix",
+                                            "status": "in_progress",
+                                        }
+                                    ],
+                                }
+                            ),
+                        },
+                    },
+                    {
+                        "id": "c3",
+                        "type": "function",
+                        "function": {
+                            "name": "str_replace_editor",
+                            "arguments": json.dumps(
+                                {
+                                    "command": "str_replace",
+                                    "path": "/testbed/foo.py",
+                                    "old_str": "x = 1",
+                                    "new_str": "x = 2",
+                                    "security_risk": "MEDIUM",
+                                }
+                            ),
+                        },
+                    },
+                    {
+                        "id": "c4",
+                        "type": "function",
+                        "function": {
+                            "name": "execute_bash",
+                            "arguments": json.dumps(
+                                {
+                                    "command": "cd /testbed/sub && echo hi",
+                                    "security_risk": "LOW",
+                                }
+                            ),
+                        },
+                    },
+                ],
+            },
+            # Turn 3: undo_edit + finish.
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "c5",
+                        "type": "function",
+                        "function": {
+                            "name": "str_replace_editor",
+                            "arguments": json.dumps(
+                                {
+                                    "command": "undo_edit",
+                                    "path": "/testbed/foo.py",
+                                    "security_risk": "LOW",
+                                }
+                            ),
+                        },
+                    },
+                    {
+                        "id": "c6",
+                        "type": "function",
+                        "function": {
+                            "name": "finish",
+                            "arguments": json.dumps({"message": "done"}),
+                        },
+                    },
+                ],
+            },
+        ]
+
+        async def _handle_chat(request: web.Request) -> web.Response:
+            body = await request.json()
+            turns_seen.append(body["messages"])
+            turn_index = len(turns_seen) - 1
+            msg = scripted_responses[turn_index]
+            return web.json_response(
+                {
+                    "id": f"cmpl-{turn_index}",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": body["model"],
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": msg,
+                            "finish_reason": (
+                                "tool_calls" if "tool_calls" in msg else "stop"
+                            ),
+                        }
+                    ],
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", _handle_chat)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+
+        try:
+            runtime = _FakeRuntime({"/testbed/foo.py": b"x = 1\n"})
+            harness = OpenHandsCodeActHarness(
+                OpenHandsCodeActHarnessConfig(id="openhands", command_timeout=60)
+            )
+            data = R2EGymTaskData(
+                instance_id="demo",
+                repo="numpy/numpy",
+                repo_name="numpy",
+                expected_output_json="{}",
+                workdir="/testbed",
+                system_prompt="SYS",
+                prompt="USR",
+            )
+            ctx = ModelContext(client=EvalClientConfig(), model="test-model")
+            trace = SimpleNamespace(stop_condition=None)
+            result = await harness.launch(
+                ctx,
+                trace,
+                runtime,
+                f"http://127.0.0.1:{port}/v1",
+                "secret",
+                {},
+                data,
+            )
+            assert result.exit_code == 0
+            assert len(turns_seen) == 3
+            assert "finish tool" in turns_seen[1][-1]["content"]
+            tool_msgs = [msg for msg in turns_seen[2] if msg["role"] == "tool"]
+            assert [msg["tool_call_id"] for msg in tool_msgs] == [
+                "c1",
+                "c2",
+                "c3",
+                "c4",
+            ]
+            assert tool_msgs[0]["content"] == "Your thought has been logged."
+            assert "Task list updated" in tool_msgs[1]["content"]
+            assert "has been edited" in tool_msgs[2]["content"]
+            assert (
+                "[Current working directory: /testbed/sub]" in tool_msgs[3]["content"]
+            )
+            assert runtime.files["/testbed/foo.py"] == b"x = 1\n"
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_scenario())
+
+
+def test_harness_stops_immediately_on_finish_reason_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[dict[str, Any]]] = []
+
+    class _FakeMessage:
+        def __init__(self) -> None:
+            self.tool_calls = None
+
+        def model_dump(self, exclude_none: bool = True) -> dict[str, Any]:
+            del exclude_none
+            return {"role": "assistant", "content": "partial..."}
+
+    class _FakeCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            calls.append(list(kwargs["messages"]))
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(finish_reason="length", message=_FakeMessage())
+                ]
+            )
+
+    class _FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+            self.chat = SimpleNamespace(completions=_FakeCompletions())
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "torchtitan.rl.examples.verifiers.r2e_gym.harness.AsyncOpenAI",
+        _FakeClient,
+    )
+    harness = OpenHandsCodeActHarness(OpenHandsCodeActHarnessConfig(id="test"))
+    trace = SimpleNamespace(stop_condition=None)
+    data = vf.TaskData(id="t1", name="t1", prompt="Fix bug", workdir="/testbed")
+    result = asyncio.run(
+        harness.launch(
+            ctx=ModelContext(model="m", client=None),
+            trace=trace,
+            runtime=_FakeRuntime(),
+            endpoint="http://127.0.0.1:8000/v1",
+            secret="k",
+            mcp_urls={},
+            data=data,
+        )
+    )
+    assert result.exit_code == 0
+    assert len(calls) == 1
