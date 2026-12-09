@@ -1312,7 +1312,9 @@ def test_validate_rolls_out_each_prompt_n_times(
     controller.config = SimpleNamespace(
         async_loop=SimpleNamespace(
             validation=ValidationConfig(
-                steps=2, num_samples_per_prompt=num_samples_per_prompt
+                steps=2,
+                top_p=0.95,
+                num_samples_per_prompt=num_samples_per_prompt,
             )
         )
     )
@@ -1340,7 +1342,7 @@ def test_validate_rolls_out_each_prompt_n_times(
     calls = run_group_rollouts.call_args_list
     assert [call.kwargs["group_size"] for call in calls] == [num_samples_per_prompt] * 2
     expected_sampling = RequestSampling(
-        temperature=1.0, stop_token_ids=[1], num_topk_logprobs=0, seed=7
+        temperature=1.0, top_p=0.95, stop_token_ids=[1], num_topk_logprobs=0, seed=7
     )
     assert [call.kwargs["sampling"] for call in calls] == [expected_sampling] * 2
     aggregated = m.MetricsProcessor._aggregate_metrics(metrics)
@@ -1352,6 +1354,12 @@ def test_validate_rolls_out_each_prompt_n_times(
 def test_validation_config_rejects_bad_sampling() -> None:
     with pytest.raises(ValueError, match="temperature"):
         ValidationConfig(temperature=-1.0)
+    with pytest.raises(ValueError, match="top_p"):
+        ValidationConfig(top_p=0.0)
+    with pytest.raises(ValueError, match="freq_start_step"):
+        ValidationConfig(freq_start_step=-1)
+    with pytest.raises(ValueError, match="requires freq"):
+        ValidationConfig(freq_start_step=18)
     with pytest.raises(ValueError, match="num_samples_per_prompt"):
         ValidationConfig(num_samples_per_prompt=0)
     with pytest.raises(ValueError, match="greedy"):
@@ -1396,3 +1404,18 @@ def test_release_session_fn_logs_a_failed_release(caplog, monkeypatch) -> None:
 
     assert "releasing routing session group=1/rollout=0 failed" in caplog.text
     assert trace_events == ["release_session_failed"]
+
+
+def test_should_validate_respects_freq_start_step() -> None:
+    controller = object.__new__(Controller)
+    controller.config = SimpleNamespace(
+        async_loop=SimpleNamespace(
+            validation=ValidationConfig(
+                freq=1, freq_start_step=18, validate_at_step_0=False, top_p=0.95
+            )
+        )
+    )
+    assert controller._should_validate(0) is False
+    assert controller._should_validate(17) is False
+    assert controller._should_validate(18) is True
+    assert controller._should_validate(19) is True

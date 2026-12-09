@@ -175,14 +175,21 @@ class ValidationConfig:
     temperature: float = 1.0
     """Sampling temperature of validation rollouts."""
 
+    top_p: float | None = None
+    """Nucleus sampling threshold for validation rollouts; None keeps `generator.sampling.top_p`."""
+
     num_samples_per_prompt: int = 1
     """Rollouts per validation prompt. With n > 1, `validation_reward/best_of_{n}` logs the mean
     of each prompt's best reward."""
 
     freq: int | None = None
-    """A validation comes due at each multiple of `freq` after step 0; none starts at the last step. None:
-    no periodic validations. A resumed run's start step follows the same rule: freq=25, resumed at 25 -> due at
-    25, 50, ...; resumed at 13 -> due at 25, 50, ..."""
+    """A validation comes due at each multiple of `freq` from `freq_start_step` on; none starts at
+    the last step. None: no periodic validations. A resumed run's start step follows the same rule:
+    freq=25, resumed at 25 -> due at 25, 50, ...; resumed at 13 -> due at 25, 50, ..."""
+
+    freq_start_step: int = 0
+    """First step at which a `freq` validation can come due (step 0 is controlled by
+    `validate_at_step_0`). Example: `freq=1, freq_start_step=18` -> due at 18, 19, ..."""
 
     validate_at_step_0: bool = True
     """A validation that starts at step 0. Turn it off when you already know that score."""
@@ -202,9 +209,21 @@ class ValidationConfig:
             raise ValueError("validation steps must be -1 or non-negative")
         if self.freq is not None and self.freq < 1:
             raise ValueError(f"validation freq must be None or >= 1, got {self.freq}")
+        if self.freq_start_step < 0:
+            raise ValueError(
+                f"validation freq_start_step must be non-negative, got {self.freq_start_step}"
+            )
+        if self.freq_start_step > 0 and self.freq is None:
+            raise ValueError(
+                f"validation freq_start_step={self.freq_start_step} requires freq to be set"
+            )
         if self.temperature < 0:
             raise ValueError(
                 f"validation temperature must be non-negative, got {self.temperature}"
+            )
+        if self.top_p is not None and not 0.0 < self.top_p <= 1.0:
+            raise ValueError(
+                f"validation top_p must be None or in (0, 1], got {self.top_p}"
             )
         if self.num_samples_per_prompt < 1:
             raise ValueError(
@@ -1102,7 +1121,12 @@ class Controller(Configurable):
         samples = await asyncio.to_thread(self._rollouter.get_validation_samples, steps)
         # Validation rollouts are never trained, so skip the top-k transport.
         sampling = replace(
-            self._sampling, temperature=validation.temperature, num_topk_logprobs=0
+            self._sampling,
+            temperature=validation.temperature,
+            top_p=(
+                self._sampling.top_p if validation.top_p is None else validation.top_p
+            ),
+            num_topk_logprobs=0,
         )
 
         rollout_groups, validation_metrics = await self._collect_validation_rollouts(
@@ -1281,12 +1305,17 @@ class Controller(Configurable):
         await self.generator_router.wait_engine_loop.call_one()
 
     def _should_validate(self, step: int) -> bool:
-        """Whether a validation comes due at `step`: step 0 if `validate_at_step_0`, else each multiple
-        of `freq`. `_maybe_start_validation` still starts none at the last step."""
+        """Whether a validation comes due at `step`: step 0 if `validate_at_step_0`, else each
+        multiple of `freq` from `freq_start_step` on. `_maybe_start_validation` starts none at
+        the last step."""
         validation = self.config.async_loop.validation
         if step == 0:
             return validation.validate_at_step_0
-        return validation.freq is not None and step % validation.freq == 0
+        return (
+            validation.freq is not None
+            and step >= validation.freq_start_step
+            and step % validation.freq == 0
+        )
 
     def _log_ended_validations(self, *, step: int) -> None:
         """Log, at `step`, the validations that ended. A failed one raises here; a cancelled one is never
