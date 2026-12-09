@@ -26,7 +26,13 @@ from torchtitan.components.renderer import from_renderers
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 
 from torchtitan.rl.generator.types import RequestSampling
-from torchtitan.rl.rollout import Prompt, PromptImage, RolloutGroup, RolloutStatus
+from torchtitan.rl.rollout import (
+    Prompt,
+    PromptImage,
+    Rollout,
+    RolloutGroup,
+    RolloutStatus,
+)
 from torchtitan.rl.rollout.advantage import AdvantageEstimator
 from torchtitan.rl.rollout.message_env import MessageEnvInitOutput, MessageEnvStepOutput
 from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker
@@ -440,3 +446,45 @@ def test_rollout_sends_and_records_prompt_images() -> None:
     assert generate_fn.calls[0][0].images == (image,)
     assert rollout.turns[0].prompt_delta_images == (image,)
     assert rollout.turns[0].prompt_delta_image_placeholders == (placeholder,)
+
+
+def test_leave_one_out_advantage_estimator() -> None:
+    def _group(rewards: list[float]) -> RolloutGroup:
+        return RolloutGroup(
+            group_id=0,
+            rollouts=[
+                Rollout(
+                    group_id=0,
+                    rollout_id=index,
+                    turns=[],
+                    status=RolloutStatus.COMPLETED,
+                    reward=reward,
+                )
+                for index, reward in enumerate(rewards)
+            ],
+        )
+
+    raw_estimator = AdvantageEstimator.Config(
+        should_std_normalize=False, use_leave_one_out_baseline=True
+    ).build()
+    assert raw_estimator(_group([1.0, 0.0, 0.0, 0.0])) == pytest.approx(
+        [1.0, -1.0 / 3.0, -1.0 / 3.0, -1.0 / 3.0]
+    )
+    assert raw_estimator(_group([1.0])) == [0.0]
+    assert raw_estimator(_group([1.0, 1.0, 1.0])) == [0.0, 0.0, 0.0]
+
+    norm_estimator = AdvantageEstimator.Config(
+        should_std_normalize=True, use_leave_one_out_baseline=True
+    ).build()
+    binary_advantages = norm_estimator(_group([1.0, 0.0, 0.0, 0.0]))
+    assert binary_advantages[0] == pytest.approx(1.0)
+    expected_zero = (-1.0 / 3.0) / ((1.0 / 3.0) ** 0.5 + 1e-6)
+    assert binary_advantages[1:] == pytest.approx([expected_zero] * 3, rel=1e-6)
+
+    # Equal non-binary siblings (0.1) must not divide by float-rounding noise (~1e-17).
+    float_advantages = norm_estimator(_group([0.1, 0.1, 0.1, 0.3]))
+    assert float_advantages[3] == pytest.approx(0.2)
+    assert norm_estimator(_group([0.0, 0.1, 0.1, 0.1]))[0] == pytest.approx(-0.1)
+
+    # Group of 2 has 1 sibling per rollout (no sample std), so normalization is skipped.
+    assert norm_estimator(_group([1.0, 0.0])) == pytest.approx([1.0, -1.0])
