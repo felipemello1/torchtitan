@@ -637,3 +637,65 @@ def test_topk_rows_follow_loss_tokens_across_turns() -> None:
     np.testing.assert_allclose(
         training_sample.topk_logprobs, [[-0.1, -2.0], [-0.2, -3.0], [-0.3, -1.5]]
     )
+
+
+def test_drop_overlong_rollouts() -> None:
+    def _rollout(
+        rollout_id: int, status: RolloutStatus, reward: float, advantage: float
+    ) -> Rollout:
+        rollout = _scored_rollout(
+            [_turn(prompt_token_ids=[1, 2], completion_token_ids=[3, 4], version=0)],
+            reward=reward,
+            advantage=advantage,
+        )
+        rollout.status = status
+        rollout.rollout_id = rollout_id
+        rollout.turns[0].rollout_id = RolloutTurnID(
+            group_id=0, rollout_id=rollout_id, turn_id=0
+        )
+        return rollout
+
+    group = RolloutGroup(
+        group_id=0,
+        rollouts=[
+            _rollout(0, RolloutStatus.COMPLETED, 1.0, 0.5),
+            _rollout(1, RolloutStatus.TRUNCATED_MAX_TURNS, 0.0, -0.5),
+            _rollout(2, RolloutStatus.TRUNCATED_LENGTH, 0.0, -0.5),
+            _rollout(3, RolloutStatus.TRUNCATED_PROMPT_TOO_LONG, 0.0, -0.5),
+        ],
+    )
+
+    unfiltered = TrainingSampleBuilder.Config(
+        drop_zero_std_reward_groups=False, drop_overlong_rollouts=False
+    ).build()
+    assert len(unfiltered.build_from_group(rollout_group=group).training_samples) == 4
+
+    filtered = TrainingSampleBuilder.Config(
+        drop_zero_std_reward_groups=False, drop_overlong_rollouts=True
+    ).build()
+    result = filtered.build_from_group(rollout_group=group)
+    assert [sample.rollout_id.rollout_id for sample in result.training_samples] == [
+        0,
+        1,
+    ]
+    assert any(
+        metric.key == "training_sample_builder/num_rollouts_dropped/overlong"
+        and metric.value.value == 2.0
+        for metric in result.metrics
+    )
+
+    # Zero-std runs before overlong dropping: [COMPLETED(1.0), TRUNCATED_LENGTH(0.0)] keeps rollout 0.
+    two_rollout_group = RolloutGroup(
+        group_id=1,
+        rollouts=[
+            _rollout(0, RolloutStatus.COMPLETED, 1.0, 0.5),
+            _rollout(1, RolloutStatus.TRUNCATED_LENGTH, 0.0, -0.5),
+        ],
+    )
+    strict_builder = TrainingSampleBuilder.Config(
+        drop_zero_std_reward_groups=True, drop_overlong_rollouts=True
+    ).build()
+    strict_result = strict_builder.build_from_group(rollout_group=two_rollout_group)
+    assert [
+        sample.rollout_id.rollout_id for sample in strict_result.training_samples
+    ] == [0]
