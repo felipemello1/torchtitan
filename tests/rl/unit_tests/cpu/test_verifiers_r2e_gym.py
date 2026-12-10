@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,7 +25,13 @@ import verifiers.v1 as vf
 from aiohttp import web
 
 from torchtitan.rl.examples.verifiers.r2e_gym.harness import (
+    _EXIT_DIR,
+    _EXIT_EXISTS,
+    _EXIT_MISSING,
+    _EXIT_TOO_LARGE,
+    _INLINE_WRITE_MAX_BYTES,
     _local_endpoint,
+    _MAX_FILE_BYTES,
     _ToolExecutor,
     build_openhands_tools,
     OpenHandsCodeActHarness,
@@ -70,22 +78,39 @@ class _FakeRuntime:
         del env
         self.commands.append(command)
         if command[:2] == ["sh", "-c"] and len(command) >= 5:
+            script = command[2]
             target = command[4]
-            if "if [ -d" in command[2]:
-                if target in self.files:
-                    return ProgramResult(exit_code=0, stdout="file\n", stderr="")
+            if "base64 -d" in script and len(command) >= 6:
+                if f"exit {_EXIT_EXISTS}" in script and target in self.files:
+                    return ProgramResult(exit_code=_EXIT_EXISTS, stdout="", stderr="")
+                self.files[target] = base64.b64decode(command[5])
+                return ProgramResult(exit_code=0, stdout="", stderr="")
+            if f"exit {_EXIT_EXISTS}" in script:
+                return ProgramResult(
+                    exit_code=_EXIT_EXISTS if target in self.files else 0,
+                    stdout="",
+                    stderr="",
+                )
+            if "cat --" in script:
                 is_dir = target == "/testbed" or any(
                     file_path.startswith(target.rstrip("/") + "/")
                     for file_path in self.files
                 )
+                if f"exit {_EXIT_DIR}" in script and is_dir:
+                    listing = "\n".join(sorted(self.files)) + "\n"
+                    return ProgramResult(exit_code=_EXIT_DIR, stdout=listing, stderr="")
+                if target not in self.files:
+                    return ProgramResult(exit_code=_EXIT_MISSING, stdout="", stderr="")
+                data = self.files[target]
+                if len(data) > _MAX_FILE_BYTES:
+                    return ProgramResult(
+                        exit_code=_EXIT_TOO_LARGE, stdout="", stderr=""
+                    )
                 return ProgramResult(
                     exit_code=0,
-                    stdout="dir\n" if is_dir else "missing\n",
+                    stdout=data.decode("utf-8", errors="replace"),
                     stderr="",
                 )
-            if "find " in command[2]:
-                listing = "\n".join(sorted(self.files)) + "\n"
-                return ProgramResult(exit_code=0, stdout=listing, stderr="")
 
         if command and command[0] == "timeout":
             script = command[-1]
@@ -333,6 +358,144 @@ def test_tool_executor_editor_and_bash_edge_cases() -> None:
         )
         assert "exit code 0" in non_finite
         assert "2>/dev/null || cd /testbed" in runtime.commands[-1][-1]
+
+    asyncio.run(_exercise())
+
+
+def test_tool_executor_editor_call_counts_on_real_shell(tmp_path: Path) -> None:
+    """Exercise the real POSIX sh scripts for call counts, symlinks, FIFOs, and mode parity."""
+
+    class _LocalShellRuntime:
+        def __init__(self) -> None:
+            self.run_calls = 0
+            self.write_calls = 0
+
+        async def run(self, command: list[str], env: dict[str, str]) -> ProgramResult:
+            self.run_calls += 1
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env={**os.environ, **env},
+            )
+            stdout, stderr = await process.communicate()
+            return ProgramResult(
+                exit_code=process.returncode or 0,
+                stdout=stdout.decode("utf-8", errors="replace"),
+                stderr=stderr.decode("utf-8", errors="replace"),
+            )
+
+        async def write(self, path: str, data: bytes) -> None:
+            self.write_calls += 1
+            # Write in place like Verifiers' Docker and subprocess backends, preserving mode.
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+
+    runtime = _LocalShellRuntime()
+    executor = _ToolExecutor(
+        runtime=runtime,
+        workspace=str(tmp_path),
+        cwd=str(tmp_path),
+    )
+
+    async def _exercise() -> None:
+        # 1. create into a new nested directory takes 1 shell call and refuses overwrite.
+        nested = tmp_path / "sub" / "hello.py"
+        before = runtime.run_calls
+        reply = await executor.run_editor(
+            {"command": "create", "path": str(nested), "file_text": "x = 1\n"}
+        )
+        assert "created successfully" in reply
+        assert runtime.run_calls - before == 1
+        assert runtime.write_calls == 0
+        assert nested.read_text() == "x = 1\n"
+
+        duplicate_reply = await executor.run_editor(
+            {"command": "create", "path": str(nested), "file_text": "x = 2\n"}
+        )
+        assert "File already exists" in duplicate_reply
+
+        # 2. view file and view dir each take 1 shell call.
+        before = runtime.run_calls
+        viewed = await executor.run_editor({"command": "view", "path": str(nested)})
+        assert "x = 1" in viewed
+        assert runtime.run_calls - before == 1
+
+        before = runtime.run_calls
+        listed = await executor.run_editor({"command": "view", "path": str(tmp_path)})
+        assert "hello.py" in listed
+        assert runtime.run_calls - before == 1
+
+        # 3. Non-regular paths (/dev/null, FIFO) do not hang cat.
+        fifo = tmp_path / "pipe.fifo"
+        os.mkfifo(fifo)
+        fifo_reply = await executor.run_editor({"command": "view", "path": str(fifo)})
+        assert "does not exist" in fifo_reply
+        devnull_reply = await executor.run_editor(
+            {"command": "view", "path": "/dev/null"}
+        )
+        assert "does not exist" in devnull_reply
+
+        # 4. Symlink to an 11 MiB sparse file trips stat -L -c%s without streaming cat.
+        big_target = tmp_path / "big.bin"
+        with open(big_target, "wb") as handle:
+            handle.truncate(11 * 1024 * 1024)
+        big_link = tmp_path / "big_link.bin"
+        os.symlink(big_target, big_link)
+        big_reply = await executor.run_editor(
+            {"command": "view", "path": str(big_link)}
+        )
+        assert "over the 10485760 byte limit" in big_reply
+
+        # 5. Small (<= 32 KiB) and large (> 32 KiB) edits preserve content and 0o755 mode.
+        small_script = tmp_path / "run_small.sh"
+        small_script.write_bytes(b"#!/bin/sh\r\necho old")
+        os.chmod(small_script, 0o755)
+        before = runtime.run_calls
+        small_edit = await executor.run_editor(
+            {
+                "command": "str_replace",
+                "path": str(small_script),
+                "old_str": "old",
+                "new_str": "new",
+            }
+        )
+        assert "has been edited" in small_edit
+        assert runtime.run_calls - before == 2
+        assert runtime.write_calls == 0
+        assert small_script.read_bytes() == b"#!/bin/sh\r\necho new"
+        assert stat.S_IMODE(small_script.stat().st_mode) == 0o755
+
+        big_script = tmp_path / "run_big.sh"
+        big_body = "#!/bin/sh\necho old\n" + ("# padding line\n" * 3000)
+        assert len(big_body.encode("utf-8")) > _INLINE_WRITE_MAX_BYTES
+        big_script.write_text(big_body)
+        os.chmod(big_script, 0o755)
+        before = runtime.run_calls
+        big_edit = await executor.run_editor(
+            {
+                "command": "str_replace",
+                "path": str(big_script),
+                "old_str": "old",
+                "new_str": "new",
+            }
+        )
+        assert "has been edited" in big_edit
+        assert runtime.run_calls - before == 1
+        assert runtime.write_calls == 1
+        assert big_script.read_text() == big_body.replace("old", "new", 1)
+
+        # 6. create over 32 KiB writes via runtime.write and still refuses overwrite.
+        big_new = tmp_path / "big_new.py"
+        assert "created successfully" in await executor.run_editor(
+            {"command": "create", "path": str(big_new), "file_text": big_body}
+        )
+        assert big_new.read_text() == big_body
+        assert runtime.write_calls == 2
+        assert "File already exists" in await executor.run_editor(
+            {"command": "create", "path": str(big_new), "file_text": big_body}
+        )
 
     asyncio.run(_exercise())
 
