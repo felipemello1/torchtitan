@@ -20,6 +20,7 @@ Apache-2.0) and `sdevare-nv/nv-OpenHands` (`0d766ad06b2b`, MIT).
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import functools
 import json
@@ -54,6 +55,16 @@ _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 _DEFAULT_WORKSPACE = "/testbed"
 _MAX_OUTPUT_CHARS = 30_000
 _MAX_FILE_BYTES = 10 * 1024 * 1024
+# Cap inline base64 shell writes at 32 KiB so argv stays well below Linux's
+# 128 KiB MAX_ARG_STRLEN even if a remote runtime re-encodes the command.
+_INLINE_WRITE_MAX_BYTES = 32 * 1024
+# An editor call only stats, reads, or writes one file; past 60 s the runtime is stuck.
+_EDITOR_SHELL_TIMEOUT_SECONDS = 60
+_EXIT_MISSING = 3
+_EXIT_DIR = 4
+_EXIT_TOO_LARGE = 5
+_EXIT_EXISTS = 6
+_STAT_SIZE_EXPR = '$(stat -L -c%s -- "$1")'
 _MAX_TEXT_ONLY_TURNS = 3
 _SNIPPET_LINES = 4
 _CWD_MARKER_PREFIX = "__OH_CWD_"
@@ -181,9 +192,85 @@ class _ToolExecutor:
             return posixpath.normpath(raw_path)
         return posixpath.normpath(posixpath.join(self.cwd, raw_path))
 
-    async def _read_file(self, path: str) -> str:
-        raw = await self.runtime.read(path, max_bytes=_MAX_FILE_BYTES)
-        return raw.decode("utf-8", errors="replace")
+    async def _run_editor_shell(self, script: str, *args: str) -> ProgramResult:
+        try:
+            return await asyncio.wait_for(
+                self.runtime.run(["sh", "-c", script, "_", *args], {}),
+                timeout=_EDITOR_SHELL_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError as error:
+            raise SandboxError(
+                f"editor command timed out after {_EDITOR_SHELL_TIMEOUT_SECONDS}s"
+            ) from error
+
+    async def _read_file_checked(
+        self, path: str
+    ) -> tuple[Literal["file", "dir", "missing"], str]:
+        """Return `path`'s kind and text (or 2-level directory listing) in one shell call.
+
+        Example:
+            regular file <= 10 MiB -> ("file", "x = 1\\n")
+            directory              -> ("dir", "/testbed\\n/testbed/a.py")
+            missing, FIFO, device  -> ("missing", "")
+            regular file > 10 MiB  -> raises SandboxError
+        """
+        script = (
+            'if [ -d "$1" ]; then '
+            'find "$1" -maxdepth 2 -not -path "*/.*" | sort; '
+            f"exit {_EXIT_DIR}; "
+            'elif [ ! -f "$1" ]; then '
+            f"exit {_EXIT_MISSING}; "
+            f'elif [ "{_STAT_SIZE_EXPR}" -gt {_MAX_FILE_BYTES} ]; then '
+            f"exit {_EXIT_TOO_LARGE}; "
+            'else cat -- "$1"; fi'
+        )
+        result = await self._run_editor_shell(script, path)
+
+        if result.exit_code == 0:
+            return "file", result.stdout
+        if result.exit_code == _EXIT_MISSING:
+            return "missing", ""
+        if result.exit_code == _EXIT_DIR:
+            return "dir", result.stdout.strip()
+        if result.exit_code == _EXIT_TOO_LARGE:
+            raise SandboxError(f"read {path!r}: over the {_MAX_FILE_BYTES} byte limit")
+        detail = result.stderr.strip() or f"exit {result.exit_code}"
+        raise SandboxError(f"read {path!r}: {detail}")
+
+    async def _write_file(self, path: str, content: str, *, overwrite: bool) -> bool:
+        """Write UTF-8 text to `path`, returning False if `overwrite=False` and it exists."""
+        data = content.encode("utf-8")
+
+        if len(data) <= _INLINE_WRITE_MAX_BYTES:
+            encoded = base64.b64encode(data).decode("ascii")
+            guard = (
+                f'if [ -e "$1" ]; then exit {_EXIT_EXISTS}; fi\n'
+                if not overwrite
+                else ""
+            )
+            script = (
+                f"{guard}"
+                'mkdir -p -- "$(dirname -- "$1")" '
+                '&& printf %s "$2" | base64 -d > "$1"'
+            )
+            result = await self._run_editor_shell(script, path, encoded)
+            if result.exit_code == _EXIT_EXISTS:
+                return False
+            if result.exit_code != 0:
+                detail = result.stderr.strip() or f"exit {result.exit_code}"
+                raise SandboxError(f"write {path!r}: {detail}")
+            return True
+
+        # Larger files go through runtime.write to stay below MAX_ARG_STRLEN.
+        if not overwrite:
+            exists = await self._run_editor_shell(
+                f'if [ -e "$1" ]; then exit {_EXIT_EXISTS}; fi',
+                path,
+            )
+            if exists.exit_code == _EXIT_EXISTS:
+                return False
+        await self.runtime.write(path, data)
+        return True
 
     async def run_bash(self, args: dict[str, Any]) -> str:
         if args.get("is_input") in ("true", True):
@@ -294,23 +381,6 @@ class _ToolExecutor:
             return f"Task list updated with {len(self.task_list)} item(s)."
         return f"ERROR: unsupported task_tracker command {command!r}."
 
-    async def _path_kind(self, path: str) -> Literal["missing", "file", "dir"]:
-        result = await self.runtime.run(
-            [
-                "sh",
-                "-c",
-                'if [ -d "$1" ]; then echo dir; elif [ -f "$1" ]; then echo file; '
-                "else echo missing; fi",
-                "_",
-                path,
-            ],
-            {},
-        )
-        kind = result.stdout.strip()
-        if kind in ("dir", "file"):
-            return kind
-        return "missing"
-
     async def run_editor(self, args: dict[str, Any]) -> str:
         command = args.get("command")
         raw_path = args.get("path")
@@ -346,7 +416,7 @@ class _ToolExecutor:
         return f"ERROR: unrecognized str_replace_editor command {command!r}."
 
     async def _editor_view(self, path: str, view_range: Any) -> str:
-        kind = await self._path_kind(path)
+        kind, text = await self._read_file_checked(path)
         if kind == "missing":
             return f"ERROR: The path {path} does not exist."
         if kind == "dir":
@@ -355,25 +425,12 @@ class _ToolExecutor:
                     "ERROR: The `view_range` parameter is not allowed when `path` "
                     "points to a directory."
                 )
-            result = await self.runtime.run(
-                [
-                    "sh",
-                    "-c",
-                    'find "$1" -maxdepth 2 -not -path "*/.*" | sort',
-                    "_",
-                    path,
-                ],
-                {},
-            )
-            listing = result.stdout.strip()
             return (
                 f"Here's the files and directories up to 2 levels deep in {path}, "
-                f"excluding hidden items:\n{listing}"
+                f"excluding hidden items:\n{text}"
             )
 
-        content = await self._read_file(path)
-
-        lines = content.splitlines()
+        lines = text.splitlines()
         start_line = 1
         if view_range is not None:
             if (
@@ -399,19 +456,18 @@ class _ToolExecutor:
                 if final_line == -1
                 else lines[init_line - 1 : final_line]
             )
-            content = "\n".join(selected)
-        rendered = _format_numbered_lines(content, start_line=start_line)
+            text = "\n".join(selected)
+        rendered = _format_numbered_lines(text, start_line=start_line)
         return f"Here's the result of running `cat -n` on {path}:\n{rendered}"
 
     async def _editor_create(self, path: str, file_text: Any) -> str:
         if not isinstance(file_text, str):
             return "ERROR: Parameter `file_text` is required for command `create`."
-        if await self._path_kind(path) != "missing":
+        if not await self._write_file(path, file_text, overwrite=False):
             return (
                 f"ERROR: File already exists at: {path}. Cannot overwrite files "
                 "using command `create`."
             )
-        await self.runtime.write(path, file_text.encode("utf-8"))
         return f"File created successfully at: {path}"
 
     async def _editor_str_replace(self, path: str, old_str: Any, new_str: Any) -> str:
@@ -424,10 +480,10 @@ class _ToolExecutor:
             new_str = ""
         if not isinstance(new_str, str):
             return "ERROR: Parameter `new_str` must be a string."
-        if await self._path_kind(path) != "file":
-            return f"ERROR: The path {path} is not a file."
 
-        content = await self._read_file(path)
+        kind, content = await self._read_file_checked(path)
+        if kind != "file":
+            return f"ERROR: The path {path} is not a file."
 
         count = content.count(old_str)
         if count == 0:
@@ -454,7 +510,7 @@ class _ToolExecutor:
             )
 
         new_content = content.replace(old_str, new_str, 1)
-        await self.runtime.write(path, new_content.encode("utf-8"))
+        await self._write_file(path, new_content, overwrite=True)
         self.file_history.setdefault(path, []).append(content)
 
         replacement_line = content.split(old_str, 1)[0].count("\n")
@@ -475,10 +531,10 @@ class _ToolExecutor:
                 "ERROR: Parameters `insert_line` (int) and `new_str` (str) are "
                 "required for command `insert`."
             )
-        if await self._path_kind(path) != "file":
-            return f"ERROR: The path {path} is not a file."
 
-        content = await self._read_file(path)
+        kind, content = await self._read_file_checked(path)
+        if kind != "file":
+            return f"ERROR: The path {path} is not a file."
 
         lines = content.splitlines()
         if insert_line < 0 or insert_line > len(lines):
@@ -489,7 +545,7 @@ class _ToolExecutor:
         new_lines = new_str.split("\n")
         updated = lines[:insert_line] + new_lines + lines[insert_line:]
         new_content = "\n".join(updated) + ("\n" if content.endswith("\n") else "")
-        await self.runtime.write(path, new_content.encode("utf-8"))
+        await self._write_file(path, new_content, overwrite=True)
         self.file_history.setdefault(path, []).append(content)
 
         start = max(0, insert_line - _SNIPPET_LINES)
@@ -506,7 +562,7 @@ class _ToolExecutor:
         if not history:
             return f"ERROR: No edit history found for {path}."
         previous = history.pop()
-        await self.runtime.write(path, previous.encode("utf-8"))
+        await self._write_file(path, previous, overwrite=True)
         return (
             f"Last edit to {path} undone successfully.\n"
             f"{_format_numbered_lines(previous)}"
