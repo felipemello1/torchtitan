@@ -31,7 +31,11 @@ from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import apply_transforms
 from torchtitan.config.transform.dist_moe import DistMoeTransform
-from torchtitan.distributed.activation_remat import FullActivationRematConfig
+from torchtitan.distributed.activation_remat import (
+    ActivationRematConfig,
+    BlockRematOverride,
+    FullActivationRematConfig,
+)
 from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.models.common.dist_moe import DistMoeRuntime
 from torchtitan.models.qwen3_5 import build_model_config
@@ -168,7 +172,12 @@ def _build_mlperf_config(
     trainer_parallelism: ParallelismConfig,
     generator_parallelism: InferenceParallelismConfig,
     validation: ValidationConfig,
+    target_offpolicy_steps: int,
+    windowed_fifo_batches: int | None,
+    activation_remat: ActivationRematConfig,
     use_dist_moe: bool = False,
+    generator_dist_moe_transform: DistMoeTransform | None = None,
+    generator_gpu_memory_limit: float = 0.8,
 ) -> Controller.Config:
     """Shared MLPerf R2E-Gym Qwen3.5 GRPO controller config builder."""
     max_context_length = 65536
@@ -191,7 +200,8 @@ def _build_mlperf_config(
             num_training_steps=num_training_steps,
             num_prompts_per_train_step=num_prompts,
             num_samples_per_prompt=num_samples,
-            target_offpolicy_steps=1,
+            target_offpolicy_steps=target_offpolicy_steps,
+            windowed_fifo_batches=windowed_fifo_batches,
             validation=validation,
             training_batch_builder=TrainingBatchBuilder.Config(
                 training_sample_builder=TrainingSampleBuilder.Config(
@@ -251,7 +261,7 @@ def _build_mlperf_config(
                 if use_dist_moe
                 else None
             ),
-            activation_remat=FullActivationRematConfig(),
+            activation_remat=activation_remat,
             checkpointer=CheckpointManager.Config(
                 initial_load_in_hf=True, load_only=True
             ),
@@ -276,7 +286,7 @@ def _build_mlperf_config(
                 else None
             ),
             checkpointer=CheckpointManager.Config(initial_load_in_hf=True),
-            gpu_memory_limit=0.8,
+            gpu_memory_limit=generator_gpu_memory_limit,
             max_num_batched_tokens=max_num_batched_tokens,
             reset_kv_cache_on_model_state_dict_load=True,
             sampling=SamplingConfig(
@@ -286,7 +296,12 @@ def _build_mlperf_config(
     )
     if use_dist_moe:
         config.trainer = apply_transforms(config.trainer, [DistMoeTransform()])
-        config.generator = apply_transforms(config.generator, [DistMoeTransform()])
+        config.generator = apply_transforms(
+            config.generator,
+            [generator_dist_moe_transform or DistMoeTransform()],
+        )
+    elif generator_dist_moe_transform is not None:
+        raise ValueError("generator_dist_moe_transform requires use_dist_moe=True.")
     return config
 
 
@@ -312,6 +327,9 @@ def rl_grpo_qwen3_5_4b_mlperf() -> Controller.Config:
             top_p=0.95,
             validate_at_step_0=False,
         ),
+        target_offpolicy_steps=1,
+        windowed_fifo_batches=None,
+        activation_remat=FullActivationRematConfig(),
     )
 
 
@@ -338,11 +356,24 @@ def rl_grpo_qwen3_5_9b_mlperf() -> Controller.Config:
             validate_at_step_0=True,
             validate_after_training=True,
         ),
+        target_offpolicy_steps=1,
+        windowed_fifo_batches=None,
+        activation_remat=FullActivationRematConfig(),
     )
 
 
 def rl_grpo_qwen3_5_35b_a3b_mlperf() -> Controller.Config:
-    """Qwen3.5-35B-A3B MoE MLPerf R2E-Gym recipe on 8 hosts x 4 GPUs (4T + 28G)."""
+    """Qwen3.5-35B-A3B MoE MLPerf R2E-Gym recipe on 8 hosts x 4 GPUs.
+
+    trainer      8 GPUs, BF16, FSDP 8 x TP 1 x EP 4 (each EP group fits one 4-GPU host)
+    generators   6 engines x 4 GPUs, DP 4 x TP 1 x EP 4, MXFP8 Dist-MoE Mega fused inference
+    remat        the 10 full-attention blocks (layers 3, 7, ..., 39) save `inner_attention`;
+                 the 30 GDN blocks recompute everything
+    off-policy   64 rollout groups in flight (up to 1,024 training sandboxes, ~2,000 during
+                 validation); a batch is at most 4 policy versions old
+    """
+    from dist_moe import BlockScaledConfig
+
     return _build_mlperf_config(
         model_flavor="35B-A3B",
         hf_assets_path="./assets/hf/Qwen3.5-35B-A3B",
@@ -350,10 +381,10 @@ def rl_grpo_qwen3_5_35b_a3b_mlperf() -> Controller.Config:
         num_training_steps=30,
         num_prompts=16,
         num_samples=16,
-        num_generators=7,
+        num_generators=6,
         trainer_parallelism=ParallelismConfig(
-            data_parallel_shard_degree=2,
-            tensor_parallel_degree=2,
+            data_parallel_shard_degree=8,
+            tensor_parallel_degree=1,
             expert_parallel_degree=4,
         ),
         generator_parallelism=InferenceParallelismConfig(
@@ -368,6 +399,25 @@ def rl_grpo_qwen3_5_35b_a3b_mlperf() -> Controller.Config:
             temperature=0.1,
             top_p=0.95,
             validate_at_step_0=False,
+            validate_after_training=True,
+        ),
+        target_offpolicy_steps=3,
+        windowed_fifo_batches=1,
+        activation_remat=ActivationRematConfig(
+            save_regions=[],
+            block_overrides=[
+                BlockRematOverride(
+                    # Full-attention blocks are every 4th layer ((layer_id + 1) % 4 == 0).
+                    blocks=[f"layers.{i}" for i in range(3, 40, 4)],
+                    save_regions=["*inner_attention"],
+                )
+            ],
         ),
         use_dist_moe=True,
+        generator_dist_moe_transform=DistMoeTransform(
+            expert_precision="mxfp8",
+            block_scaled_config=BlockScaledConfig(pipeline="mega"),
+            mxfp8_mega_fused_inference=True,
+        ),
+        generator_gpu_memory_limit=0.85,
     )
