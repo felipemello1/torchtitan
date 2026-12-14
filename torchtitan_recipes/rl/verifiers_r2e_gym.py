@@ -31,7 +31,11 @@ from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import apply_transforms
 from torchtitan.config.transform.dist_moe import DistMoeTransform
-from torchtitan.distributed.activation_remat import FullActivationRematConfig
+from torchtitan.distributed.activation_remat import (
+    ActivationRematConfig,
+    BlockRematOverride,
+    FullActivationRematConfig,
+)
 from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.models.common.dist_moe import DistMoeRuntime
 from torchtitan.models.qwen3_5 import build_model_config
@@ -169,6 +173,18 @@ def _build_mlperf_config(
     generator_parallelism: InferenceParallelismConfig,
     validation: ValidationConfig,
     use_dist_moe: bool = False,
+    trainer_dist_moe_transform: DistMoeTransform | None = None,
+    generator_dist_moe_transform: DistMoeTransform | None = None,
+    trainer_dist_moe_runtime: DistMoeRuntime.Config | None = None,
+    generator_dist_moe_runtime: DistMoeRuntime.Config | None = None,
+    activation_remat: ActivationRematConfig | None = None,
+    moment_cpu_offload_fraction: float = 0.0,
+    loss_num_chunks: int | None = None,
+    gpu_memory_limit: float = 0.8,
+    reset_kv_cache_on_model_state_dict_load: bool = True,
+    target_offpolicy_steps: int = 1,
+    windowed_fifo_batches: int | None = None,
+    generator_load_checkpoint: bool = True,
 ) -> Controller.Config:
     """Shared MLPerf R2E-Gym Qwen3.5 GRPO controller config builder."""
     max_context_length = 65536
@@ -191,7 +207,8 @@ def _build_mlperf_config(
             num_training_steps=num_training_steps,
             num_prompts_per_train_step=num_prompts,
             num_samples_per_prompt=num_samples,
-            target_offpolicy_steps=1,
+            target_offpolicy_steps=target_offpolicy_steps,
+            windowed_fifo_batches=windowed_fifo_batches,
             validation=validation,
             training_batch_builder=TrainingBatchBuilder.Config(
                 training_sample_builder=TrainingSampleBuilder.Config(
@@ -232,6 +249,7 @@ def _build_mlperf_config(
                             betas=(0.9, 0.999),
                             eps=1e-8,
                             weight_decay=0.0,
+                            moment_cpu_offload_fraction=moment_cpu_offload_fraction,
                         )
                     ]
                 ),
@@ -247,18 +265,19 @@ def _build_mlperf_config(
             ),
             parallelism=trainer_parallelism,
             dist_moe_runtime=(
-                DistMoeRuntime.Config(scratch_capacity_factor=4.0)
+                trainer_dist_moe_runtime
+                or DistMoeRuntime.Config(scratch_capacity_factor=4.0)
                 if use_dist_moe
                 else None
             ),
-            activation_remat=FullActivationRematConfig(),
+            activation_remat=activation_remat or FullActivationRematConfig(),
             checkpointer=CheckpointManager.Config(
                 initial_load_in_hf=True, load_only=True
             ),
             # TODO: add exact MLPerf seq-mask-tis ([0.999, 1.002]) once
             # ChunkedLossWrapper receives per-sequence boundaries.
             loss=ChunkedLossWrapper.Config(
-                num_chunks=max_context_length // 2048,
+                num_chunks=loss_num_chunks or (max_context_length // 2048),
                 loss_fn=DAPOLoss.Config(
                     ratio_clip_low=0.2,
                     ratio_clip_high=0.28,
@@ -271,22 +290,33 @@ def _build_mlperf_config(
             engine=VLLMEngine.Config(cuda_graph=VLLMCudaGraphConfig(mode="FULL")),
             parallelism=generator_parallelism,
             dist_moe_runtime=(
-                DistMoeRuntime.Config(scratch_capacity_factor=4.0, inference=True)
+                generator_dist_moe_runtime
+                or DistMoeRuntime.Config(scratch_capacity_factor=4.0, inference=True)
                 if use_dist_moe
                 else None
             ),
-            checkpointer=CheckpointManager.Config(initial_load_in_hf=True),
-            gpu_memory_limit=0.8,
+            checkpointer=(
+                CheckpointManager.Config(initial_load_in_hf=True)
+                if generator_load_checkpoint
+                else None
+            ),
+            gpu_memory_limit=gpu_memory_limit,
             max_num_batched_tokens=max_num_batched_tokens,
-            reset_kv_cache_on_model_state_dict_load=True,
+            reset_kv_cache_on_model_state_dict_load=(
+                reset_kv_cache_on_model_state_dict_load
+            ),
             sampling=SamplingConfig(
                 temperature=1.0, top_p=1.0, max_tokens=max_context_length
             ),
         ),
     )
     if use_dist_moe:
-        config.trainer = apply_transforms(config.trainer, [DistMoeTransform()])
-        config.generator = apply_transforms(config.generator, [DistMoeTransform()])
+        config.trainer = apply_transforms(
+            config.trainer, [trainer_dist_moe_transform or DistMoeTransform()]
+        )
+        config.generator = apply_transforms(
+            config.generator, [generator_dist_moe_transform or DistMoeTransform()]
+        )
     return config
 
 
@@ -370,4 +400,90 @@ def rl_grpo_qwen3_5_35b_a3b_mlperf() -> Controller.Config:
             validate_at_step_0=False,
         ),
         use_dist_moe=True,
+    )
+
+
+def rl_grpo_qwen3_5_397b_a17b_mlperf(
+    *,
+    hf_assets_path: str = "./assets/hf/Qwen3.5-397B-A17B",
+    generator_dist_moe_transform: DistMoeTransform | None = None,
+    trainer_dist_moe_transform: DistMoeTransform | None = None,
+    num_training_steps: int = 11,
+    target_offpolicy_steps: int = 2,
+    windowed_fifo_batches: int | None = 2,
+    val_steps: int = 251,
+) -> Controller.Config:
+    """Official MLPerf v6.1 Qwen3.5-397B-A17B R2E-Gym recipe on 64 GPUs (32T + 32G).
+
+    Requires each Dist-MoE EP group (trainer EP=16, generator EP=8) to sit inside
+    one NVLink scale-up domain, and host env
+    ``PYTORCH_ALLOC_CONF=expandable_segments:True,pinned_max_round_threshold_mb:1``
+    for 100% CPU-offloaded Adam moments.
+    """
+    import dist_moe
+
+    full_attn_blocks = [f"layers.{i}" for i in range(3, 60, 4)]
+    gen_moe = generator_dist_moe_transform or DistMoeTransform(
+        expert_precision="mxfp8",
+        block_scaled_config=dist_moe.BlockScaledConfig(pipeline="mega"),
+        mxfp8_mega_fused_inference=True,
+    )
+    trn_moe = trainer_dist_moe_transform or DistMoeTransform(
+        inplace_wgrad_accum=True,
+    )
+    return _build_mlperf_config(
+        model_flavor="397B-A17B",
+        hf_assets_path=hf_assets_path,
+        dump_folder="outputs/rl/qwen3_5_397b_a17b_mlperf",
+        num_training_steps=num_training_steps,
+        num_prompts=32,
+        num_samples=16,
+        num_generators=4,
+        trainer_parallelism=ParallelismConfig(
+            data_parallel_shard_degree=16,
+            tensor_parallel_degree=2,
+            enable_sequence_parallel=True,
+            expert_parallel_degree=16,
+        ),
+        generator_parallelism=InferenceParallelismConfig(
+            data_parallel_degree=8,
+            tensor_parallel_degree=1,
+            expert_parallel_degree=8,
+        ),
+        validation=ValidationConfig(
+            steps=val_steps,
+            freq=10,
+            num_samples_per_prompt=4,
+            temperature=0.1,
+            top_p=0.95,
+            validate_at_step_0=False,
+            validate_after_training=val_steps > 0,
+        ),
+        use_dist_moe=True,
+        trainer_dist_moe_transform=trn_moe,
+        generator_dist_moe_transform=gen_moe,
+        trainer_dist_moe_runtime=DistMoeRuntime.Config(
+            scratch_capacity_factor=4.0,
+            vmm_capacity_factor=8.0,
+        ),
+        generator_dist_moe_runtime=DistMoeRuntime.Config(
+            scratch_capacity_factor=8.0,
+            inference=True,
+        ),
+        activation_remat=ActivationRematConfig(
+            save_regions=[],
+            block_overrides=[
+                BlockRematOverride(
+                    blocks=full_attn_blocks,
+                    save_regions=["*inner_attention"],
+                )
+            ],
+        ),
+        moment_cpu_offload_fraction=1.0,
+        loss_num_chunks=16,
+        gpu_memory_limit=0.85,
+        reset_kv_cache_on_model_state_dict_load=False,
+        target_offpolicy_steps=target_offpolicy_steps,
+        windowed_fifo_batches=windowed_fifo_batches,
+        generator_load_checkpoint=False,
     )
