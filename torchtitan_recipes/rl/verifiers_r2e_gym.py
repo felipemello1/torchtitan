@@ -185,6 +185,8 @@ def _build_mlperf_config(
     target_offpolicy_steps: int = 1,
     windowed_fifo_batches: int | None = None,
     generator_load_checkpoint: bool = True,
+    cuda_graph_capture_sizes: list[int] | None = None,
+    kv_cache_dtype: str = "auto",
 ) -> Controller.Config:
     """Shared MLPerf R2E-Gym Qwen3.5 GRPO controller config builder."""
     max_context_length = 65536
@@ -287,7 +289,12 @@ def _build_mlperf_config(
         ),
         generator=Generator.Config(
             model=generator_model,
-            engine=VLLMEngine.Config(cuda_graph=VLLMCudaGraphConfig(mode="FULL")),
+            engine=VLLMEngine.Config(
+                cuda_graph=VLLMCudaGraphConfig(
+                    mode="FULL", capture_sizes=cuda_graph_capture_sizes
+                ),
+                kv_cache_dtype=kv_cache_dtype,
+            ),
             parallelism=generator_parallelism,
             dist_moe_runtime=(
                 generator_dist_moe_runtime
@@ -403,15 +410,23 @@ def rl_grpo_qwen3_5_35b_a3b_mlperf() -> Controller.Config:
     )
 
 
+_MLPERF_397B_CUDAGRAPH_SIZES = [
+    1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024, 2048, 4096, 8192, 16384,
+]
+
+
 def rl_grpo_qwen3_5_397b_a17b_mlperf(
     *,
     hf_assets_path: str = "./assets/hf/Qwen3.5-397B-A17B",
+    num_generators: int = 4,
     generator_dist_moe_transform: DistMoeTransform | None = None,
     trainer_dist_moe_transform: DistMoeTransform | None = None,
     num_training_steps: int = 11,
     target_offpolicy_steps: int = 2,
     windowed_fifo_batches: int | None = 2,
     val_steps: int = 251,
+    kv_cache_dtype: str = "auto",
+    cuda_graph_capture_sizes: list[int] | None = None,
 ) -> Controller.Config:
     """Official MLPerf v6.1 Qwen3.5-397B-A17B R2E-Gym recipe on 64 GPUs (32T + 32G).
 
@@ -438,7 +453,7 @@ def rl_grpo_qwen3_5_397b_a17b_mlperf(
         num_training_steps=num_training_steps,
         num_prompts=32,
         num_samples=16,
-        num_generators=4,
+        num_generators=num_generators,
         trainer_parallelism=ParallelismConfig(
             data_parallel_shard_degree=16,
             tensor_parallel_degree=2,
@@ -486,4 +501,8 @@ def rl_grpo_qwen3_5_397b_a17b_mlperf(
         target_offpolicy_steps=target_offpolicy_steps,
         windowed_fifo_batches=windowed_fifo_batches,
         generator_load_checkpoint=False,
+        cuda_graph_capture_sizes=(
+            cuda_graph_capture_sizes or list(_MLPERF_397B_CUDAGRAPH_SIZES)
+        ),
+        kv_cache_dtype=kv_cache_dtype,
     )
