@@ -34,6 +34,7 @@ from pydantic import Field
 from verifiers.v1.state import State
 
 from torchtitan.rl.examples.verifiers.r2e_gym.harness import (
+    INLINE_ARGV_MAX_BYTES,
     register_harness_alias,
     render_openhands_system_prompt,
     render_openhands_user_prompt,
@@ -46,6 +47,8 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m|\r")
 _DECOLOR_RE = re.compile(r"\u001b\[\d+m")
 _ARCHIVE_BEGIN = "__R2E_ARCHIVE_BEGIN__"
 _ARCHIVE_END = "__R2E_ARCHIVE_END__"
+# Reserved exit code for archive-restore failures; run_tests.sh exit 97 is remapped to 1.
+_EXIT_RESTORE_FAILED = 97
 
 # Archive test scripts/dirs into stdout as base64, then remove them and all metadata files.
 # Fails with exit 2 if run_tests.sh or r2e_tests is missing so broken images become ERROR_INFRA.
@@ -81,14 +84,29 @@ base64 -w 0 "$tmpdir/tests.tgz"
 printf '\n%s\n' '{_ARCHIVE_END}'
 """
 
+# OpenHands initialize_runtime: disable git pager/binary diffs and strip remotes. Non-fatal.
+_GIT_INIT_SCRIPT = r"""
+set +e
+cd /testbed && git config --global core.pager "" && git config --global diff.binary false && \
+    for r in $(git remote 2>/dev/null); do git remote remove "$r" 2>/dev/null || true; done
+exit 0
+"""
+
 # Restore /root/run_tests.sh and /root/r2e_tests, wire venv symlinks as R2E-Gym LocalRuntime does.
-_RESTORE_AND_RUN_SCRIPT = r"""
+# When $3 (inline_b64) is non-empty, decode it directly instead of reading $2 (archive path).
+_RESTORE_AND_RUN_SCRIPT = rf"""
 set -e
 test_timeout="$1"
 archive="$2"
+inline_b64="${{3:-}}"
+restore_failed() {{ echo "R2E_ERROR: could not restore hidden tests" >&2; exit {_EXIT_RESTORE_FAILED}; }}
 rm -rf /root/run_tests.sh /root/r2e_tests /testbed/r2e_tests
-tar --no-same-owner -xzf "$archive" -C /root
-rm -f "$archive"
+if [ -n "$inline_b64" ]; then
+    printf '%s' "$inline_b64" | base64 -d | tar --no-same-owner -xzf - -C /root || restore_failed
+else
+    tar --no-same-owner -xzf "$archive" -C /root || restore_failed
+    rm -f "$archive"
+fi
 if [ -d /root/r2e_tests ]; then
     ln -sfn /root/r2e_tests /testbed/r2e_tests
 fi
@@ -97,24 +115,23 @@ if [ -d /testbed/.venv ]; then
     mkdir -p /root/.local/bin
     ln -sf /testbed/.venv/bin/python /root/.local/bin/python
     ln -sf /testbed/.venv/bin/python /root/.local/bin/python3
-    find /testbed/.venv/bin -maxdepth 1 -type f -executable -exec ln -sf {} /root/.local/bin/ \; 2>/dev/null || true
+    find /testbed/.venv/bin -maxdepth 1 -type f -executable -exec ln -sf {{}} /root/.local/bin/ \; 2>/dev/null || true
 fi
 find /testbed -name '*.pyc' -delete 2>/dev/null || true
-find /testbed -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+find /testbed -name '__pycache__' -exec rm -rf {{}} + 2>/dev/null || true
 if [ -d /root/r2e_tests ]; then
     find /root/r2e_tests -name '*.pyc' -delete 2>/dev/null || true
-    find /root/r2e_tests -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+    find /root/r2e_tests -name '__pycache__' -exec rm -rf {{}} + 2>/dev/null || true
 fi
-if [ ! -f /root/run_tests.sh ]; then
-    echo "R2E_ERROR: /root/run_tests.sh missing after restore" >&2
-    exit 2
-fi
+[ -f /root/run_tests.sh ] || restore_failed
 chmod +x /root/run_tests.sh
 cd /testbed
 export PATH="/testbed/.venv/bin:/root/.venv/bin:/root/.local/bin:/root/.cargo/bin:$PATH"
 set +e
 timeout --signal=TERM --kill-after=5 "$test_timeout" bash /root/run_tests.sh 2>&1
-exit $?
+rc=$?
+[ "$rc" -ne {_EXIT_RESTORE_FAILED} ] || rc=1
+exit $rc
 """
 
 
@@ -227,23 +244,16 @@ class R2EGymTask(vf.Task[R2EGymTaskData, State, R2EGymTaskConfig]):
         trace: vf.Trace,
         runtime: vf.Runtime,
     ) -> None:
-        # Archive and remove R2E-Gym test files in host memory so the agent cannot inspect them.
-        archived = await runtime.run(["bash", "-c", _HIDE_TESTS_SCRIPT], {})
+        # Archive and remove R2E-Gym test files in host memory, then initialize git config.
+        archived = await runtime.run(
+            ["bash", "-c", _HIDE_TESTS_SCRIPT + _GIT_INIT_SCRIPT], {}
+        )
         if archived.exit_code != 0:
             raise RuntimeError(
                 f"{self.data.instance_id}: failed to hide R2E-Gym tests: "
                 f"{(archived.stderr or archived.stdout)[-500:]}"
             )
         self._hidden_tests_by_trace[trace.id] = _extract_archive_bytes(archived.stdout)
-
-        # Match OpenHands initialize_runtime: disable git pager and strip remotes.
-        init_cmd = (
-            "cd /testbed && "
-            'git config --global core.pager "" && '
-            "git config --global diff.binary false && "
-            'for r in $(git remote); do git remote remove "$r"; done'
-        )
-        await runtime.run(["bash", "-c", init_cmd], {})
 
     @vf.reward
     async def resolved(self, runtime: vf.Runtime, trace: vf.Trace) -> float:
@@ -255,8 +265,13 @@ class R2EGymTask(vf.Task[R2EGymTaskData, State, R2EGymTaskConfig]):
                 f"{trace.id}; setup() did not store it."
             )
 
-        archive_path = f"/tmp/.r2e_tests_{trace.id}.tgz"
-        await runtime.write(archive_path, hidden_tgz)
+        if len(hidden_tgz) <= INLINE_ARGV_MAX_BYTES:
+            archive_path = ""
+            inline_b64 = base64.b64encode(hidden_tgz).decode("ascii")
+        else:
+            archive_path = f"/tmp/.r2e_tests_{trace.id}.tgz"
+            inline_b64 = ""
+            await runtime.write(archive_path, hidden_tgz)
 
         test_timeout = self.config.test_timeout
         try:
@@ -269,6 +284,7 @@ class R2EGymTask(vf.Task[R2EGymTaskData, State, R2EGymTaskConfig]):
                         "_",
                         str(test_timeout),
                         archive_path,
+                        inline_b64,
                     ],
                     {},
                 ),
@@ -277,6 +293,12 @@ class R2EGymTask(vf.Task[R2EGymTaskData, State, R2EGymTaskConfig]):
         except asyncio.TimeoutError:
             trace.record_metric("test_timeout", 1.0)
             return 0.0
+
+        if result.exit_code == _EXIT_RESTORE_FAILED and "R2E_ERROR:" in result.stderr:
+            raise RuntimeError(
+                f"{self.data.instance_id}: failed to restore hidden tests: "
+                f"{(result.stderr or result.stdout)[-500:]}"
+            )
 
         combined = result.stdout
         if result.stderr:

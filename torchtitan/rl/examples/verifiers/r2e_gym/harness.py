@@ -55,9 +55,9 @@ _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 _DEFAULT_WORKSPACE = "/testbed"
 _MAX_OUTPUT_CHARS = 30_000
 _MAX_FILE_BYTES = 10 * 1024 * 1024
-# Cap inline base64 shell writes at 32 KiB so argv stays well below Linux's
-# 128 KiB MAX_ARG_STRLEN even if a remote runtime re-encodes the command.
-_INLINE_WRITE_MAX_BYTES = 32 * 1024
+# Payloads up to 32 KiB (~44 KiB as base64) go inline as one shell argument, well below
+# Linux's 128 KiB MAX_ARG_STRLEN even if a remote runtime re-encodes the command.
+INLINE_ARGV_MAX_BYTES = 32 * 1024
 # An editor call only stats, reads, or writes one file; past 60 s the runtime is stuck.
 _EDITOR_SHELL_TIMEOUT_SECONDS = 60
 _EXIT_MISSING = 3
@@ -241,7 +241,7 @@ class _ToolExecutor:
         """Write UTF-8 text to `path`, returning False if `overwrite=False` and it exists."""
         data = content.encode("utf-8")
 
-        if len(data) <= _INLINE_WRITE_MAX_BYTES:
+        if len(data) <= INLINE_ARGV_MAX_BYTES:
             encoded = base64.b64encode(data).decode("ascii")
             guard = (
                 f'if [ -e "$1" ]; then exit {_EXIT_EXISTS}; fi\n'

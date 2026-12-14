@@ -29,11 +29,11 @@ from torchtitan.rl.examples.verifiers.r2e_gym.harness import (
     _EXIT_EXISTS,
     _EXIT_MISSING,
     _EXIT_TOO_LARGE,
-    _INLINE_WRITE_MAX_BYTES,
     _local_endpoint,
     _MAX_FILE_BYTES,
     _ToolExecutor,
     build_openhands_tools,
+    INLINE_ARGV_MAX_BYTES,
     OpenHandsCodeActHarness,
     OpenHandsCodeActHarnessConfig,
     render_openhands_system_prompt,
@@ -42,6 +42,7 @@ from torchtitan.rl.examples.verifiers.r2e_gym.harness import (
 from torchtitan.rl.examples.verifiers.r2e_gym.taskset import (
     _ARCHIVE_BEGIN,
     _ARCHIVE_END,
+    _EXIT_RESTORE_FAILED,
     grade_r2e_test_output,
     parse_log_pytest,
     R2EGymTask,
@@ -220,11 +221,19 @@ def test_task_setup_hides_and_resolved_grades_and_fails_on_missing_tests() -> No
     )
 
     class _GradingRuntime(_FakeRuntime):
-        def __init__(self, hide_exit: int = 0) -> None:
+        def __init__(
+            self,
+            hide_exit: int = 0,
+            archive_bytes: bytes = b"fake-tarball",
+            restore_exit: int = 0,
+        ) -> None:
             super().__init__()
             self.hide_exit = hide_exit
+            self.archive_bytes = archive_bytes
+            self.restore_exit = restore_exit
 
         async def run(self, command: list[str], env: dict[str, str]) -> ProgramResult:
+            self.commands.append(command)
             script = command[2] if len(command) >= 3 else ""
             if _ARCHIVE_BEGIN in script:
                 if self.hide_exit != 0:
@@ -233,14 +242,29 @@ def test_task_setup_hides_and_resolved_grades_and_fails_on_missing_tests() -> No
                         stdout="",
                         stderr="R2E_ERROR: missing run_tests.sh",
                     )
-                payload = base64.b64encode(b"fake-tarball").decode("ascii")
+                payload = base64.b64encode(self.archive_bytes).decode("ascii")
                 return ProgramResult(
                     exit_code=0,
                     stdout=f"{_ARCHIVE_BEGIN}\n{payload}\n{_ARCHIVE_END}\n",
                     stderr="",
                 )
             if "/root/run_tests.sh" in script:
-                assert any(path.startswith("/tmp/.r2e_tests_") for path in self.files)
+                if self.restore_exit != 0:
+                    return ProgramResult(
+                        exit_code=self.restore_exit,
+                        stdout="",
+                        stderr="R2E_ERROR: could not restore hidden tests",
+                    )
+                archive_path = command[5] if len(command) >= 6 else ""
+                inline_b64 = command[6] if len(command) >= 7 else ""
+                if len(self.archive_bytes) <= INLINE_ARGV_MAX_BYTES:
+                    assert archive_path == ""
+                    assert base64.b64decode(inline_b64) == self.archive_bytes
+                    assert not self.files
+                else:
+                    assert archive_path.startswith("/tmp/.r2e_tests_")
+                    assert inline_b64 == ""
+                    assert self.files[archive_path] == self.archive_bytes
                 return ProgramResult(
                     exit_code=0,
                     stdout=(
@@ -263,10 +287,27 @@ def test_task_setup_hides_and_resolved_grades_and_fails_on_missing_tests() -> No
         trace = _FakeTrace("trace-1")
         runtime = _GradingRuntime()
         await task.setup(trace, runtime)
+        assert len(runtime.commands) == 1
         assert "trace-1" in task._hidden_tests_by_trace
         score = await task.resolved(runtime, trace)
         assert score == 1.0
+        assert len(runtime.commands) == 2
         assert "trace-1" not in task._hidden_tests_by_trace
+
+        # Archives exceeding INLINE_ARGV_MAX_BYTES fall back to runtime.write.
+        large_trace = _FakeTrace("trace-large")
+        large_runtime = _GradingRuntime(
+            archive_bytes=b"x" * (INLINE_ARGV_MAX_BYTES + 1)
+        )
+        await task.setup(large_trace, large_runtime)
+        assert await task.resolved(large_runtime, large_trace) == 1.0
+
+        # Restore failure exit code raises instead of scoring 0.0.
+        corrupt_trace = _FakeTrace("trace-corrupt")
+        corrupt_runtime = _GradingRuntime(restore_exit=_EXIT_RESTORE_FAILED)
+        await task.setup(corrupt_trace, corrupt_runtime)
+        with pytest.raises(RuntimeError, match="failed to restore hidden tests"):
+            await task.resolved(corrupt_runtime, corrupt_trace)
 
         broken_trace = _FakeTrace("trace-broken")
         with pytest.raises(RuntimeError, match="failed to hide R2E-Gym tests"):
@@ -469,7 +510,7 @@ def test_tool_executor_editor_call_counts_on_real_shell(tmp_path: Path) -> None:
 
         big_script = tmp_path / "run_big.sh"
         big_body = "#!/bin/sh\necho old\n" + ("# padding line\n" * 3000)
-        assert len(big_body.encode("utf-8")) > _INLINE_WRITE_MAX_BYTES
+        assert len(big_body.encode("utf-8")) > INLINE_ARGV_MAX_BYTES
         big_script.write_text(big_body)
         os.chmod(big_script, 0o755)
         before = runtime.run_calls
