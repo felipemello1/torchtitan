@@ -96,6 +96,7 @@ def _controller(
             target_offpolicy_steps=1,
             max_offpolicy_steps=None,
             num_prompts_per_train_step=5,
+            warmup_trainer_before_step_1=False,
             num_training_steps=1,
             validation=ValidationConfig(),
         )

@@ -317,6 +317,9 @@ class AsyncLoopConfig(Configurable.Config):
     )
     validation: ValidationConfig = field(default_factory=ValidationConfig)
 
+    warmup_trainer_before_step_1: bool = False
+    """Run ``trainer.warmup()`` concurrently while waiting for the first training batch."""
+
     def __post_init__(self) -> None:
         if self.num_prompts_per_train_step < 1:
             raise ValueError(
@@ -1642,6 +1645,14 @@ class Controller(Configurable):
                 sl.log_trace_span("train_step"),
                 step_timer.record("timing/step/total"),
             ):
+                # `.call()` dispatches immediately on all ranks; awaiting collects replies before
+                # the first real forward_backward call of step 1.
+                warmup_future = (
+                    self.trainer.all_ranks.warmup.call()
+                    if step == self.start_step + 1
+                    and self.config.async_loop.warmup_trainer_before_step_1
+                    else None
+                )
                 # One batch per step, or several with streaming; the step's last batch has ends_step=True.
                 step_start_s = time.perf_counter()
                 step_batches: list[TrainingBatch] = []
@@ -1670,6 +1681,14 @@ class Controller(Configurable):
                         # Shutdown (None) or a failed pull, raised once the step's calls end.
                         if packed is None or isinstance(packed, Exception):
                             break
+
+                        if warmup_future is not None:
+                            with (
+                                sl.log_trace_span("wait_for_trainer_warmup"),
+                                step_timer.record("timing/step/warmup_trainer"),
+                            ):
+                                await warmup_future
+                            warmup_future = None
 
                         if packed.ends_step:
                             # Policy age is computed HERE, at consumption time, against the live trainer version, so

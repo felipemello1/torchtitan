@@ -64,6 +64,7 @@ from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.generator.vllm.config import VLLMCudaGraphConfig
 from torchtitan.rl.generator.vllm.engine import VLLMEngine
+from torchtitan.rl.generator.vllm.session_kv_holder import VLLMSessionKVHolder
 from torchtitan.rl.observability.metrics import MetricsProcessor
 from torchtitan.rl.rollout.advantage import AdvantageEstimator
 from torchtitan.rl.rollout.data import IterableRolloutDataLoader
@@ -187,6 +188,7 @@ def _build_mlperf_config(
     generator_load_checkpoint: bool = True,
     cuda_graph_capture_sizes: list[int] | None = None,
     kv_cache_dtype: str = "auto",
+    session_kv_holder: VLLMSessionKVHolder.Config | None = None,
 ) -> Controller.Config:
     """Shared MLPerf R2E-Gym Qwen3.5 GRPO controller config builder."""
     max_context_length = 65536
@@ -294,6 +296,7 @@ def _build_mlperf_config(
                     mode="FULL", capture_sizes=cuda_graph_capture_sizes
                 ),
                 kv_cache_dtype=kv_cache_dtype,
+                session_kv_holder=session_kv_holder,
             ),
             parallelism=generator_parallelism,
             dist_moe_runtime=(
@@ -419,6 +422,7 @@ def rl_grpo_qwen3_5_397b_a17b_mlperf(
     *,
     hf_assets_path: str = "./assets/hf/Qwen3.5-397B-A17B",
     num_generators: int = 4,
+    trainer_expert_parallel_degree: int = 16,
     generator_dist_moe_transform: DistMoeTransform | None = None,
     trainer_dist_moe_transform: DistMoeTransform | None = None,
     num_training_steps: int = 11,
@@ -427,6 +431,8 @@ def rl_grpo_qwen3_5_397b_a17b_mlperf(
     val_steps: int = 251,
     kv_cache_dtype: str = "auto",
     cuda_graph_capture_sizes: list[int] | None = None,
+    session_kv_holder: VLLMSessionKVHolder.Config | None = None,
+    enable_session_kv_holder: bool = True,
 ) -> Controller.Config:
     """Official MLPerf v6.1 Qwen3.5-397B-A17B R2E-Gym recipe on 64 GPUs (32T + 32G).
 
@@ -440,7 +446,9 @@ def rl_grpo_qwen3_5_397b_a17b_mlperf(
     full_attn_blocks = [f"layers.{i}" for i in range(3, 60, 4)]
     gen_moe = generator_dist_moe_transform or DistMoeTransform(
         expert_precision="mxfp8",
-        block_scaled_config=dist_moe.BlockScaledConfig(pipeline="mega"),
+        block_scaled_config=dist_moe.BlockScaledConfig(
+            pipeline="mega", fast_math=True
+        ),
         mxfp8_mega_fused_inference=True,
     )
     trn_moe = trainer_dist_moe_transform or DistMoeTransform(
@@ -458,7 +466,7 @@ def rl_grpo_qwen3_5_397b_a17b_mlperf(
             data_parallel_shard_degree=16,
             tensor_parallel_degree=2,
             enable_sequence_parallel=True,
-            expert_parallel_degree=16,
+            expert_parallel_degree=trainer_expert_parallel_degree,
         ),
         generator_parallelism=InferenceParallelismConfig(
             data_parallel_degree=8,
@@ -505,4 +513,9 @@ def rl_grpo_qwen3_5_397b_a17b_mlperf(
             cuda_graph_capture_sizes or list(_MLPERF_397B_CUDAGRAPH_SIZES)
         ),
         kv_cache_dtype=kv_cache_dtype,
+        session_kv_holder=(
+            session_kv_holder
+            if session_kv_holder is not None
+            else (VLLMSessionKVHolder.Config() if enable_session_kv_holder else None)
+        ),
     )

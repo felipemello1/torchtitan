@@ -23,7 +23,12 @@ from torchtitan.config import Configurable, PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.models.base.model import BaseModel
-from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
+from torchtitan.models.common.aux_loss import (
+    aux_loss_denominators,
+    collect_aux_loss_metrics,
+)
+from torchtitan.models.common.config_utils import decoder_vocab_size
+from torchtitan.models.common.mtp import get_mtp_token_counts
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
@@ -277,6 +282,62 @@ class Trainer(Configurable):
             }
         )
         return out
+
+    @sl.log_trace_span("trainer_warmup")
+    async def warmup(self) -> None:
+        """Compile forward/backward kernels on one synthetic microbatch without changing state."""
+        engine = self.engine
+        if engine.parallelism_context.pp_enabled:
+            raise ValueError(
+                "Trainer.warmup() requires pipeline_parallel_degree == 1; "
+                f"got pp={engine.parallelism_context.pp}"
+            )
+        num_tokens = self.config.training.num_tokens_per_microbatch_per_dp_rank
+        vocab_size = decoder_vocab_size(self.config.model)
+        rng = torch.Generator(device="cpu").manual_seed(12345 + self.dp_rank)
+        token_ids = torch.randint(1, vocab_size, (num_tokens,), generator=rng)
+        labels = torch.randint(1, vocab_size, (num_tokens,), generator=rng)
+        max_ctx = getattr(self.config.model, "max_context_length", num_tokens)
+        doc_len = min(max(1, num_tokens // 4), max_ctx)
+        positions = torch.arange(num_tokens, dtype=torch.int64) % doc_len
+        padding_mask = torch.zeros(num_tokens, dtype=torch.bool)
+        loss_mask = torch.zeros(num_tokens, dtype=torch.bool)
+        loss_mask[-max(1, num_tokens // 5) :] = True
+        loss_tok, routing_tok = get_mtp_token_counts(
+            target_mask=loss_mask,
+            positions=positions,
+            padding_mask=padding_mask,
+            num_mtp_layers=0,
+        )
+        synthetic = TrainingMicrobatch(
+            input=token_ids,
+            labels=labels,
+            positions=positions,
+            padding_mask=padding_mask,
+            loss_token_count=loss_tok,
+            routing_token_counts=routing_tok,
+            generator_logprobs=torch.full((num_tokens,), -1.0, dtype=torch.float32),
+            temperature=torch.ones(num_tokens, dtype=torch.float32),
+            loss_mask=loss_mask,
+            advantages=torch.zeros(num_tokens, dtype=torch.float32),
+        )
+        denom = aux_loss_denominators(routing_tok * self.dp_size, loss_tok * self.dp_size)
+        saved_ntokens = engine.ntokens_seen
+        try:
+            engine.forward_backward(
+                microbatch_groups=[[synthetic]],
+                aux_loss_denominators=denom,
+            )
+        finally:
+            # Reset step-accumulation flags so the first real forward_backward zeroes grads
+            # and counts only real loss tokens.
+            engine._step_started = False
+            engine.local_loss_token_count = 0
+            engine.ntokens_seen = saved_ntokens
+        engine.device_memory_monitor.reset_peak_stats()
+        logger.info(
+            f"Trainer warmup forward/backward complete (num_tokens={num_tokens})"
+        )
 
     @sl.log_trace_span("forward_backward")
     async def forward_backward(

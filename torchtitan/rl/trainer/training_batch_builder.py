@@ -129,6 +129,7 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
             "temperature": self.temperature,
             "loss_mask": self.loss_mask,
             "advantages": self.advantages,
+            "sequence_ids": (self.positions == 0).cumsum(dim=0, dtype=torch.int32),
         }
         if self.generator_topk_token_ids is not None:
             token_ids_key, logprobs_key = self._row_keys()
@@ -355,6 +356,9 @@ class TrainingBatchBuilder(Configurable):
                 Needs: no SDC replay and no whole-step accelerator graph (config check; both capture
                 one call per step).
         """
+        stream_queued_microbatches: int = 1
+        """Minimum number of full microbatch groups ready before streaming a partial step
+        (e.g. 3 preserves FFD packing density while keeping overlap high)."""
         training_sample_builder: TrainingSampleBuilder.Config = field(
             default_factory=TrainingSampleBuilder.Config
         )
@@ -418,6 +422,7 @@ class TrainingBatchBuilder(Configurable):
         self._groups_for_next_batch: list[TrainingSampleGroup] = []
         self._num_consecutive_zero_output_groups = 0
         self._stream_microbatches = config.stream_microbatches
+        self._stream_queued_microbatches = config.stream_queued_microbatches
         # Streaming: this step's samples that no batch has sent yet, and the microbatches, loss
         # tokens and encoded images sent so far.
         self._unsent_training_samples: list[TrainingSample] = []
@@ -619,7 +624,7 @@ class TrainingBatchBuilder(Configurable):
         if sum(map(len, bins[num_sent_bins:])) < num_bins_per_microbatch_group:
             num_sent_bins -= num_bins_per_microbatch_group
 
-        if num_sent_bins <= 0:
+        if num_sent_bins < self._stream_queued_microbatches * num_bins_per_microbatch_group:
             return None
 
         streamed_training_samples = [
