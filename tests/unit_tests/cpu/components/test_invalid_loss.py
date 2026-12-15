@@ -49,6 +49,8 @@ class TestInvalidLoss(unittest.TestCase):
         trainer.device = torch.device("cpu")
         trainer.num_completed_steps = 1
         trainer.ntokens_seen = 0
+        trainer._step_started = False
+        trainer._forward_backward_captures_whole_step = False
         trainer.garbage_collector = MagicMock()
         trainer._deferred_cuda_graph_options = None
         trainer.model_config = SimpleNamespace(mtp_layers=None)
@@ -99,7 +101,7 @@ class TestInvalidLoss(unittest.TestCase):
                 labels=labels,
                 positions=torch.arange(3),
                 padding_mask=torch.zeros(3, dtype=torch.bool),
-                loss_token_counts=torch.tensor(2),
+                loss_token_count=torch.tensor(2),
                 routing_token_counts=torch.tensor([3]),
             )
 

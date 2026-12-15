@@ -72,22 +72,13 @@ def get_mtp_token_counts(
     padding_mask: torch.Tensor,
     num_mtp_layers: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return loss-token and routed-token counts for the main and MTP depths.
+    """Return the loss-token count and the routed-token counts of the main and MTP depths.
 
-    Both are ``[1 + num_mtp_layers]``, except that the loss count is a scalar without MTP
-    layers, as the loss expects.
+    Every depth's loss is divided by the main loss-token count, so only routing is
+    counted per depth.
     """
-    loss_token_counts = [target_mask.sum()]
     routing_token_counts = [(~padding_mask).sum()]
     for depth in range(1, num_mtp_layers + 1):
-        shifted_target_mask = roll_mtp_sequence(
-            target_mask,
-            shift=depth,
-            positions=positions,
-            padding_mask=padding_mask,
-            fill_value=False,
-        )
-        assert isinstance(shifted_target_mask, torch.Tensor)
         _, routing_mask = roll_mtp_sequence(
             padding_mask,
             shift=depth,
@@ -96,11 +87,8 @@ def get_mtp_token_counts(
             fill_value=True,
             return_valid_mask=True,
         )
-        loss_token_counts.append(shifted_target_mask.sum())
         routing_token_counts.append(routing_mask.sum())
-    if num_mtp_layers == 0:
-        return loss_token_counts[0], torch.stack(routing_token_counts)
-    return torch.stack(loss_token_counts), torch.stack(routing_token_counts)
+    return target_mask.sum(), torch.stack(routing_token_counts)
 
 
 class MTPDecoder(Decoder):
@@ -262,7 +250,7 @@ class MTPDecoder(Decoder):
         parallelism_context: ParallelismContext,
         parallelism: ParallelismConfig,
         max_num_documents: int | None = None,
-        global_routing_token_counts: torch.Tensor | None = None,
+        aux_loss_denominators: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> tuple[
         torch.Tensor | tuple[torch.Tensor, ...],
@@ -277,7 +265,7 @@ class MTPDecoder(Decoder):
                 parallelism_context=parallelism_context,
                 parallelism=parallelism,
                 max_num_documents=max_num_documents,
-                global_routing_token_counts=global_routing_token_counts,
+                aux_loss_denominators=aux_loss_denominators,
                 **kwargs,
             )
         del kwargs
@@ -341,7 +329,7 @@ class MTPDecoder(Decoder):
         loss_kwargs = {name: input_dict.pop(name) for name in loss_kwargs}
         main_tokens = input_dict.pop("input")
         main_labels = input_dict.pop("labels")
-        input_dict["aux_loss_denominators"] = global_routing_token_counts
+        input_dict["aux_loss_denominators"] = aux_loss_denominators
         input_tokens = (
             main_tokens,
             *(input_dict.pop(f"mtp_input_tokens_{depth}") for depth in depths),
@@ -378,10 +366,14 @@ class MTPLossWrapper(Loss[tuple[torch.Tensor, ...]]):
         self,
         pred: tuple[torch.Tensor, ...],
         labels: tuple[torch.Tensor, ...],
-        global_loss_token_counts: torch.Tensor | None = None,
         **loss_inputs: Any,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Compute the weighted objective from aligned prediction/label pairs."""
+        """Compute the weighted objective from aligned prediction/label pairs.
+
+        Every depth's loss is a sum; the engine divides all of them by the main
+        objective's loss-token count, as the DeepSeek-V3 report divides every
+        depth by the input length T (eq. 24).
+        """
         del loss_inputs
         if not isinstance(pred, tuple) or not isinstance(labels, tuple):
             raise ValueError("MTPLossWrapper expects prediction and labels tuples.")
@@ -397,27 +389,7 @@ class MTPLossWrapper(Loss[tuple[torch.Tensor, ...]]):
                 "prediction."
             )
         mtp_weight = self.mtp_scale / num_mtp_layers
-        if global_loss_token_counts is not None and global_loss_token_counts.ndim != 1:
-            raise ValueError(
-                "MTPLossWrapper requires a per-objective "
-                "global_loss_token_counts vector."
-            )
-        if (
-            global_loss_token_counts is not None
-            and global_loss_token_counts.numel() != len(pred)
-        ):
-            raise ValueError(
-                "MTPLossWrapper requires one denominator per prediction, "
-                f"got {global_loss_token_counts.numel()} for {len(pred)} predictions."
-            )
-        if global_loss_token_counts is None:
-            loss_token_counts: tuple[torch.Tensor | None, ...] = (None,) * len(pred)
-        else:
-            with spmd.no_typecheck():
-                loss_token_counts = tuple(
-                    count.clamp_min(1) for count in global_loss_token_counts.unbind()
-                )
-        main_loss, main_metrics = self.loss_fn(pred[0], labels[0], loss_token_counts[0])
+        main_loss, main_metrics = self.loss_fn(pred[0], labels[0])
         metrics = {"mtp/main/loss/mean": main_loss.detach()}
         metrics.update(
             {f"mtp/main/{key}": value for key, value in main_metrics.items()}
@@ -432,11 +404,7 @@ class MTPLossWrapper(Loss[tuple[torch.Tensor, ...]]):
         for depth, (mtp_pred, mtp_labels) in enumerate(
             zip(pred[1:], labels[1:], strict=True), 1
         ):
-            depth_loss, depth_metrics = self.loss_fn(
-                mtp_pred,
-                mtp_labels,
-                loss_token_counts[depth],
-            )
+            depth_loss, depth_metrics = self.loss_fn(mtp_pred, mtp_labels)
             mtp_loss = mtp_loss + depth_loss * mtp_weight
             metrics[f"mtp/depth-{depth}/loss/mean"] = depth_loss.detach()
             metrics.update(

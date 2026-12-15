@@ -11,9 +11,11 @@
 
 import contextlib
 import logging
+import operator
 import time
 from collections import Counter, defaultdict
 
+from torchtitan.components.loss import loss_metric_reduce_op
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import Rollout, RolloutStatus
 
@@ -56,29 +58,50 @@ class MetricsTimer:
         ]
 
 
+def forward_backward_wait_and_busy_seconds(
+    step_start_s: float, calls: list[tuple[float, float]]
+) -> tuple[float, float]:
+    """The trainer's total wait for batches and its total forward/backward time in one step, from each
+    forward_backward call's (sent, finished) times. The trainer runs its calls in order, so a call sent
+    while the previous one runs starts when that one finishes.
+
+    Example:
+        # Each call takes 3 s. Batch 2 is sent at t=1, while call 1 runs; batch 3 at t=10.
+        forward_backward_wait_and_busy_seconds(0.0, [(0.0, 3.0), (1.0, 6.0), (10.0, 13.0)])
+        # -> (4.0, 9.0): waits 0 + 0 + 4, forward/backward 3 + 3 + 3
+    """
+    wait_s = busy_s = 0.0
+    previous_end_s = step_start_s
+    for sent_s, finished_s in calls:
+        start_s = max(sent_s, previous_end_s)
+        wait_s += start_s - previous_end_s
+        busy_s += finished_s - start_s
+        previous_end_s = finished_s
+    return wait_s, busy_s
+
+
+_REDUCE_FNS = {"sum": operator.add, "max": max, "min": min}
+
+
 def combine_microbatch_metrics(
     microbatch_metrics: list[dict[str, float]],
 ) -> dict[str, float]:
-    """Combine per-microbatch loss metrics over the grad-accumulation: mean/frac keys are pre-normalized
-    by num_global_valid_tokens so summing them reconstructs the global value. For keys ending in "max",
-    the max value is taken.
+    """Combine per-microbatch loss metrics over the grad-accumulation with `loss_metric_reduce_op`:
+    mean/frac keys are token sums, so they add up (`divide_token_sum_metrics` turns them into means);
+    max/min keys take the max/min.
 
     Example:
-        # already normalized by num_global_valid_tokens
-        combine_microbatch_metrics([{"loss/ratio_clipped_frac": 0.1, "x/max": 2.0},
-                                    {"loss/ratio_clipped_frac": 0.2, "x/max": 5.0}])
-        # output
-        # -> {"loss/ratio_clipped_frac": 0.3, "x/max": 5.0}
+        combine_microbatch_metrics([{"loss/ratio_clipped_frac": 1.0, "x/max": 2.0},
+                                    {"loss/ratio_clipped_frac": 2.0, "x/max": 5.0}])
+        # -> {"loss/ratio_clipped_frac": 3.0, "x/max": 5.0}
     """
     combined: dict[str, float] = {}
     for microbatch in microbatch_metrics:
         for key, value in microbatch.items():
-            if key not in combined:
-                combined[key] = value
-            elif key.endswith("/max"):
-                combined[key] = max(combined[key], value)
-            elif key.endswith(("/mean", "_mean", "/frac", "_frac")):
-                combined[key] += value
+            reduce = _REDUCE_FNS[loss_metric_reduce_op(key)]
+            combined[key] = (
+                value if key not in combined else reduce(combined[key], value)
+            )
     return combined
 
 

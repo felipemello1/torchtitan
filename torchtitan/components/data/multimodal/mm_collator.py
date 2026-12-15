@@ -337,7 +337,7 @@ class MultiModalCollator(Collator):
                 video_token_id=special_tokens["video_id"],
             )
 
-        loss_token_counts, routing_token_counts = get_mtp_token_counts(
+        loss_token_count, routing_token_counts = get_mtp_token_counts(
             target_mask=labels != IGNORE_INDEX,
             positions=positions,
             padding_mask=padding_mask,
@@ -348,7 +348,7 @@ class MultiModalCollator(Collator):
             labels=labels,
             positions=positions,
             padding_mask=padding_mask,
-            loss_token_counts=loss_token_counts,
+            loss_token_count=loss_token_count,
             routing_token_counts=routing_token_counts,
             model_kwargs=model_kwargs,
         )

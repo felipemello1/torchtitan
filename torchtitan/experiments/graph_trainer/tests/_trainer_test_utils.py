@@ -113,6 +113,8 @@ def build_minimal_trainer(
     engine.num_completed_steps = 0
     engine.sdc_replayer = None
     engine._accelerator_graph_per_microbatch_group_enabled = False
+    engine._step_started = False
+    engine._forward_backward_captures_whole_step = False
     engine.garbage_collector = SimpleNamespace(run=lambda _step: False)
     engine.optim = SimpleNamespace(zero_grad=model.zero_grad)
     engine.loss_metrics = {}
@@ -169,7 +171,6 @@ def build_minimal_trainer(
                     engine._traced_step = minimal_fx_tracer(fwd_bwd_fn, module=model,)(
                         inputs,
                         labels,
-                        loss_kwargs["global_loss_token_counts"],
                         model_kwargs,
                     )
                 if trainer.config.compile.enable_passes:
@@ -199,7 +200,6 @@ def build_minimal_trainer(
             outputs = engine._test_graph_call(
                 inputs,
                 labels,
-                loss_kwargs["global_loss_token_counts"],
                 model_kwargs,
             )
             params = tuple(
@@ -212,9 +212,7 @@ def build_minimal_trainer(
             )
             return outputs[0]
 
-        def run_direct_graph_accumulation(
-            microbatch_groups, global_loss_token_counts
-        ) -> LossAndMetrics:
+        def run_direct_graph_accumulation(microbatch_groups) -> LossAndMetrics:
             """Run all groups through the test's unsplit graph adapter."""
             accumulated_loss = None
             loss_metrics = []
@@ -223,7 +221,7 @@ def build_minimal_trainer(
                     inputs=inputs,
                     labels=labels,
                     model_kwargs=model_kwargs,
-                    loss_kwargs={"global_loss_token_counts": global_loss_token_counts},
+                    loss_kwargs={},
                 ).detach()
                 if accumulated_loss is None:
                     accumulated_loss = loss.clone()

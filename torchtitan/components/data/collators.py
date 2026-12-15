@@ -90,7 +90,7 @@ class TextCollator(Collator):
             dtypes={"input_ids": torch.int64, "labels": torch.int64},
             pin_memory=HAS_PIN_MEMORY,
         )
-        loss_token_counts, routing_token_counts = get_mtp_token_counts(
+        loss_token_count, routing_token_counts = get_mtp_token_counts(
             target_mask=packed["labels"] != IGNORE_INDEX,
             positions=packed["positions"],
             padding_mask=packed["padding_mask"],
@@ -101,6 +101,6 @@ class TextCollator(Collator):
             labels=packed["labels"],
             positions=packed["positions"],
             padding_mask=packed["padding_mask"],
-            loss_token_counts=loss_token_counts,
+            loss_token_count=loss_token_count,
             routing_token_counts=routing_token_counts,
         )

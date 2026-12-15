@@ -86,7 +86,6 @@ def _expected_logit_gradient(
     total, _ = loss(
         logits,
         labels,
-        None,
         generator_logprobs=generator_logprobs,
         temperature=torch.full((vocab_size,), 0.7),
         advantages=torch.full((vocab_size,), advantage),
@@ -143,7 +142,6 @@ def _expected_kept_set_gradient(
     total, _ = loss(
         logits,
         kept_ids,
-        None,
         generator_logprobs=generator_kept_logprobs,
         temperature=torch.full((num_kept,), 0.7),
         advantages=torch.full((num_kept,), advantage),
@@ -269,7 +267,7 @@ def test_score_centering_is_a_bitwise_noop_when_the_generator_matches(name) -> N
         (_with_score_centering(base, num_topk).build(), topk_kwargs),
     ):
         x = logits.clone().requires_grad_(True)
-        value, metrics = loss(x, labels, torch.tensor(num_tokens), **kwargs, **extra)
+        value, metrics = loss(x, labels, **kwargs, **extra)
         value.backward()
         results.append((value.detach(), x.grad, metrics))
 

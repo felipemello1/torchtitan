@@ -57,7 +57,7 @@ TrainingBatchBuilder (own process)                   training_batch_queue
                                                                          v
 _trainer_loop
 +----------------------------------------------------------------------------------------------------------+
-| train batch -> optim -> push/pull weights -> buffer.release_active_groups(num_prompts_per_train_step)     |
+| train batches -> optim -> push/pull weights -> buffer.release_active_groups(num_prompts_per_train_step)   |
 +----------------------------------------------------------------------------------------------------------+
 
 Backpressure (each loop: what it consumes/produces, and what gates each side):
@@ -85,6 +85,9 @@ _trainer_loop
   consumes: a TrainingBatch (training_batch_queue.get)
     waits for:    a TrainingBatch in the queue
     unblocked by: _training_batch_builder_loop training_batch_queue.put()
+  produces: forward_backward calls to the trainer, each sent while the previous one runs
+    waits for:    the call before the previous one to finish (at most 2 in flight)
+    unblocked by: the trainer finishing that call
 """
 
 import asyncio
@@ -96,15 +99,16 @@ import math
 import os
 import time
 import warnings
+from collections.abc import Awaitable
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 # Allocator defaults are applied by apply_env_defaults() (torchtitan/rl/_env.py),
 # which the RL entry points call before importing torch.
-import torch  # noqa: F401
+import torch
 
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
-from torchtitan.components.loss import ChunkedLossWrapper
+from torchtitan.components.loss import ChunkedLossWrapper, divide_token_sum_metrics
 from torchtitan.components.renderer import RendererConfig
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import (
@@ -114,13 +118,16 @@ from torchtitan.config import (
     PrecisionConfig,
 )
 from torchtitan.config.format import format_config
+from torchtitan.models.common.aux_loss import aux_loss_denominators
 from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.system import ActorSystem, TrainerHandle
 from torchtitan.rl.controller.metrics import (
+    combine_microbatch_metrics,
     compute_perf_ratio_metrics,
     compute_policy_age_metrics,
     compute_rollout_metrics,
+    forward_backward_wait_and_busy_seconds,
     MetricsTimer,
 )
 from torchtitan.rl.controller.work_buffer import (
@@ -515,6 +522,24 @@ class Controller(Configurable):
                     "disable_accelerator_graphs=True) to read them during training.",
                     stacklevel=2,
                 )
+            if self.async_loop.training_batch_builder.stream_microbatches:
+                training = self.trainer.training
+                # TODO: allow streaming with SDC replay (restore must put back the gradients a call
+                # starts with) and with whole-step graphs (one graph per call). Each needs a GPU run.
+                # The check reads the config only, so it also rejects graphs the backend would skip.
+                if self.trainer.sdc_replayer is not None or not (
+                    training.disable_accelerator_graphs
+                    or training.accelerator_graph_per_microbatch_group
+                ):
+                    raise ValueError(
+                        "async_loop.training_batch_builder.stream_microbatches needs trainer.sdc_replayer=None "
+                        "and trainer.training.disable_accelerator_graphs=True or "
+                        "trainer.training.accelerator_graph_per_microbatch_group=True, got "
+                        f"sdc_replayer set={self.trainer.sdc_replayer is not None}, "
+                        f"disable_accelerator_graphs={training.disable_accelerator_graphs}, "
+                        "accelerator_graph_per_microbatch_group="
+                        f"{training.accelerator_graph_per_microbatch_group}."
+                    )
             # TODO: read RDMA microbatches in pipeline-step groups.
             if (
                 self.async_loop.training_batch_builder.rdma_min_tensor_bytes is not None
@@ -1151,7 +1176,8 @@ class Controller(Configurable):
             window_size=window_size,
         )
 
-        # training_batch_queue
+        # training_batch_queue: one TrainingBatch per item. A streamed step is several items;
+        # its last has ends_step=True.
         training_batch_queue: asyncio.Queue[
             TrainingBatch | Exception | None
         ] = asyncio.Queue(maxsize=1)
@@ -1452,8 +1478,20 @@ class Controller(Configurable):
         *,
         num_training_steps: int,
     ) -> None:
-        """Run num_training_steps optimizer steps: train one packed batch, push the trainer's model
-        state dict, then pull it into the generators, log metrics.
+        """Run num_training_steps optimizer steps: train the step's packed batches, push the trainer's
+        model state dict, then pull it into the generators, log metrics.
+
+        A step has one batch, or several with `stream_microbatches`: forward/backward starts on the
+        first batch while later groups are still generating, and the losses are sums until the
+        optimizer step divides the gradients by the step's loss-token count.
+
+            Batcher:  [batch 1]       [batch 2]             [batch 3, ends_step]
+            Trainer:      [fwd/bwd 1]     [fwd/bwd 2]            [fwd/bwd 3] [optimizer]
+
+        Each batch is sent as soon as it arrives, while the previous call runs (at most 2 calls in
+        flight), so the trainer receives batch 2's microbatches during fwd/bwd 1 and starts it right
+        after.
+        A failed call stops the step at once.
 
         The pull of policy N overlaps forward/backward N+1; the push before it does not:
 
@@ -1472,11 +1510,15 @@ class Controller(Configurable):
 
         A failed pull puts its error into `training_batch_queue`, so this loop raises it at
         its next wait for a batch instead of waiting forever. If that batch is already queued, the
-        error is raised where this loop awaits the pull instead.
+        error is raised where this loop awaits the pull instead, or, mid-step with streaming, before
+        the wait for the step's next batch.
 
         consumes: a TrainingBatch (training_batch_queue.get)
             waits for:    a TrainingBatch in the queue
             unblocked by: _training_batch_builder_loop training_batch_queue.put()
+        produces: forward_backward calls to the trainer, each sent while the previous one runs
+            waits for:    the call before the previous one to finish (at most 2 in flight)
+            unblocked by: the trainer finishing that call
         """
         # The previous step's pull, returning its wall time; None before the first.
         pull_task: asyncio.Task[float] | None = None
@@ -1494,12 +1536,90 @@ class Controller(Configurable):
                 sl.log_trace_span("train_step"),
                 step_timer.record("timing/step/total"),
             ):
-                # Waits for a TrainingBatch to be ready (or None on shutdown).
-                with (
-                    sl.log_trace_span("wait_for_training_batch"),
-                    step_timer.record("timing/step/wait_for_training_batch"),
-                ):
-                    packed = await training_batch_queue.get()
+                # One batch per step, or several with streaming; the step's last batch has ends_step=True.
+                step_start_s = time.perf_counter()
+                step_batches: list[TrainingBatch] = []
+                # One task per forward_backward call; it returns the call's metrics and (sent, finished) times.
+                forward_backward_tasks: list[
+                    asyncio.Task[tuple[dict[str, float], tuple[float, float]]]
+                ] = []
+
+                # A failed call cancels the wait for the next batch and the other calls, then raises.
+                async with asyncio.TaskGroup() as forward_backward_calls:
+                    while not step_batches or not step_batches[-1].ends_step:
+                        # A pull that failed while a batch filled the queue left its error out of the
+                        # queue; the step's later batches may need the groups that pull would admit.
+                        if (
+                            pull_task is not None
+                            and pull_task.done()
+                            and pull_task.exception() is not None
+                        ):
+                            packed = pull_task.exception()
+                        else:
+                            # The controller's wait for the next TrainingBatch (or None on shutdown). The
+                            # trainer may still be computing meanwhile; its own wait is computed below.
+                            with sl.log_trace_span("wait_for_training_batch"):
+                                packed = await training_batch_queue.get()
+
+                        # Shutdown (None) or a failed pull, raised once the step's calls end.
+                        if packed is None or isinstance(packed, Exception):
+                            break
+
+                        if packed.ends_step:
+                            # Policy age is computed HERE, at consumption time, against the live trainer version, so
+                            # it is faithful to what this step trains on -- not the version when the batch was packed.
+                            # The step's last batch holds every sample's version.
+                            policy_age_panel = compute_policy_age_metrics(
+                                trainer_policy_version=self._trainer_policy_version,
+                                min_policy_versions=packed.min_policy_versions,
+                                target_offpolicy_steps=(
+                                    self.config.async_loop.target_offpolicy_steps
+                                ),
+                                max_offpolicy_steps=self.config.async_loop.max_offpolicy_steps,
+                            )
+
+                        if len(forward_backward_tasks) >= 2:
+                            # At most 2 calls in flight: one runs while the next one's microbatches
+                            # arrive. Calls finish in order, so wait for the one before the last.
+                            # asyncio.wait returns without raising, so the group raises a failed call once.
+                            await asyncio.wait([forward_backward_tasks[-2]])
+
+                        # R / N (routed tokens per loss token) of the step's batches sent so far, this one
+                        # included: exact for the step's last call, an estimate for earlier ones (`aux_loss.py`).
+                        sent_batches = [*step_batches, packed]
+                        call_aux_loss_denominators = aux_loss_denominators(
+                            sum(batch.routing_token_counts for batch in sent_batches),
+                            torch.tensor(
+                                sum(batch.num_loss_tokens for batch in sent_batches)
+                            ),
+                        )
+
+                        # TODO: the step's first call's first read is never hidden (~0.5 GB/s per rank, 4 ranks
+                        # over TCP). Sending its RDMAMicrobatches during the previous optim_step would hide it.
+                        sent_s = time.perf_counter()
+                        # `.call` sends now, so each rank gets its calls in order.
+                        # Send each DP rank only its column of the grid.
+                        calls_by_dp_rank = [
+                            trainer_at_dp_rank.forward_backward.call(
+                                [
+                                    [row[dp_rank] for row in group]
+                                    for group in packed.microbatch_groups
+                                ],
+                                call_aux_loss_denominators,
+                            )
+                            for dp_rank, trainer_at_dp_rank in enumerate(
+                                self.trainer.by_dp_rank
+                            )
+                        ]
+                        forward_backward_tasks.append(
+                            forward_backward_calls.create_task(
+                                self._wait_for_forward_backward(
+                                    calls_by_dp_rank, sent_s=sent_s
+                                )
+                            )
+                        )
+                        step_batches.append(packed)
+                    # Leaving the group waits for every call, also when the builder closed mid-step.
 
                 # A failed pull put its error here (`_pull_model_state_dict_and_release_groups`).
                 if isinstance(packed, Exception):
@@ -1510,57 +1630,25 @@ class Controller(Configurable):
                     )
                     break
 
-                # Policy age is computed HERE, at consumption time, against the live trainer version, so it is
-                # faithful to what this step trains on -- not the version when the batch was packed.
-                policy_age_panel = compute_policy_age_metrics(
-                    trainer_policy_version=self._trainer_policy_version,
-                    min_policy_versions=packed.min_policy_versions,
-                    target_offpolicy_steps=(
-                        self.config.async_loop.target_offpolicy_steps
-                    ),
-                    max_offpolicy_steps=self.config.async_loop.max_offpolicy_steps,
+                forward_backward_results = [
+                    task.result() for task in forward_backward_tasks
+                ]
+                wait_s, forward_backward_s = forward_backward_wait_and_busy_seconds(
+                    step_start_s, [times_s for _, times_s in forward_backward_results]
                 )
-
-                # TODO(async): can't stream microbatches (interleave pack->train) -- the loss is normalized by
-                #   global counts over ALL microbatches, needed before any fwd/bwd. To
-                #   support streaming, accumulate raw loss/token counts across microbatches and scale before optimizer.
-                with (
-                    sl.log_trace_span("forward_backward"),
-                    step_timer.record("timing/step/forward_backward"),
-                ):
-                    # TODO: each rank's first read is never hidden (~0.5 GB/s per rank, 4 ranks over TCP).
-                    # Sending the RDMAMicrobatches during the previous optim_step would hide it.
-                    # Send each DP rank only its column of the grid.
-                    fwd_bwd_results = await asyncio.gather(
-                        *(
-                            trainer_at_dp_rank.forward_backward.call(
-                                [
-                                    [row[dp_rank] for row in group]
-                                    for group in packed.microbatch_groups
-                                ],
-                                packed.global_loss_token_counts,
-                                packed.global_routing_token_counts,
-                            )
-                            for dp_rank, trainer_at_dp_rank in enumerate(
-                                self.trainer.by_dp_rank
-                            )
-                        )
-                    )
-                    # Under PP, only trainer ranks holding the last stage
-                    # compute the loss; the others return None.
-                    fwd_bwd_metrics = next(
-                        rank_metrics
-                        for rank_metrics in fwd_bwd_results[0].values()
-                        if rank_metrics is not None
-                    )
-                    # Every rank has read its column. A failed step skips this (other ranks' reads may
-                    # still be in flight) and ends the run.
-                    # Not awaited: it would wait behind an in-flight add_group.
-                    self.training_batch_builder.maybe_release_oldest_batch.broadcast()
-
-                    if not math.isfinite(fwd_bwd_metrics["loss/mean"]):
-                        logger.error("Loss is NaN/Inf; training diverged")
-                        break
+                # Losses and their mean/frac metrics are sums over the step's calls; divide once.
+                step_num_loss_tokens = sum(
+                    batch.num_loss_tokens for batch in step_batches
+                )
+                fwd_bwd_metrics = divide_token_sum_metrics(
+                    combine_microbatch_metrics(
+                        [metrics for metrics, _ in forward_backward_results]
+                    ),
+                    step_num_loss_tokens,
+                )
+                if not math.isfinite(fwd_bwd_metrics["loss/mean"]):
+                    logger.error("Loss is NaN/Inf; training diverged")
+                    break
 
                 with (
                     sl.log_trace_span("optim_step"),
@@ -1616,7 +1704,12 @@ class Controller(Configurable):
 
             # TODO(metrics): See if metrics are being computed at the right place. E.g. should we put all
             # rollout related metrics here, or move all of them to the rollouter.
-            time_metrics = step_timer.flush()
+            time_metrics = [
+                *step_timer.flush(),
+                # The trainer's wait for batches and its forward/backward time this step.
+                m.Metric("timing/step/wait_for_training_batch", m.Mean(wait_s)),
+                m.Metric("timing/step/forward_backward", m.Mean(forward_backward_s)),
+            ]
             with sl.log_trace_span("metrics_log"):
                 self.metrics_processor.log(
                     step=step,
@@ -1646,9 +1739,7 @@ class Controller(Configurable):
                             m.NoReduce(pull_s),
                         ),
                         *compute_perf_ratio_metrics(
-                            num_global_valid_tokens=int(
-                                packed.global_loss_token_counts.reshape(-1)[0]
-                            ),
+                            num_global_valid_tokens=step_num_loss_tokens,
                             time_metrics=time_metrics,
                         ),
                     ],
@@ -1660,6 +1751,27 @@ class Controller(Configurable):
         # (`validate_after_training`).
         if pull_task is not None:
             await pull_task
+
+    async def _wait_for_forward_backward(
+        self, results_by_dp_rank: list[Awaitable[Any]], *, sent_s: float
+    ) -> tuple[dict[str, float], tuple[float, float]]:
+        """Wait for one batch's forward_backward calls, one per DP rank, sent at `sent_s`. Returns the
+        loss metrics and the (sent, finished) times."""
+        with sl.log_trace_span("forward_backward"):
+            try:
+                fwd_bwd_results = await asyncio.gather(*results_by_dp_rank)
+            finally:
+                # With RDMA, every rank has read its column (or the step failed).
+                # Not awaited: it would wait behind an in-flight add_group.
+                self.training_batch_builder.maybe_release_oldest_batch.broadcast()
+        finished_s = time.perf_counter()
+        # Under PP, only trainer ranks holding the last stage compute the loss; the others return None.
+        metrics = next(
+            rank_metrics
+            for rank_metrics in fwd_bwd_results[0].values()
+            if rank_metrics is not None
+        )
+        return metrics, (sent_s, finished_s)
 
     async def _pull_model_state_dict_and_release_groups(
         self,
