@@ -1583,7 +1583,6 @@ def test_release_session_fn_logs_a_failed_release(caplog, monkeypatch) -> None:
     assert trace_events == ["release_session_failed"]
 
 
-<<<<<<< ours
 def test_should_validate_respects_freq_start_step() -> None:
     controller = object.__new__(Controller)
     controller.config = SimpleNamespace(
@@ -1597,7 +1596,6 @@ def test_should_validate_respects_freq_start_step() -> None:
     assert controller._should_validate(17) is False
     assert controller._should_validate(18) is True
     assert controller._should_validate(19) is True
-=======
 @pytest.mark.parametrize(
     ("penultimate_score", "expect_final_pull_and_eval"),
     [(0.72, False), (0.65, True)],
@@ -1711,4 +1709,3 @@ def test_validation_config_penultimate_and_early_break_guards() -> None:
             await Controller._maybe_validate_after_training(controller, step=11)
 
     asyncio.run(run_early_break_and_missing_metric())
->>>>>>> theirs
