@@ -14,6 +14,7 @@ import logging
 import math
 import statistics
 from collections import Counter
+import dataclasses
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -314,17 +315,10 @@ class TrainingSampleBuilder(Configurable):
             ):
                 num_rollouts_masked_overlong += 1
                 kept = [
-                    TrainingSample(
-                        token_ids=s.token_ids,
+                    dataclasses.replace(
+                        s,
                         loss_mask=np.zeros_like(s.loss_mask),
-                        generator_logprobs=s.generator_logprobs,
-                        temperature=s.temperature,
-                        advantage=0.0,
-                        min_policy_version=s.min_policy_version,
-                        max_policy_version=s.max_policy_version,
-                        images=s.images,
-                        topk_token_ids=s.topk_token_ids,
-                        topk_logprobs=s.topk_logprobs,
+                        advantage=np.zeros_like(s.advantage),
                     )
                     for s in kept
                 ]
