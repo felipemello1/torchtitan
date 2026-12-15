@@ -175,8 +175,16 @@ class KVCacheCapacity:
     num_state_slots: int | None = None
     """Slots of the GDN states' own pool, which admission may fill; None: the states take blocks."""
 
+    num_cpu_blocks: int = 0
+    """CPU offload KV cache blocks available for idle sessions; 0 without CPU offload."""
+
     dp_size: int = 1
     """Generator data-parallel replicas sharing this aggregate capacity."""
+
+    @property
+    def total_blocks(self) -> int:
+        """Total GPU plus CPU offload blocks admission may fill."""
+        return self.num_blocks + self.num_cpu_blocks
 
     def session_states(self, *, running: bool) -> int:
         """GDN states a session takes: while a call runs, or between calls."""

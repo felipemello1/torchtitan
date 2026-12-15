@@ -782,11 +782,10 @@ class VLLMEngine(GenerationEngine):
             self._session_kv_holder.release(session_ids, group_ids)
 
     def kv_cache_capacity(self) -> KVCacheCapacity:
-        """Return the KV cache's blocks and what one session takes in them.
+        """Return the KV cache's GPU and CPU offload blocks and what one session takes in them.
 
         When DP > 1, each DP rank owns an identical KV pool and IntraGeneratorRouter spreads
-        a group's sessions evenly across DP ranks; scale usable blocks by dp_size with a
-        conservative margin (0.78) to absorb DP-rank skew and multi-turn GDN prefix blocks.
+        a group's sessions across DP ranks; aggregate blocks scale by ``dp_size``.
         """
         import math
         from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
@@ -818,11 +817,18 @@ class VLLMEngine(GenerationEngine):
             for group in kv_cache_config.kv_cache_groups
         )
         usable_blocks = kv_cache_config.num_blocks - 1 - num_free_floor_blocks
+        num_cpu_blocks = 0
+        connector = scheduler.connector
+        if (
+            isinstance(self.config.kv_offload, SimpleCPUKVOffloadConfig)
+            and connector is not None
+            and connector.scheduler_manager is not None
+        ):
+            num_cpu_blocks = max(0, connector.scheduler_manager.num_cpu_blocks - 1)
         dp_size = self.data_parallel_size
-        if dp_size > 1:
-            usable_blocks = usable_blocks * dp_size
         return KVCacheCapacity(
-            num_blocks=usable_blocks,
+            num_blocks=usable_blocks * dp_size,
+            num_cpu_blocks=num_cpu_blocks * dp_size,
             attention_block_sizes=tuple(attention_block_sizes),
             blocks_per_state=blocks_per_state,
             num_idle_states=1 if blocks_per_state else 0,

@@ -98,15 +98,25 @@ class KVRoomAdmission(Configurable):
         """Target charged KV fraction when pausing overloaded sessions."""
         credit_shared_prompt_prefix: bool = False
         """Credit full prefix-cached prompt blocks shared across siblings on each DP rank."""
-        min_new_session_tokens: int = 0
-        """Floor on tokens charged per newly-placed/uncalled session to prevent Wave-1
-        over-admission before contexts grow (e.g. 20,000 for 30-turn SWE agents)."""
+        expected_session_tokens: int = 0
+        """Minimum tokens charged per placed session (called or not) to reserve growth room
+        before multi-turn contexts expand (e.g. 20,000 for 30-turn coding rollouts)."""
 
         def __post_init__(self) -> None:
-            if not (0.0 < self.drain_fraction <= self.admit_fraction <= self.pause_fraction <= 1.0):
+            if not (
+                0.0
+                < self.drain_fraction
+                <= self.admit_fraction
+                <= self.pause_fraction
+                <= 1.0
+            ):
                 raise ValueError(
                     "Need 0 < drain_fraction <= admit_fraction <= pause_fraction <= 1, got "
                     f"drain={self.drain_fraction}, admit={self.admit_fraction}, pause={self.pause_fraction}"
+                )
+            if self.expected_session_tokens < 0:
+                raise ValueError(
+                    f"expected_session_tokens must be >= 0, got {self.expected_session_tokens}"
                 )
 
     def __init__(self, config: Config, *, capacities: Sequence[KVCacheCapacity]):
@@ -146,9 +156,10 @@ class KVRoomAdmission(Configurable):
         """Place a new group on a generator it fits (see the class docstring); return that
         generator's index, or None."""
         first_prompts = self._first_prompts or self._validation_first_prompts
+        first_prompt_mean = _mean(first_prompts)
         num_new_session_tokens = max(
-            _mean(first_prompts) + _mean(self._replies),
-            self.config.min_new_session_tokens,
+            first_prompt_mean + _mean(self._replies),
+            self.config.expected_session_tokens,
         )
         num_groups = [0] * len(self._capacities)
         num_validation_sessions = [0] * len(self._capacities)
@@ -170,22 +181,11 @@ class KVRoomAdmission(Configurable):
             if has_paused[index]:
                 continue
 
-            not_called_running = not self.config.credit_shared_prompt_prefix
-            group_blocks = num_sessions * capacity.session_blocks(
-                num_new_session_tokens, running=not_called_running
-            )
-            if self.config.credit_shared_prompt_prefix and first_prompts:
-                shared_blocks = sum(
-                    _mean(first_prompts) // block_size
-                    for block_size in capacity.attention_block_sizes
-                )
-                group_blocks = max(
-                    0,
-                    group_blocks - max(0, num_sessions - capacity.dp_size) * shared_blocks,
-                )
-            group_charge = _Charge(
-                num_blocks=group_blocks,
-                num_states=num_sessions * capacity.session_states(running=not_called_running),
+            group_charge = self._uncalled_group_charge(
+                capacity,
+                num_sessions=num_sessions,
+                num_tokens=num_new_session_tokens,
+                first_prompt_tokens=first_prompt_mean,
             )
             fraction = _fraction(capacity, charge + group_charge)
             # Before any first prompt, a group that has not called charges 0 blocks.
@@ -257,6 +257,8 @@ class KVRoomAdmission(Configurable):
 
         if session is None:
             group.num_started += 1
+            if group.first_prompt_tokens == 0:
+                group.first_prompt_tokens = num_prompt_tokens
             first_prompts = (
                 self._validation_first_prompts
                 if group.validation
@@ -356,12 +358,31 @@ class KVRoomAdmission(Configurable):
 
         # Each generator's pass changes only its own sessions, so the others' charges stay valid.
         charges = self._charges()
+        active_counts = {
+            id(group): self._group_active_count(group)
+            for group in self._groups.values()
+        }
+        running_counts = {
+            id(group): self._group_running_count(group)
+            for group in self._groups.values()
+        }
         resumed_calls: list[str] = []
         for generator, sessions in enumerate(sessions_by_generator):
             charge = self._pause(
-                generator, sessions, charges[generator], groups_waiting=groups_waiting
+                generator,
+                sessions,
+                charges[generator],
+                active_counts=active_counts,
+                running_counts=running_counts,
+                groups_waiting=groups_waiting,
             )
-            resumed_calls += self._resume(generator, sessions, charge)
+            resumed_calls += self._resume(
+                generator,
+                sessions,
+                charge,
+                active_counts=active_counts,
+                running_counts=running_counts,
+            )
         return resumed_calls
 
     def _pause(
@@ -370,33 +391,87 @@ class KVRoomAdmission(Configurable):
         sessions: list[tuple[_PlacedGroup, _Session]],
         charge: _Charge,
         *,
+        active_counts: dict[int, int],
+        running_counts: dict[int, int],
         groups_waiting: bool,
     ) -> _Charge:
-        """Pause sessions while either pool is over _PAUSE_FRACTION, and reclaim hung ones while
+        """Pause sessions while either pool is over pause_fraction, and reclaim hung ones while
         work waits; return the generator's `charge` after."""
         capacity = self._capacities[generator]
+        # Track projected active/running counts separately so turn-end pauses don't change live counts.
+        target_active = dict(active_counts)
+        target_running = dict(running_counts)
 
         # Running sessions picked earlier leave the charge when their call returns.
         leaving = _Charge()
-        for _, session in sessions:
+        for group, session in sessions:
             if session.pause_at_turn_end:
-                leaving += self._session_charge(capacity, session, running=True)
+                gid = id(group)
+                leaving += self._session_delta(
+                    capacity,
+                    group,
+                    session,
+                    running=True,
+                    active_count=target_active[gid],
+                    running_count=target_running[gid],
+                )
+                target_active[gid] = max(0, target_active[gid] - 1)
+                target_running[gid] = max(0, target_running[gid] - 1)
 
         target = charge - leaving
         if _fraction(capacity, target) > self.config.pause_fraction:
-            for _, session in self._pause_victims(sessions):
+            for group, session in self._pause_victims(sessions):
                 if _fraction(capacity, target) <= self.config.drain_fraction:
                     break
+                # With CPU offload, pausing an idle session frees no GPU running blocks; skip
+                # idle victims when only GPU running blocks exceed drain_fraction.
+                if (
+                    capacity.num_cpu_blocks > 0
+                    and not session.running_request_ids
+                    and target.num_blocks / capacity.total_blocks
+                    <= self.config.drain_fraction
+                    and (
+                        capacity.num_state_slots is None
+                        or target.num_states / capacity.num_state_slots
+                        <= self.config.drain_fraction
+                    )
+                ):
+                    continue
 
+                gid = id(group)
                 if session.running_request_ids:
-                    target -= self._session_charge(capacity, session, running=True)
+                    target -= self._session_delta(
+                        capacity,
+                        group,
+                        session,
+                        running=True,
+                        active_count=target_active[gid],
+                        running_count=target_running[gid],
+                    )
+                    target_active[gid] = max(0, target_active[gid] - 1)
+                    target_running[gid] = max(0, target_running[gid] - 1)
                     session.pause_at_turn_end = True
                 else:
-                    session_charge = self._session_charge(
-                        capacity, session, running=False
+                    target_delta = self._session_delta(
+                        capacity,
+                        group,
+                        session,
+                        running=False,
+                        active_count=target_active[gid],
+                        running_count=target_running[gid],
                     )
-                    target -= session_charge
-                    charge -= session_charge
+                    charge_delta = self._session_delta(
+                        capacity,
+                        group,
+                        session,
+                        running=False,
+                        active_count=active_counts[gid],
+                        running_count=running_counts[gid],
+                    )
+                    target -= target_delta
+                    charge -= charge_delta
+                    target_active[gid] = max(0, target_active[gid] - 1)
+                    active_counts[gid] = max(0, active_counts[gid] - 1)
                     self._set_paused(session)
 
         work_waits = groups_waiting or any(
@@ -405,7 +480,7 @@ class KVRoomAdmission(Configurable):
         )
         if work_waits:
             # Paused or not: one paused for room that then makes no call waits for nothing either.
-            for _, session in sessions:
+            for group, session in sessions:
                 if (
                     session.reclaimed
                     or session.running_request_ids
@@ -415,7 +490,16 @@ class KVRoomAdmission(Configurable):
                     continue
 
                 if session.paused_at is None:
-                    charge -= self._session_charge(capacity, session, running=False)
+                    gid = id(group)
+                    charge -= self._session_delta(
+                        capacity,
+                        group,
+                        session,
+                        running=False,
+                        active_count=active_counts[gid],
+                        running_count=running_counts[gid],
+                    )
+                    active_counts[gid] = max(0, active_counts[gid] - 1)
                 session.reclaimed = True
                 self.num_reclaims += 1
         return charge
@@ -425,13 +509,20 @@ class KVRoomAdmission(Configurable):
         generator: int,
         sessions: list[tuple[_PlacedGroup, _Session]],
         charge: _Charge,
+        *,
+        active_counts: dict[int, int],
+        running_counts: dict[int, int],
     ) -> list[str]:
         """Resume paused sessions, longest paused first, while they fit; return their parked
         calls."""
         capacity = self._capacities[generator]
         paused = sorted(
-            (session for _, session in sessions if session.paused_at is not None),
-            key=lambda session: session.paused_at,
+            (
+                (group, session)
+                for group, session in sessions
+                if session.paused_at is not None
+            ),
+            key=lambda pair: pair[1].paused_at,
         )
         any_unpaused = any(
             session.paused_at is None and not session.reclaimed
@@ -439,15 +530,24 @@ class KVRoomAdmission(Configurable):
         )
         resumed: set[int] = set()
         resumed_calls = []
-        for session in paused:
+        for group, session in paused:
             # A session with a parked call resumes running. A reclaimed one stays out until it calls.
             if session.parked_request_id is not None:
-                session_charge = self._session_charge(capacity, session, running=True)
+                running = True
             elif session.reclaimed:
                 continue
             else:
-                session_charge = self._session_charge(capacity, session, running=False)
+                running = False
 
+            gid = id(group)
+            session_charge = self._session_delta(
+                capacity,
+                group,
+                session,
+                running=running,
+                active_count=active_counts[gid] + 1,
+                running_count=running_counts[gid] + int(running),
+            )
             fits = _fraction(capacity, charge + session_charge) <= self.config.admit_fraction
             if not fits and any_unpaused:
                 if self._clock - session.paused_at <= _PAUSE_AGE_BOUND_S:
@@ -458,14 +558,36 @@ class KVRoomAdmission(Configurable):
                     capacity,
                     charge=charge,
                     needed=session_charge,
+                    active_counts=active_counts,
+                    running_counts=running_counts,
+                    resumed_group=group,
+                    resumed_running=running,
                     resumed=resumed,
                 )
                 if swap is None:
                     break
 
-                for victim in swap:
-                    charge -= self._session_charge(capacity, victim, running=False)
+                for victim_group, victim in swap:
+                    vgid = id(victim_group)
+                    charge -= self._session_delta(
+                        capacity,
+                        victim_group,
+                        victim,
+                        running=False,
+                        active_count=active_counts[vgid],
+                        running_count=running_counts[vgid],
+                    )
+                    active_counts[vgid] = max(0, active_counts[vgid] - 1)
                     self._set_paused(victim)
+                # Recompute resumed session delta after swap may have paused siblings.
+                session_charge = self._session_delta(
+                    capacity,
+                    group,
+                    session,
+                    running=running,
+                    active_count=active_counts[gid] + 1,
+                    running_count=running_counts[gid] + int(running),
+                )
                 self.num_swaps += 1
 
             if session.paused_at == self._clock:
@@ -475,6 +597,9 @@ class KVRoomAdmission(Configurable):
                 self.num_resumes += 1
             session.paused_at = None
             charge += session_charge
+            active_counts[gid] += 1
+            if running:
+                running_counts[gid] += 1
             any_unpaused = True
             resumed.add(id(session))
 
@@ -520,12 +645,21 @@ class KVRoomAdmission(Configurable):
         *,
         charge: _Charge,
         needed: _Charge,
+        active_counts: dict[int, int],
+        running_counts: dict[int, int],
+        resumed_group: _PlacedGroup,
+        resumed_running: bool,
         resumed: set[int],
-    ) -> list[_Session] | None:
+    ) -> list[tuple[_PlacedGroup, _Session]] | None:
         """Idle training sessions, in `_pause_victims` order, whose pause makes room for `needed`
-        under _ADMIT_FRACTION; None if they can't. Sessions resumed in this `rebalance`
+        under admit_fraction; None if they can't. Sessions resumed in this `rebalance`
         (`resumed`, by `id`) are not swapped back out."""
-        victims = []
+        victims: list[tuple[_PlacedGroup, _Session]] = []
+        sim_active = dict(active_counts)
+        sim_running = dict(running_counts)
+        sim_active[id(resumed_group)] += 1
+        if resumed_running:
+            sim_running[id(resumed_group)] += 1
         after = charge + needed
         for group, session in self._pause_victims(sessions):
             if _fraction(capacity, after) <= self.config.admit_fraction:
@@ -535,8 +669,17 @@ class KVRoomAdmission(Configurable):
             if id(session) in resumed:
                 continue
 
-            victims.append(session)
-            after -= self._session_charge(capacity, session, running=False)
+            gid = id(group)
+            victims.append((group, session))
+            after -= self._session_delta(
+                capacity,
+                group,
+                session,
+                running=False,
+                active_count=sim_active[gid],
+                running_count=sim_running[gid],
+            )
+            sim_active[gid] = max(0, sim_active[gid] - 1)
         return victims if _fraction(capacity, after) <= self.config.admit_fraction else None
 
     def _set_paused(self, session: _Session) -> None:
@@ -555,9 +698,9 @@ class KVRoomAdmission(Configurable):
     # ======== Gauges ========
 
     def charged_kv_fractions(self) -> list[float]:
-        """Per generator, its charged blocks over its blocks; paused sessions not included."""
+        """Per generator, its charged blocks over its total (GPU + CPU) blocks; paused excluded."""
         return [
-            charge.num_blocks / capacity.num_blocks
+            charge.num_blocks / capacity.total_blocks
             for capacity, charge in zip(self._capacities, self._charges(), strict=True)
         ]
 
@@ -641,13 +784,105 @@ class KVRoomAdmission(Configurable):
                 else f", states {charge.num_states / capacity.num_state_slots:.2f}"
             )
             lines.append(
-                f"generator {index}: kv {charge.num_blocks / capacity.num_blocks:.2f}{states}, "
+                f"generator {index}: kv {charge.num_blocks / capacity.total_blocks:.2f}{states}, "
                 f"paused {paused_fractions[index]:.2f}, {num_paused[index]} paused, "
                 f"{num_reclaimed[index]} reclaimed"
             )
         return lines
 
     # ======== Helpers ========
+
+    def _shared_prompt_blocks(
+        self, capacity: KVCacheCapacity, first_prompt_tokens: int
+    ) -> int:
+        if not self.config.credit_shared_prompt_prefix or first_prompt_tokens <= 0:
+            return 0
+        return sum(
+            first_prompt_tokens // block_size
+            for block_size in capacity.attention_block_sizes
+        )
+
+    def _group_prefix_credit(
+        self, capacity: KVCacheCapacity, *, first_prompt_tokens: int, num_active: int
+    ) -> int:
+        shared = self._shared_prompt_blocks(capacity, first_prompt_tokens)
+        return max(0, num_active - capacity.dp_size) * shared
+
+    def _group_first_prompt(self, group: _PlacedGroup) -> int:
+        if group.first_prompt_tokens > 0:
+            return group.first_prompt_tokens
+        first_prompts = self._first_prompts or self._validation_first_prompts
+        return _mean(first_prompts)
+
+    def _group_active_count(self, group: _PlacedGroup) -> int:
+        started_active = sum(
+            1
+            for session in group.sessions.values()
+            if session.paused_at is None and not session.reclaimed
+        )
+        return started_active + max(0, group.num_sessions - group.num_started)
+
+    def _group_running_count(self, group: _PlacedGroup) -> int:
+        return sum(
+            1
+            for session in group.sessions.values()
+            if session.paused_at is None
+            and not session.reclaimed
+            and session.running_request_ids
+        )
+
+    def _uncalled_group_charge(
+        self,
+        capacity: KVCacheCapacity,
+        *,
+        num_sessions: int,
+        num_tokens: int,
+        first_prompt_tokens: int,
+    ) -> _Charge:
+        raw_blocks = num_sessions * capacity.session_blocks(num_tokens, running=True)
+        credit = self._group_prefix_credit(
+            capacity, first_prompt_tokens=first_prompt_tokens, num_active=num_sessions
+        )
+        net_blocks = max(0, raw_blocks - credit)
+        # Uncalled sessions are not on GPU yet; only active calls consume GPU running blocks
+        # when CPU offload is enabled. Without CPU offload, total_blocks == num_blocks.
+        return _Charge(
+            num_blocks=net_blocks,
+            running_blocks=0 if capacity.num_cpu_blocks > 0 else net_blocks,
+            num_states=num_sessions * capacity.session_states(running=True),
+        )
+
+    def _session_delta(
+        self,
+        capacity: KVCacheCapacity,
+        group: _PlacedGroup,
+        session: _Session,
+        *,
+        running: bool,
+        active_count: int,
+        running_count: int,
+    ) -> _Charge:
+        """Net charge change when one session joins or leaves a group at ``active_count``."""
+        raw = self._session_charge(capacity, session, running=running)
+        shared = self._shared_prompt_blocks(capacity, self._group_first_prompt(group))
+        total_credit_delta = shared if active_count > capacity.dp_size else 0
+        running_credit_delta = (
+            shared
+            if running
+            and (
+                (running_count > capacity.dp_size)
+                if capacity.num_cpu_blocks > 0
+                else (active_count > capacity.dp_size)
+            )
+            else 0
+        )
+        return _Charge(
+            num_blocks=max(0, raw.num_blocks - total_credit_delta),
+            running_blocks=max(0, raw.running_blocks - running_credit_delta)
+            if running
+            else 0,
+            num_states=raw.num_states,
+        )
 
     def _charges(self) -> list[_Charge]:
         """Each generator's unpaused sessions' blocks and GDN states, those that have not called
@@ -656,19 +891,22 @@ class KVRoomAdmission(Configurable):
         first_prompt_mean = _mean(first_prompts)
         num_new_session_tokens = max(
             first_prompt_mean + _mean(self._replies),
-            self.config.min_new_session_tokens,
+            self.config.expected_session_tokens,
         )
         charges = [_Charge() for _ in self._capacities]
         for group in self._groups.values():
             capacity = self._capacities[group.generator]
-            charge = charges[group.generator]
+            group_charge = _Charge()
             active_in_group = 0
+            running_in_group = 0
             for session in group.sessions.values():
                 if session.paused_at is not None or session.reclaimed:
                     continue
+                is_running = bool(session.running_request_ids)
                 active_in_group += 1
-                charge += self._session_charge(
-                    capacity, session, running=bool(session.running_request_ids)
+                running_in_group += int(is_running)
+                group_charge += self._session_charge(
+                    capacity, session, running=is_running
                 )
 
             # Sessions that have not called yet; retried attempts can open more than the group.
@@ -676,38 +914,48 @@ class KVRoomAdmission(Configurable):
             #   shrink its siblings' charge. Needs the rollout with each call; Verifiers' generation
             #   server doesn't get it yet (the TODO at its rollouter's session release).
             num_not_called = max(0, group.num_sessions - group.num_started)
-            not_called_running = not self.config.credit_shared_prompt_prefix
             active_in_group += num_not_called
-            charge += _Charge(
-                num_blocks=num_not_called
-                * capacity.session_blocks(num_new_session_tokens, running=not_called_running),
-                num_states=num_not_called * capacity.session_states(running=not_called_running),
+            uncalled_blocks = num_not_called * capacity.session_blocks(
+                num_new_session_tokens, running=True
             )
-            if (
-                self.config.credit_shared_prompt_prefix
-                and first_prompt_mean > 0
-                and active_in_group > capacity.dp_size
-            ):
-                shared_blocks = sum(
-                    first_prompt_mean // block_size
-                    for block_size in capacity.attention_block_sizes
+            group_charge += _Charge(
+                num_blocks=uncalled_blocks,
+                running_blocks=0 if capacity.num_cpu_blocks > 0 else uncalled_blocks,
+                num_states=num_not_called * capacity.session_states(running=True),
+            )
+            first_prompt = self._group_first_prompt(group)
+            total_credit = self._group_prefix_credit(
+                capacity, first_prompt_tokens=first_prompt, num_active=active_in_group
+            )
+            running_credit = (
+                self._group_prefix_credit(
+                    capacity,
+                    first_prompt_tokens=first_prompt,
+                    num_active=running_in_group,
                 )
-                credit = (active_in_group - capacity.dp_size) * shared_blocks
-                charge = _Charge(
-                    num_blocks=max(0, charge.num_blocks - credit),
-                    num_states=charge.num_states,
-                )
-            charges[group.generator] = charge
+                if capacity.num_cpu_blocks > 0
+                else total_credit
+            )
+            charges[group.generator] += _Charge(
+                num_blocks=max(0, group_charge.num_blocks - total_credit),
+                running_blocks=max(0, group_charge.running_blocks - running_credit),
+                num_states=group_charge.num_states,
+            )
         return charges
 
     def _session_charge(
         self, capacity: KVCacheCapacity, session: _Session, *, running: bool
     ) -> _Charge:
         """What a started session charges: running, its latest prompt + the mean reply; idle,
-        its size."""
-        num_tokens = session.num_tokens + (_mean(self._replies) if running else 0)
+        its size. Floored at ``expected_session_tokens`` when configured."""
+        num_tokens = max(
+            session.num_tokens + (_mean(self._replies) if running else 0),
+            self.config.expected_session_tokens,
+        )
+        blocks = capacity.session_blocks(num_tokens, running=running)
         return _Charge(
-            num_blocks=capacity.session_blocks(num_tokens, running=running),
+            num_blocks=blocks,
+            running_blocks=blocks if running else 0,
             num_states=capacity.session_states(running=running),
         )
 
@@ -773,6 +1021,9 @@ class _PlacedGroup:
     """Sessions that called, released ones included, plus rollouts released before their
     first call."""
 
+    first_prompt_tokens: int = 0
+    """Prompt length of this group's first call; used for per-group shared-prefix credit."""
+
     sessions: dict[str, _Session] = field(default_factory=dict)
     """Started sessions not released, by routing session id."""
 
@@ -785,24 +1036,30 @@ class _Charge:
     """KV blocks and GDN states: what a session, or a generator's sessions, charge."""
 
     num_blocks: int = 0
+    running_blocks: int = 0
     num_states: int = 0
 
     def __add__(self, other: _Charge) -> _Charge:
         return _Charge(
             num_blocks=self.num_blocks + other.num_blocks,
+            running_blocks=self.running_blocks + other.running_blocks,
             num_states=self.num_states + other.num_states,
         )
 
     def __sub__(self, other: _Charge) -> _Charge:
         return _Charge(
             num_blocks=self.num_blocks - other.num_blocks,
+            running_blocks=self.running_blocks - other.running_blocks,
             num_states=self.num_states - other.num_states,
         )
 
 
 def _fraction(capacity: KVCacheCapacity, charge: _Charge) -> float:
-    """The fuller pool's share: blocks, or the GDN states' own pool when they have one."""
-    fraction = charge.num_blocks / capacity.num_blocks
+    """The fuller pool's share: GPU+CPU blocks, active GPU running blocks when CPU offload is
+    enabled, or the GDN states' own pool when they have one."""
+    fraction = charge.num_blocks / capacity.total_blocks
+    if capacity.num_cpu_blocks > 0:
+        fraction = max(fraction, charge.running_blocks / capacity.num_blocks)
     if capacity.num_state_slots is not None:
         fraction = max(fraction, charge.num_states / capacity.num_state_slots)
     return fraction
