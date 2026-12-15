@@ -211,6 +211,16 @@ class TrainingSampleBuilder(Configurable):
         from training. Their rewards still count in the group's advantages and zero-std check.
         `TRUNCATED_MAX_TURNS` still trains."""
 
+        mask_overlong_rollouts: bool = False
+        """Keep overlong rollouts in the training batch (running full policy forward/backward)
+        while zeroing their loss_mask so they contribute zero loss tokens and zero gradient."""
+
+        def __post_init__(self) -> None:
+            if self.drop_overlong_rollouts and self.mask_overlong_rollouts:
+                raise ValueError(
+                    "drop_overlong_rollouts and mask_overlong_rollouts are mutually exclusive"
+                )
+
     def __init__(self, config: Config) -> None:
         self.config = config
 
@@ -286,6 +296,7 @@ class TrainingSampleBuilder(Configurable):
         training_samples: list[TrainingSample] = []
         branches_per_rollout: list[float] = []
         num_samples_dropped_no_valid_tokens = 0
+        num_rollouts_masked_overlong = 0
         for rollout in rollouts_to_train:
             rollout_training_samples = self.rollout_to_training_samples(rollout)
             kept = [
@@ -296,8 +307,37 @@ class TrainingSampleBuilder(Configurable):
             num_samples_dropped_no_valid_tokens += len(rollout_training_samples) - len(
                 kept
             )
+            if (
+                self.config.mask_overlong_rollouts
+                and rollout.status in _OVERLONG_STATUSES
+                and kept
+            ):
+                num_rollouts_masked_overlong += 1
+                kept = [
+                    TrainingSample(
+                        token_ids=s.token_ids,
+                        loss_mask=np.zeros_like(s.loss_mask),
+                        generator_logprobs=s.generator_logprobs,
+                        temperature=s.temperature,
+                        advantage=0.0,
+                        min_policy_version=s.min_policy_version,
+                        max_policy_version=s.max_policy_version,
+                        images=s.images,
+                        topk_token_ids=s.topk_token_ids,
+                        topk_logprobs=s.topk_logprobs,
+                    )
+                    for s in kept
+                ]
             training_samples.extend(kept)
             branches_per_rollout.append(float(len(rollout_training_samples)))
+
+        if num_rollouts_masked_overlong:
+            metrics.append(
+                m.Metric(
+                    "training_sample_builder/num_rollouts_masked/overlong",
+                    m.Sum(float(num_rollouts_masked_overlong)),
+                )
+            )
 
         if num_samples_dropped_no_valid_tokens:
             metrics.append(
