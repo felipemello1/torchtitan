@@ -1731,6 +1731,7 @@ class Controller(Configurable):
                                     for group in packed.microbatch_groups
                                 ],
                                 call_aux_loss_denominators,
+                                ends_step=packed.ends_step,
                             )
                             for dp_rank, trainer_at_dp_rank in enumerate(
                                 self.trainer.by_dp_rank

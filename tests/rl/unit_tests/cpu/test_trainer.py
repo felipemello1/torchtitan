@@ -247,6 +247,7 @@ def test_forward_backward_preprocesses_every_group() -> None:
             return_value=[("input", "labels", {}, {}) for _ in range(3)]
         ),
         _run_forward_backward=MagicMock(return_value=(torch.tensor(1.0), [])),
+        _forward_backward_accelerator_graph_enabled=False,
         _accelerator_graph_per_microbatch_group_enabled=False,
         _step_started=False,
         _forward_backward_captures_whole_step=False,
@@ -265,6 +266,9 @@ def test_forward_backward_preprocesses_every_group() -> None:
     engine.garbage_collector.run.assert_called_once_with(1)
     engine.optim.zero_grad.assert_called_once_with(set_to_none=True)
     engine._preprocess_microbatch_groups.assert_called_once_with(microbatch_groups)
+    engine._run_forward_backward.assert_called_once_with(
+        [("input", "labels", {}, {}) for _ in range(3)]
+    )
 
 
 def test_close_stops_training_engine() -> None:
@@ -351,13 +355,10 @@ def test_forward_backward_accumulates_microbatch_metrics(rdma: bool) -> None:
         trainer._step_num_tokens_per_dp_rank = 0
         trainer._step_num_flops = 0
         trainer._step_read_microbatches_s = 0.0
+        trainer._step_loss_metrics = {}
         trainer._reduce_forward_backward_metrics = MagicMock(
-            side_effect=lambda *, sum_reduced_metrics, max_reduced_metrics: {
-                key: float(value.item())
-                for key, value in {
-                    **sum_reduced_metrics,
-                    **max_reduced_metrics,
-                }.items()
+            side_effect=lambda *, loss_metrics: {
+                key: float(value.item()) for key, value in loss_metrics.items()
             }
         )
         batch = TrainingMicrobatch(
@@ -394,7 +395,7 @@ def test_forward_backward_accumulates_microbatch_metrics(rdma: bool) -> None:
         )
 
         engine.forward_backward.assert_called_once_with(
-            microbatch_groups=ANY, aux_loss_denominators=ANY
+            microbatch_groups=ANY, aux_loss_denominators=ANY, ends_step=True
         )
         # RDMAMicrobatches are read through the prefetcher; by value, the column is passed as is.
         groups = engine.forward_backward.call_args.kwargs["microbatch_groups"]
@@ -407,7 +408,8 @@ def test_forward_backward_accumulates_microbatch_metrics(rdma: bool) -> None:
             assert trainer._num_rdma_batches_read == 1
             # The read time is reported only when there was a read.
             assert result.pop("timing/trainer/read_microbatches/max") >= 0
-        assert trainer._reduce_forward_backward_metrics.call_count == (3 if rdma else 2)
+        # All microbatches (and RDMA read time) reduce in one call at step end.
+        assert trainer._reduce_forward_backward_metrics.call_count == 1
         assert result == {"loss/mean": 3.0, "loss/max": 4.0}
 
     asyncio.run(run())
@@ -435,13 +437,10 @@ def test_streamed_forward_backward_calls_add_up_the_step_totals() -> None:
         trainer._step_num_tokens_per_dp_rank = 0
         trainer._step_num_flops = 0
         trainer._step_read_microbatches_s = 0.0
+        trainer._step_loss_metrics = {}
         trainer._reduce_forward_backward_metrics = MagicMock(
-            side_effect=lambda *, sum_reduced_metrics, max_reduced_metrics: {
-                key: float(value.item())
-                for key, value in {
-                    **sum_reduced_metrics,
-                    **max_reduced_metrics,
-                }.items()
+            side_effect=lambda *, loss_metrics: {
+                key: float(value.item()) for key, value in loss_metrics.items()
             }
         )
 
@@ -451,7 +450,7 @@ def test_streamed_forward_backward_calls_add_up_the_step_totals() -> None:
             "torchtitan.rl.trainer.trainer.RDMAMicrobatchPrefetcher",
             return_value=SimpleNamespace(read_s=0.25),
         ):
-            for batch_index in range(2):
+            for batch_index, ends_step in enumerate((False, True)):
                 microbatch = MagicMock(
                     spec=RDMAMicrobatch,
                     batch_index=batch_index,
@@ -460,7 +459,10 @@ def test_streamed_forward_backward_calls_add_up_the_step_totals() -> None:
                 )
                 call_metrics.append(
                     await Trainer.forward_backward(
-                        trainer, [[microbatch]], torch.tensor([1.0])
+                        trainer,
+                        [[microbatch]],
+                        torch.tensor([1.0]),
+                        ends_step=ends_step,
                     )
                 )
 
@@ -471,13 +473,61 @@ def test_streamed_forward_backward_calls_add_up_the_step_totals() -> None:
         assert trainer._step_num_flops == 200
         assert trainer._step_forward_backward_s > 0.0
         assert trainer.engine.forward_backward.call_count == 2
-        # The controller combines the calls' metrics; the step reports both calls' reads.
-        read_s = combine_microbatch_metrics(call_metrics)[
-            "timing/trainer/read_microbatches/max"
-        ]
-        assert read_s == 0.5
+        assert [
+            call.kwargs["ends_step"]
+            for call in trainer.engine.forward_backward.call_args_list
+        ] == [False, True]
+        # Intermediate calls return {} without all-reducing; step end reduces both calls once.
+        assert call_metrics[0] == {}
+        assert trainer._reduce_forward_backward_metrics.call_count == 1
+        combined = combine_microbatch_metrics(call_metrics)
+        assert combined["loss/mean"] == 2.0
+        assert combined["timing/trainer/read_microbatches/max"] == 0.5
 
     asyncio.run(run())
+
+
+def test_reduce_forward_backward_metrics_batches_by_reduce_op() -> None:
+    trainer = object.__new__(Trainer)
+    trainer.engine = SimpleNamespace(
+        parallelism_context=SimpleNamespace(get_optional_mesh=lambda name: "loss_mesh")
+    )
+
+    with (
+        patch(
+            "torchtitan.rl.trainer.trainer.dist_utils.dist_sum_tensor",
+            side_effect=lambda x, mesh: x * 2,
+        ) as sum_fn,
+        patch(
+            "torchtitan.rl.trainer.trainer.dist_utils.dist_max_tensor",
+            side_effect=lambda x, mesh: x + 1,
+        ) as max_fn,
+        patch(
+            "torchtitan.rl.trainer.trainer.dist_utils.dist_min_tensor",
+            side_effect=lambda x, mesh: x - 1,
+        ) as min_fn,
+    ):
+        reduced = Trainer._reduce_forward_backward_metrics(
+            trainer,
+            loss_metrics={
+                "loss/mean": torch.tensor(1.5),
+                "loss/clip_frac": torch.tensor(0.25),
+                "loss/ratio/max": torch.tensor(2.0),
+                "timing/trainer/read_microbatches/max": torch.tensor(0.5),
+                "loss/ratio/min": torch.tensor(3.0),
+            },
+        )
+
+    assert sum_fn.call_count == 1
+    assert max_fn.call_count == 1
+    assert min_fn.call_count == 1
+    assert reduced == {
+        "loss/mean": 3.0,
+        "loss/clip_frac": 0.5,
+        "loss/ratio/max": 3.0,
+        "timing/trainer/read_microbatches/max": 1.5,
+        "loss/ratio/min": 2.0,
+    }
 
 
 @pytest.mark.parametrize(
@@ -581,19 +631,26 @@ def test_forward_backward_without_last_pipeline_stage_returns_no_metrics() -> No
         with patch(
             "torchtitan.rl.trainer.trainer.torch.accelerator.current_stream"
         ) as current_stream:
+            assert (
+                await Trainer.forward_backward(
+                    trainer, microbatch_groups, aux_loss_denominators, ends_step=False
+                )
+                is None
+            )
+            current_stream.return_value.synchronize.assert_not_called()
             result = await Trainer.forward_backward(
-                trainer, microbatch_groups, aux_loss_denominators
+                trainer, microbatch_groups, aux_loss_denominators, ends_step=True
             )
 
-        # Its busy time waits for the GPU, like the ranks that reduce the loss metrics.
+        # Its busy time waits for the GPU only at step end, like the ranks that reduce loss metrics.
         current_stream.assert_called_once_with(engine.device)
         current_stream.return_value.synchronize.assert_called_once_with()
-        engine.forward_backward.assert_called_once_with(
-            microbatch_groups=microbatch_groups,
-            aux_loss_denominators=aux_loss_denominators,
-        )
+        assert [
+            call.kwargs["ends_step"]
+            for call in engine.forward_backward.call_args_list
+        ] == [False, True]
         assert trainer._step_num_tokens_per_dp_rank == (
-            4 * trainer.config.training.num_tokens_per_microbatch_per_dp_rank
+            8 * trainer.config.training.num_tokens_per_microbatch_per_dp_rank
         )
         trainer._reduce_forward_backward_metrics.assert_not_called()
         assert result is None
