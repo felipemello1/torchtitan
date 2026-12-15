@@ -781,6 +781,54 @@ class VLLMEngine(GenerationEngine):
         if self._session_kv_holder is not None:
             self._session_kv_holder.release(session_ids, group_ids)
 
+    def kv_cache_capacity(self) -> KVCacheCapacity:
+        """Return the KV cache's blocks and what one session takes in them.
+
+        When DP > 1, each DP rank owns an identical KV pool and IntraGeneratorRouter spreads
+        a group's sessions evenly across DP ranks; scale usable blocks by dp_size with a
+        conservative margin (0.78) to absorb DP-rank skew and multi-turn GDN prefix blocks.
+        """
+        import math
+        from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+        from torchtitan.rl.generator.engine import KVCacheCapacity
+
+        scheduler = self._engine.engine_core.engine_core.scheduler
+        kv_cache_config = scheduler.kv_cache_config
+        attention_block_sizes, blocks_per_state, num_running_states = [], 0, 0
+        for kv_cache_group in kv_cache_config.kv_cache_groups:
+            spec = kv_cache_group.kv_cache_spec
+            if isinstance(spec, FullAttentionSpec):
+                attention_block_sizes.append(spec.block_size)
+            elif isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align":
+                blocks_per_state += 1
+                num_request_blocks = (
+                    2 + spec.num_speculative_blocks + spec.num_prefill_checkpoint_blocks
+                )
+                num_running_states = max(num_running_states, num_request_blocks + 1)
+            else:
+                raise ValueError(
+                    f"Admission can't count vLLM's {type(spec).__name__} KV cache group "
+                    f"(layers {kv_cache_group.layer_names}); it counts full attention and "
+                    "align-mode Mamba"
+                )
+        num_free_floor_blocks = scheduler.kv_cache_manager.watermark_blocks + sum(
+            math.ceil(
+                scheduler.max_num_scheduled_tokens / group.kv_cache_spec.block_size
+            )
+            for group in kv_cache_config.kv_cache_groups
+        )
+        usable_blocks = kv_cache_config.num_blocks - 1 - num_free_floor_blocks
+        dp_size = self.data_parallel_size
+        if dp_size > 1:
+            usable_blocks = int(usable_blocks * dp_size * 0.78)
+        return KVCacheCapacity(
+            num_blocks=usable_blocks,
+            attention_block_sizes=tuple(attention_block_sizes),
+            blocks_per_state=blocks_per_state,
+            num_idle_states=1 if blocks_per_state else 0,
+            num_running_states=num_running_states,
+        )
+
     def log_stats(self, step: int) -> None:
         if self._session_kv_holder is not None:
             logger.info(

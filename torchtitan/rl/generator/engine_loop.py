@@ -231,6 +231,12 @@ class EngineLoop:
         if self._holds_session_kv and self._rank == 0:
             self._queue.put(SessionReleaseMessage(session_ids=session_ids))
 
+    def kv_cache_capacity(self):
+        """RANK 0: the engine's KV cache capacity (``GenerationEngine.kv_cache_capacity``)."""
+        if self._engine is None:
+            raise RuntimeError("the engine loop has released its engine")
+        return self._engine.kv_cache_capacity()
+
     def log_engine_stats(self, step: int) -> None:
         """Log the engine's per-step stats, if it has any (rank 0)."""
         engine = self._engine

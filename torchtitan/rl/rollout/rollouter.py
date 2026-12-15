@@ -899,7 +899,9 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
             status = RolloutStatus.ERROR_INFRA
             errors = [error_entry(error)]
 
-        await release_session_fn(routing_session_id=routing_session_id)
+        await release_session_fn(
+            routing_session_id=routing_session_id, group_id=group_id
+        )
         rollout = Rollout(
             group_id=group_id,
             rollout_id=rollout_id,

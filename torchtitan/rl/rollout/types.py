@@ -198,7 +198,7 @@ class ReleaseSessionFn(Protocol):
     session's resources, e.g. its KV cache. Never raises: a failed release is logged.
     """
 
-    async def __call__(self, *, routing_session_id: str) -> None:
+    async def __call__(self, *, routing_session_id: str, group_id: int) -> None:
         """Release one routing session.
 
         Args:

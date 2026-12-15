@@ -418,7 +418,9 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 )
                 await asyncio.gather(
                     *(
-                        release_session_fn(routing_session_id=session_id)
+                        release_session_fn(
+                            routing_session_id=session_id, group_id=group_id
+                        )
                         for session_id in session_ids
                     )
                 )

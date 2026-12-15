@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import abc
+import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Literal
@@ -138,6 +139,49 @@ class GenerationEngine(Configurable, abc.ABC):
     def log_stats(self, step: int) -> None:
         """Log the engine's own per-step stats, if any."""
 
+    def kv_cache_capacity(self) -> KVCacheCapacity:
+        """Return the KV cache size and what one session takes in it, for the router's
+        admission (``InterGeneratorRouter.Config.admission``). It reads only what the build
+        fixed, so the actor's thread may call it."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not report its KV cache capacity, which admission needs"
+        )
+
     @abc.abstractmethod
     def shutdown(self) -> None:
         """Release engine-local resources; process teardown is the actor framework's."""
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class KVCacheCapacity:
+    """A generator's KV cache size, and what one session takes in it."""
+
+    num_blocks: int
+    """KV cache blocks admission may fill."""
+
+    attention_block_sizes: tuple[int, ...]
+    """Tokens per block of each KV cache group that takes a block per that many tokens."""
+
+    blocks_per_state: int
+    """Blocks one GDN state takes, over every GDN KV cache group; 0 without GDN layers, or when
+    the states have their own pool (`num_state_slots`)."""
+
+    num_idle_states: int
+    """GDN states a session keeps between its calls."""
+
+    num_running_states: int
+    """GDN states a session takes while a call of it runs."""
+
+    num_state_slots: int | None = None
+    """Slots of the GDN states' own pool, which admission may fill; None: the states take blocks."""
+
+    def session_states(self, *, running: bool) -> int:
+        """GDN states a session takes: while a call runs, or between calls."""
+        return self.num_running_states if running else self.num_idle_states
+
+    def session_blocks(self, num_tokens: int, *, running: bool) -> int:
+        """Blocks a session of ``num_tokens`` tokens takes: while a call runs, or between calls."""
+        return self.blocks_per_state * self.session_states(running=running) + sum(
+            math.ceil(num_tokens / block_size)
+            for block_size in self.attention_block_sizes
+        )

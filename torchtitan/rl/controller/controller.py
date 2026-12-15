@@ -790,6 +790,7 @@ class Controller(Configurable):
         # One task per validation that runs beside training (all its prompts), from its start until
         # `_log_ended_validations` logs its metrics once or drops it.
         self._validation_tasks: list[asyncio.Task[list[m.Metric]]] = []
+        self._rank0_generators: list[Any] = []
         # `_trainer_loop`'s in-flight pull task, which `run()` cancels at teardown.
         self._model_state_dict_pull_tasks: list[asyncio.Task[float]] = []
         # A validation that came due but hasn't started: it waits for the running one
@@ -864,11 +865,8 @@ class Controller(Configurable):
         """Build the rollouter's `GenerateFn`: reserve a generator from the generator router, pinning sticky
         routing on `routing_session_id` (a sample's turns reuse one generator's prefix KV), and call it
         directly."""
-        # TODO: make this a pluggable config (a GenerateFn factory) so non-router generate backends can be swapped in.
-        # Bind the router handle to a local so the closure captures it instead of
-        # `self`. A GenerateFn may be shipped to another process, where an actor
-        # handle serializes cheaply and the whole controller does not.
         generator_router = self.generator_router
+        rank0_generators = self._rank0_generators
 
         @sl.log_trace_span("generate")
         async def generate(
@@ -879,22 +877,38 @@ class Controller(Configurable):
             routing_session_id: str | None = None,
             sampling_config: RequestSampling,
         ) -> Completion | None:
-            # TODO: a cancelled caller releases while the generator still runs its call,
-            #   and a caller that dies never releases. Moot today: nothing cancels a
-            #   generate call, and a dead rollout worker fails the run.
-            generator = await generator_router.reserve.call_one(
-                request_id, routing_session_id=routing_session_id
-            )
+            reserve_start = time.perf_counter()
             try:
-                return await generator.generate.call_one(
+                generator_index = await generator_router.reserve.call_one(
+                    request_id,
+                    routing_session_id=routing_session_id,
+                    group_id=group_id,
+                    num_prompt_tokens=len(prompt.token_ids),
+                )
+            except asyncio.CancelledError:
+                generator_router.cancel_reserve.broadcast(request_id)
+                raise
+            reserve_wait_ms = (time.perf_counter() - reserve_start) * 1000
+            completion = None
+            try:
+                completion = await rank0_generators[generator_index].generate.call_one(
                     prompt,
                     request_id=request_id,
                     group_id=group_id,
                     routing_session_id=routing_session_id,
                     sampling_config=sampling_config,
                 )
+                completion.metrics.append(
+                    m.Metric("generator/reserve_wait_ms", m.Mean(reserve_wait_ms))
+                )
+                return completion
             finally:
-                generator_router.release_reservation.broadcast(request_id)
+                generator_router.release_reservation.broadcast(
+                    request_id,
+                    num_reply_tokens=(
+                        0 if completion is None else len(completion.token_ids)
+                    ),
+                )
 
         return generate
 
@@ -903,13 +917,12 @@ class Controller(Configurable):
         makes no more model calls."""
         generator_router = self.generator_router
 
-        async def release_session(*, routing_session_id: str) -> None:
+        async def release_session(*, routing_session_id: str, group_id: int) -> None:
             try:
                 await generator_router.release_session.call_one(
-                    routing_session_id=routing_session_id
+                    routing_session_id=routing_session_id, group_id=group_id
                 )
             except Exception:
-                # A failed release shouldn't fail the rollout. It may slow multi-turn rollouts.
                 logger.exception(
                     "releasing routing session %s failed", routing_session_id
                 )
@@ -1054,6 +1067,9 @@ class Controller(Configurable):
         # loop, so every rank must be running it first).
         with sl.log_trace_span("generator_start_engine_loop"):
             await self.generator_router.start_engine_loop.call_one()
+        self._rank0_generators = (
+            await self.generator_router.rank0_generators.call_one()
+        )
 
         # Initial push and pull: generators pull the trainer's trainable weights at
         # start_step; they load the frozen ones (e.g. a LoRA base) from
@@ -1083,17 +1099,24 @@ class Controller(Configurable):
         release_session_fn = self._make_release_session_fn()
         # Each id is used once, so validations that run at the same time never share one.
         group_ids = [next(self._validation_group_ids) for _ in samples]
+
+        async def run_val_group(group_id: int, sample: object) -> RolloutGroup:
+            await self.generator_router.acquire_group.call_one(
+                group_id, num_sessions=num_samples_per_prompt, validation=True
+            )
+            return await self._rollouter.run_group_rollouts(
+                generate_fn=generate,
+                release_session_fn=release_session_fn,
+                sample=sample,
+                group_id=group_id,
+                group_size=num_samples_per_prompt,
+                sampling=sampling,
+            )
+
         # TODO(naming): reserve "sample" for TrainingSample; rename the rollouter's raw-prompt "sample" -> "prompt"/"data_input".
         group_results = await asyncio.gather(
             *(
-                self._rollouter.run_group_rollouts(
-                    generate_fn=generate,
-                    release_session_fn=release_session_fn,
-                    sample=sample,
-                    group_id=group_id,
-                    group_size=num_samples_per_prompt,
-                    sampling=sampling,
-                )
+                run_val_group(group_id, sample)
                 for group_id, sample in zip(group_ids, samples, strict=True)
             ),
             return_exceptions=True,
@@ -1509,6 +1532,14 @@ class Controller(Configurable):
                 logger.info("Buffer closed; rollout loop stopping")
                 return
             try:
+                acquire_start = time.perf_counter()
+                with sl.log_trace_span("acquire_group"):
+                    await self.generator_router.acquire_group.call_one(
+                        work.group_id,
+                        num_sessions=self.config.async_loop.num_samples_per_prompt,
+                        validation=False,
+                    )
+                admission_wait_s = time.perf_counter() - acquire_start
                 with sl.log_trace_span("rollout_group"):
                     group = await self._rollouter.run_group_rollouts(
                         generate_fn=generate_fn,
@@ -1518,6 +1549,9 @@ class Controller(Configurable):
                         group_size=self.config.async_loop.num_samples_per_prompt,
                         sampling=self._sampling,
                     )
+                group.metrics.append(
+                    m.Metric("rollout/admission_wait_s", m.Mean(admission_wait_s))
+                )
                 group.metrics += compute_rollout_metrics(
                     prefix="rollout", rollouts=group.rollouts
                 )
@@ -1851,12 +1885,21 @@ class Controller(Configurable):
                 m.Metric("timing/step/wait_for_training_batch", m.Mean(wait_s)),
                 m.Metric("timing/step/forward_backward", m.Mean(forward_backward_s)),
             ]
+            admission_metrics = (
+                await self.generator_router.admission_metrics.call_one()
+                if getattr(
+                    getattr(self.config, "generator_router", None), "admission", None
+                )
+                is not None
+                else []
+            )
             with sl.log_trace_span("metrics_log"):
                 self.metrics_processor.log(
                     step=step,
                     is_validation=False,
                     metrics=[
                         *packed.metrics,
+                        *admission_metrics,
                         *[
                             m.Metric(key, m.NoReduce(value))
                             for key, value in fwd_bwd_metrics.items()

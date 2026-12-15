@@ -517,6 +517,10 @@ class Generator(Configurable):
         """
         self._engine_loop.release_sessions(session_ids)
 
+    async def kv_cache_capacity(self):
+        """Return the engine's KV cache capacity, for the router's admission (rank 0)."""
+        return self._engine_loop.kv_cache_capacity()
+
     async def initialize_torchstore_client(self, requester_index: int) -> None:
         """Initialize this process as a TorchStore routing requester.
 
