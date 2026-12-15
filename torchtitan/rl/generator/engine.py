@@ -157,7 +157,7 @@ class KVCacheCapacity:
     """A generator's KV cache size, and what one session takes in it."""
 
     num_blocks: int
-    """KV cache blocks admission may fill."""
+    """GPU KV cache blocks admission may fill."""
 
     attention_block_sizes: tuple[int, ...]
     """Tokens per block of each KV cache group that takes a block per that many tokens."""
@@ -176,14 +176,15 @@ class KVCacheCapacity:
     """Slots of the GDN states' own pool, which admission may fill; None: the states take blocks."""
 
     num_cpu_blocks: int = 0
-    """CPU offload KV cache blocks available for idle sessions; 0 without CPU offload."""
+    """Upper bound on lazy CPU offload KV blocks for idle sessions; 0 without lazy CPU offload.
+    vLLM retains a CPU copy after reloading a block back to GPU, so GPU + CPU is an upper bound."""
 
     dp_size: int = 1
     """Generator data-parallel replicas sharing this aggregate capacity."""
 
     @property
-    def total_blocks(self) -> int:
-        """Total GPU plus CPU offload blocks admission may fill."""
+    def num_total_blocks(self) -> int:
+        """Upper bound on combined GPU and lazy CPU offload blocks admission may fill."""
         return self.num_blocks + self.num_cpu_blocks
 
     def session_states(self, *, running: bool) -> int:

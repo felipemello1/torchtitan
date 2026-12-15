@@ -782,11 +782,13 @@ class VLLMEngine(GenerationEngine):
             self._session_kv_holder.release(session_ids, group_ids)
 
     def kv_cache_capacity(self) -> KVCacheCapacity:
-        """Return the KV cache's GPU and CPU offload blocks and what one session takes in them.
+        """Return the KV cache's GPU and lazy CPU offload blocks and one session's block cost.
 
         When DP > 1, each DP rank owns an identical KV pool and IntraGeneratorRouter spreads
         a group's sessions across DP ranks; aggregate blocks scale by ``dp_size``.
         """
+        # TODO: track KV capacity and live usage per DP rank to hedge rank-level skew directly
+        # instead of aggregating across ``dp_size``.
         import math
         from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
         from torchtitan.rl.generator.engine import KVCacheCapacity
@@ -818,12 +820,18 @@ class VLLMEngine(GenerationEngine):
         )
         usable_blocks = kv_cache_config.num_blocks - 1 - num_free_floor_blocks
         num_cpu_blocks = 0
-        connector = scheduler.connector
+        # Only lazy CPU offload expands effective capacity; eager offload copies every GPU
+        # block to CPU immediately, so both pools hold duplicates.
         if (
             isinstance(self.config.kv_offload, SimpleCPUKVOffloadConfig)
-            and connector is not None
-            and connector.scheduler_manager is not None
+            and self.config.kv_offload.lazy_offload
         ):
+            connector = scheduler.connector
+            if connector is None or connector.scheduler_manager is None:
+                raise RuntimeError(
+                    "SimpleCPUKVOffloadConfig(lazy_offload=True) is enabled, but "
+                    "scheduler.connector.scheduler_manager is unavailable"
+                )
             num_cpu_blocks = max(0, connector.scheduler_manager.num_cpu_blocks - 1)
         dp_size = self.data_parallel_size
         return KVCacheCapacity(

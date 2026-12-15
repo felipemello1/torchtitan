@@ -675,8 +675,17 @@ def test_a_cancelled_waiting_call_is_forgotten():
     assert admission.num_paused_sessions == 0
 
 
-def test_expected_session_tokens_prevents_wave1_pauses_on_growth():
-    """Placing groups with expected_session_tokens=20k leaves zero pauses as sessions grow."""
+@pytest.mark.parametrize(
+    ("expected_session_tokens", "expect_pauses", "expected_placed"),
+    [(0, True, None), (20_000, False, 34)],
+)
+def test_expected_session_tokens_prevents_pauses_on_growth(
+    expected_session_tokens: int,
+    expect_pauses: bool,
+    expected_placed: int | None,
+):
+    """Placing groups with expected_session_tokens=20k avoids pauses when sessions grow to 20k;
+    without the floor, growing the same placed groups triggers pauses."""
     capacity = KVCacheCapacity(
         num_blocks=10_488,
         attention_block_sizes=(2_176,),
@@ -687,31 +696,43 @@ def test_expected_session_tokens_prevents_wave1_pauses_on_growth():
     )
     admission = KVRoomAdmission.Config(
         credit_shared_prompt_prefix=True,
-        expected_session_tokens=20_000,
+        expected_session_tokens=expected_session_tokens,
     ).build(capacities=[capacity])
-    # Seed a 6,500-token first prompt on group 0, then fill until refused.
     assert admission.place(0, num_sessions=16, validation=False) == 0
     admission.start_call("g0/s0", session_id="g0/s0", group_id=0, num_prompt_tokens=6_500)
     placed = [0]
-    for gid in range(1, 100):
-        if admission.place(gid, num_sessions=16, validation=False) is None:
+    for group_id in range(1, 100):
+        if admission.place(group_id, num_sessions=16, validation=False) is None:
             break
-        placed.append(gid)
-    assert len(placed) >= 30
+        placed.append(group_id)
+    if expected_placed is not None:
+        assert len(placed) == expected_placed
 
-    # Grow every placed session to 20k tokens with all calls running -> 0 pauses.
-    for gid in placed:
-        for s in range(16):
-            if gid == 0 and s == 0:
+    # First turn starts at 6,500 tokens (establishing each group's shared prompt), then grows
+    # to 20,000 tokens on turn 2 and ends so idle pauses register immediately.
+    for group_id in placed:
+        for session_idx in range(16):
+            if group_id == 0 and session_idx == 0:
                 admission.end_call("g0/s0", num_reply_tokens=200)
+            else:
+                turn1 = f"g{group_id}/s{session_idx}/t1"
+                admission.start_call(
+                    turn1,
+                    session_id=f"g{group_id}/s{session_idx}",
+                    group_id=group_id,
+                    num_prompt_tokens=6_500,
+                )
+                admission.end_call(turn1, num_reply_tokens=200)
+            turn2 = f"g{group_id}/s{session_idx}/grow"
             admission.start_call(
-                f"g{gid}/s{s}/grow",
-                session_id=f"g{gid}/s{s}",
-                group_id=gid,
+                turn2,
+                session_id=f"g{group_id}/s{session_idx}",
+                group_id=group_id,
                 num_prompt_tokens=20_000,
             )
+            admission.end_call(turn2, num_reply_tokens=0)
     _rebalance(admission, 10.0)
-    assert admission.num_pauses == 0
+    assert (admission.num_pauses > 0) is expect_pauses
 
 
 def test_per_group_prefix_credit_uses_groups_own_first_prompt():
@@ -733,16 +754,69 @@ def test_per_group_prefix_credit_uses_groups_own_first_prompt():
     admission.end_call("g0/s0", num_reply_tokens=0)
 
     assert admission.place(1, num_sessions=16, validation=False) == 0
-    for s in range(16):
+    for session_idx in range(16):
         admission.start_call(
-            f"g1/s{s}", session_id=f"g1/s{s}", group_id=1, num_prompt_tokens=6_500
+            f"g1/s{session_idx}",
+            session_id=f"g1/s{session_idx}",
+            group_id=1,
+            num_prompt_tokens=6_500,
         )
-        admission.end_call(f"g1/s{s}", num_reply_tokens=0)
+        admission.end_call(f"g1/s{session_idx}", num_reply_tokens=0)
     admission.release_groups([0])
 
     # Group 1 alone: 16 sessions x ceil(6500/2176)=3 blocks = 48 raw blocks, minus
     # (16 - 8) x floor(6500/2176)=2 = 16 credit => 32 net blocks.
     assert admission.charged_kv_fractions() == [pytest.approx(32 / 10_000)]
+
+
+def test_prefix_credit_handles_mixed_prompt_lengths_monotonically():
+    """Uncalled siblings use the group's own prompt once seen, and a shorter sibling never
+    lowers its group's charge."""
+    capacity = KVCacheCapacity(
+        num_blocks=1_000,
+        attention_block_sizes=(2_000,),
+        blocks_per_state=0,
+        num_idle_states=0,
+        num_running_states=0,
+        dp_size=8,
+    )
+    admission = KVRoomAdmission.Config(credit_shared_prompt_prefix=True).build(
+        capacities=[capacity]
+    )
+    # Seed a short global mean (500 tok), then place a 16-session group with a 10,000-tok prompt.
+    assert admission.place(0, num_sessions=1, validation=False) == 0
+    admission.start_call("g0/s0", session_id="g0/s0", group_id=0, num_prompt_tokens=500)
+    admission.end_call("g0/s0", num_reply_tokens=0)
+
+    assert admission.place(1, num_sessions=16, validation=False) == 0
+    admission.start_call("g1/s0", session_id="g1/s0", group_id=1, num_prompt_tokens=10_000)
+    admission.release_groups([0])
+    # All 16 siblings (1 started + 15 uncalled) use 10k prompt (5 raw blocks, 5 shared):
+    # 16 * 5 - (16 - 8) * 5 = 40 blocks (never drops to 0).
+    assert admission.charged_kv_fractions() == [pytest.approx(40 / 1_000)]
+
+    # Adding a shorter sibling (500 tok -> 1 raw block, 0 shared full blocks) must not shrink charge.
+    admission2 = KVRoomAdmission.Config(credit_shared_prompt_prefix=True).build(
+        capacities=[
+            KVCacheCapacity(
+                num_blocks=100,
+                attention_block_sizes=(1_000,),
+                blocks_per_state=0,
+                num_idle_states=0,
+                num_running_states=0,
+                dp_size=1,
+            )
+        ]
+    )
+    assert admission2.place(0, num_sessions=2, validation=False) == 0
+    admission2.start_call("s0", session_id="0/0", group_id=0, num_prompt_tokens=6_000)
+    admission2.end_call("s0", num_reply_tokens=0)
+    before_short = admission2.charged_kv_fractions()[0]
+    admission2.start_call("s1", session_id="0/1", group_id=0, num_prompt_tokens=500)
+    admission2.end_call("s1", num_reply_tokens=0)
+    # s0: 6 blocks (6 shared), s1: 1 block (0 shared) => credit = min(6, 0) = 0 => 7 blocks total.
+    assert admission2.charged_kv_fractions() == [pytest.approx(7 / 100)]
+    assert admission2.charged_kv_fractions()[0] >= before_short
 
 
 def test_pause_frees_exact_credited_charge_matching_charges():
@@ -762,11 +836,14 @@ def test_pause_frees_exact_credited_charge_matching_charges():
     # 10 sessions, 40-tok first prompt (4 shared blocks), grown to 140 tok (14 raw blocks each).
     # Raw = 140, credit = (10 - 2) * 4 = 32 => net = 108 (> 100 pause threshold).
     # Each paused idle sibling frees 14 - 4 = 10 blocks; pausing 2 drains 108 -> 88 (<= 90).
-    for s in range(10):
+    for session_idx in range(10):
         admission.start_call(
-            f"init{s}", session_id=f"g0/s{s}", group_id=0, num_prompt_tokens=40
+            f"init{session_idx}",
+            session_id=f"g0/s{session_idx}",
+            group_id=0,
+            num_prompt_tokens=40,
         )
-        admission.end_call(f"init{s}", num_reply_tokens=100)
+        admission.end_call(f"init{session_idx}", num_reply_tokens=100)
     assert admission.charged_kv_fractions() == [pytest.approx(1.08)]
 
     _rebalance(admission, 0.0)
@@ -775,7 +852,9 @@ def test_pause_frees_exact_credited_charge_matching_charges():
 
 
 def test_cpu_offload_blocks_expand_idle_capacity_while_gpu_caps_running():
-    """Idle sessions spill into num_cpu_blocks while running calls stay capped by GPU num_blocks."""
+    """Idle sessions spill into num_cpu_blocks while real running tokens stay capped by GPU
+    num_blocks (uncalled sessions reserve running blocks; expected_session_tokens does not
+    inflate GPU running blocks)."""
     capacity = KVCacheCapacity(
         num_blocks=100,
         num_cpu_blocks=100,
@@ -784,30 +863,119 @@ def test_cpu_offload_blocks_expand_idle_capacity_while_gpu_caps_running():
         num_idle_states=0,
         num_running_states=0,
     )
-    admission = KVRoomAdmission.Config().build(capacities=[capacity])
-    assert admission.place(0, num_sessions=15, validation=False) == 0
-    # 15 idle sessions x 10 blocks = 150 blocks: > 100 GPU blocks, but 150/200 = 0.75 <= 0.95!
-    for s in range(15):
+    admission = KVRoomAdmission.Config(expected_session_tokens=200).build(
+        capacities=[capacity]
+    )
+    # 6 running sessions at 30 real tokens (3 blocks each = 18 GPU running blocks) with floor=200
+    # (20 total blocks each = 120 / 200 = 0.60 total): must NOT pause due to floor on running!
+    assert admission.place(0, num_sessions=6, validation=False) == 0
+    for session_idx in range(6):
         admission.start_call(
-            f"r{s}", session_id=f"g0/s{s}", group_id=0, num_prompt_tokens=100
+            f"floor{session_idx}",
+            session_id=f"g0/s{session_idx}",
+            group_id=0,
+            num_prompt_tokens=30,
         )
-        admission.end_call(f"r{s}", num_reply_tokens=0)
     _rebalance(admission, 0.0)
     assert admission.num_pauses == 0
-    assert admission.charged_kv_fractions() == [pytest.approx(0.75)]
-    # Room remains for a 3-session (30-block) group: (150 + 30) / 200 = 0.90 <= 0.95.
-    assert admission.place(1, num_sessions=3, validation=False) == 0
 
-    # If 11 sessions run simultaneously (110 > 100 GPU blocks), running sessions pause to protect GPU!
-    admission.release_groups([1])
-    for s in range(11):
-        admission.start_call(
-            f"run{s}", session_id=f"g0/s{s}", group_id=0, num_prompt_tokens=100
+    # Uncalled sessions reserve GPU running blocks: 90 running GPU blocks refuse a 9-session group.
+    admission_gpu = KVRoomAdmission.Config().build(capacities=[capacity])
+    assert admission_gpu.place(0, num_sessions=9, validation=False) == 0
+    for session_idx in range(9):
+        admission_gpu.start_call(
+            f"r{session_idx}",
+            session_id=f"g0/s{session_idx}",
+            group_id=0,
+            num_prompt_tokens=100,
         )
-    _rebalance(admission, 1.0)
-    # 2 running sessions picked to pause at turn end (110 -> 90 <= 90 GPU drain target).
-    paused_on_end = 0
-    for s in range(11):
-        admission.end_call(f"run{s}", num_reply_tokens=0)
-    paused_on_end = admission.num_paused_sessions
-    assert paused_on_end == 2
+    assert admission_gpu.place(1, num_sessions=9, validation=False) is None
+
+    # 15 idle sessions (150 / 200 = 0.75) fit without pausing; 11 running (110 / 100 GPU)
+    # pause exactly 2 running sessions while leaving the 4 idle sessions untouched.
+    admission_mix = KVRoomAdmission.Config().build(capacities=[capacity])
+    assert admission_mix.place(0, num_sessions=15, validation=False) == 0
+    for session_idx in range(15):
+        admission_mix.start_call(
+            f"i{session_idx}",
+            session_id=f"g0/s{session_idx}",
+            group_id=0,
+            num_prompt_tokens=100,
+        )
+        admission_mix.end_call(f"i{session_idx}", num_reply_tokens=0)
+    _rebalance(admission_mix, 0.0)
+    assert admission_mix.num_pauses == 0
+    assert admission_mix.charged_kv_fractions() == [pytest.approx(0.75)]
+    assert admission_mix.place(1, num_sessions=3, validation=False) == 0
+
+    admission_mix.release_groups([1])
+    for session_idx in range(11):
+        admission_mix.start_call(
+            f"run{session_idx}",
+            session_id=f"g0/s{session_idx}",
+            group_id=0,
+            num_prompt_tokens=100,
+        )
+    _rebalance(admission_mix, 1.0)
+    for session_idx in range(11):
+        admission_mix.end_call(f"run{session_idx}", num_reply_tokens=0)
+    assert admission_mix.num_paused_sessions == 2
+
+
+def test_rebalance_charge_matches_charges_with_mixed_prompts_and_cpu_offload():
+    """Fuzz mixed-length groups with prefix credit and CPU offload: _pause and _resume carry
+    zero charge drift against _charges()."""
+    import random
+
+    rng = random.Random(2026)
+    for num_cpu_blocks in (0, 200):
+        capacity = KVCacheCapacity(
+            num_blocks=200,
+            num_cpu_blocks=num_cpu_blocks,
+            attention_block_sizes=(20,),
+            blocks_per_state=2,
+            num_idle_states=1,
+            num_running_states=3,
+            dp_size=2,
+        )
+        for trial in range(40):
+            admission = KVRoomAdmission.Config(
+                credit_shared_prompt_prefix=True,
+                expected_session_tokens=rng.choice([0, 100]),
+            ).build(capacities=[capacity])
+            for gid in range(rng.randint(2, 5)):
+                if admission.place(gid, num_sessions=rng.randint(3, 6), validation=False) is None:
+                    continue
+                for s in range(rng.randint(1, 5)):
+                    if s >= admission._groups[gid].num_sessions:
+                        break
+                    ptok = rng.randint(5, 250)
+                    admission.start_call(
+                        f"t{trial}g{gid}s{s}",
+                        session_id=f"{gid}/{s}",
+                        group_id=gid,
+                        num_prompt_tokens=ptok,
+                    )
+                    if rng.random() < 0.6:
+                        admission.end_call(
+                            f"t{trial}g{gid}s{s}", num_reply_tokens=rng.randint(0, 60)
+                        )
+            # Check _pause returns the exact same _Charge as _charges() after mutating state.
+            sessions = [
+                (group, session)
+                for group in admission._groups.values()
+                for session in group.sessions.values()
+            ]
+            for _, session in sessions:
+                if not session.running_request_ids and session.idle_since is None:
+                    session.idle_since = 0.0
+            admission._clock = 10.0
+            before = admission._charges()[0]
+            after_pause = admission._pause(
+                0, sessions, before, groups_waiting=True
+            )
+            assert after_pause == admission._charges()[0]
+            admission._resume(0, sessions, after_pause)
+            # Every unpaused charge remains non-negative and exact.
+            final_charge = admission._charges()[0]
+            assert final_charge.num_blocks >= 0 and final_charge.num_running_blocks >= 0
