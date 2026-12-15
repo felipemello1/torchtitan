@@ -820,13 +820,14 @@ class VLLMEngine(GenerationEngine):
         usable_blocks = kv_cache_config.num_blocks - 1 - num_free_floor_blocks
         dp_size = self.data_parallel_size
         if dp_size > 1:
-            usable_blocks = int(usable_blocks * dp_size * 0.78)
+            usable_blocks = usable_blocks * dp_size
         return KVCacheCapacity(
             num_blocks=usable_blocks,
             attention_block_sizes=tuple(attention_block_sizes),
             blocks_per_state=blocks_per_state,
             num_idle_states=1 if blocks_per_state else 0,
             num_running_states=num_running_states,
+            dp_size=dp_size,
         )
 
     def log_stats(self, step: int) -> None:

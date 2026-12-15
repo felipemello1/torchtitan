@@ -286,13 +286,13 @@ class Trainer(Configurable):
 
     @sl.log_trace_span("trainer_warmup")
     async def warmup(self) -> None:
-        """Compile forward/backward kernels on one synthetic microbatch without changing state."""
+        """Compile forward/backward kernels on one synthetic microbatch group without changing state."""
         engine = self.engine
-        if engine.parallelism_context.pp_enabled:
-            raise ValueError(
-                "Trainer.warmup() requires pipeline_parallel_degree == 1; "
-                f"got pp={engine.parallelism_context.pp}"
-            )
+        num_pp_microbatches = (
+            self.config.parallelism.num_pp_microbatches
+            if engine.parallelism_context.pp_enabled
+            else 1
+        )
         num_tokens = self.config.training.num_tokens_per_microbatch_per_dp_rank
         vocab_size = decoder_vocab_size(self.config.model)
         rng = torch.Generator(device="cpu").manual_seed(12345 + self.dp_rank)
@@ -322,11 +322,14 @@ class Trainer(Configurable):
             loss_mask=loss_mask,
             advantages=torch.zeros(num_tokens, dtype=torch.float32),
         )
-        denom = aux_loss_denominators(routing_tok * self.dp_size, loss_tok * self.dp_size)
+        denom = aux_loss_denominators(
+            routing_tok * (self.dp_size * num_pp_microbatches),
+            loss_tok * (self.dp_size * num_pp_microbatches),
+        )
         saved_ntokens = engine.ntokens_seen
         try:
             engine.forward_backward(
-                microbatch_groups=[[synthetic]],
+                microbatch_groups=[[synthetic] * num_pp_microbatches],
                 aux_loss_denominators=denom,
             )
             # Warm up gradient clipping's foreach norm & DTensor reduction kernels during Step-1 wait

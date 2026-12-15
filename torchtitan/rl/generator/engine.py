@@ -175,6 +175,9 @@ class KVCacheCapacity:
     num_state_slots: int | None = None
     """Slots of the GDN states' own pool, which admission may fill; None: the states take blocks."""
 
+    dp_size: int = 1
+    """Generator data-parallel replicas sharing this aggregate capacity."""
+
     def session_states(self, *, running: bool) -> int:
         """GDN states a session takes: while a call runs, or between calls."""
         return self.num_running_states if running else self.num_idle_states
