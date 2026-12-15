@@ -329,10 +329,19 @@ class Trainer(Configurable):
                 microbatch_groups=[[synthetic]],
                 aux_loss_denominators=denom,
             )
+            # Warm up gradient clipping's foreach norm & DTensor reduction kernels during Step-1 wait
+            # (~20s JIT on 397B) without mutating weights or optimizer state.
+            engine.optim.gradient_clipper.clip_grad_norm_(
+                engine.optim.parameters,
+                engine.optim.config.max_norm,
+                parallelism_context=engine.parallelism_context,
+            )
         finally:
-            # Reset step-accumulation flags so the first real forward_backward zeroes grads
-            # and counts only real loss tokens.
+            # Free synthetic gradients and reset step-accumulation flags so the first real
+            # forward_backward starts clean and counts only real loss tokens.
+            engine.optim.zero_grad(set_to_none=True)
             engine._step_started = False
+            engine._has_unreduced_gradients = False
             engine.local_loss_token_count = 0
             engine.ntokens_seen = saved_ntokens
         engine.device_memory_monitor.reset_peak_stats()
