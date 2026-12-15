@@ -34,8 +34,7 @@
           }
         },
         "required": [
-          "command",
-          "security_risk"
+          "command"
         ]
       }
     }
@@ -196,8 +195,7 @@
         },
         "required": [
           "command",
-          "path",
-          "security_risk"
+          "path"
         ]
       }
     }
