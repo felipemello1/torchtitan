@@ -64,6 +64,7 @@ from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.generator.vllm.config import VLLMCudaGraphConfig
 from torchtitan.rl.generator.vllm.engine import VLLMEngine
+from torchtitan.rl.generator.vllm.session_kv_holder import VLLMSessionKVHolder
 from torchtitan.rl.observability.metrics import MetricsProcessor
 from torchtitan.rl.rollout.advantage import AdvantageEstimator
 from torchtitan.rl.rollout.data import IterableRolloutDataLoader
@@ -186,6 +187,8 @@ def _build_mlperf_config(
     moment_cpu_offload_fraction: float,
     loss_num_chunks: int,
     generator_gpu_memory_limit: float,
+    max_num_batched_tokens: int = 16384,
+    session_kv_holder: VLLMSessionKVHolder.Config | None = None,
 ) -> Controller.Config:
     """Shared MLPerf R2E-Gym Qwen3.5 GRPO controller config builder."""
     if (trainer_dist_moe is None) != (trainer_dist_moe_runtime is None):
@@ -197,7 +200,6 @@ def _build_mlperf_config(
             "generator_dist_moe and generator_dist_moe_runtime must both be set or both be None."
         )
     max_context_length = 65536
-    max_num_batched_tokens = 16384
     lr, max_norm = _mlperf_lr_and_clip(num_prompts * num_samples)
 
     trainer_model, generator_model = build_rl_model_configs(
@@ -291,7 +293,10 @@ def _build_mlperf_config(
         ),
         generator=Generator.Config(
             model=generator_model,
-            engine=VLLMEngine.Config(cuda_graph=cuda_graph),
+            engine=VLLMEngine.Config(
+                cuda_graph=cuda_graph,
+                session_kv_holder=session_kv_holder,
+            ),
             parallelism=generator_parallelism,
             dist_moe_runtime=generator_dist_moe_runtime,
             checkpointer=generator_checkpointer,
@@ -459,8 +464,8 @@ def rl_grpo_qwen3_5_35b_a3b_mlperf() -> Controller.Config:
     )
 
 
-# vLLM's default list captures 130 FULL graphs (~6 min per engine on GB300);
-# these 19 sizes capture 32 graphs (~1 min on GB300).
+# The default capture list would be 154 FULL graphs for this recipe (103 mixed + 51 decode);
+# these 20 sizes cover up to max_num_batched_tokens=32768 (34 graphs: 20 mixed + 14 decode).
 _MLPERF_397B_CUDAGRAPH_SIZES = (
     1,
     2,
@@ -481,17 +486,19 @@ _MLPERF_397B_CUDAGRAPH_SIZES = (
     4096,
     8192,
     16384,
+    32768,
 )
 
 
 def rl_grpo_qwen3_5_397b_a17b_mlperf() -> Controller.Config:
     """MLPerf v6.1 `qwen35_397b_grpo` recipe for 64 GPUs.
 
-    trainer      32 GPUs, BF16, FSDP 16 x TP 2 x EP 16, sequence parallel; Adam moments on the host
-    generators   4 engines x 8 GPUs, DP 8 x TP 1 x EP 8, MXFP8 Dist-MoE; first weights arrive by sync
+    trainer      32 GPUs, BF16, FSDP 16 x TP 2 x EP 16, sequence parallel; FP32 Adam moments on host
+    generators   4 engines x 8 GPUs, DP 8 x TP 1 x EP 8, MXFP8 Mega Dist-MoE (approximate SwiGLU
+                 sigmoid), session KV holder on, max_num_batched_tokens=32768; first weights arrive by sync
     remat        the 15 full-attention blocks (layers 3, 7, ..., 59) save `inner_attention`;
                  the 45 GDN blocks recompute everything
-    off-policy   96 rollout groups in flight (1,536 sandboxes); a batch is at most 4 policy versions old
+    off-policy   160 rollout groups in flight (2,560 sandboxes); no cap on a batch's policy age
 
     Needs: one NVLink domain per EP group; ~260 GiB of GPU memory per trainer GPU; pinned host memory of
     ~160 GB per trainer GPU and ~100 GB per generator GPU; and
@@ -530,8 +537,8 @@ def rl_grpo_qwen3_5_397b_a17b_mlperf() -> Controller.Config:
             validate_at_step_0=False,
             validate_after_training=True,
         ),
-        target_offpolicy_steps=2,
-        windowed_fifo_batches=2,
+        target_offpolicy_steps=4,
+        windowed_fifo_batches=None,
         activation_remat=ActivationRematConfig(
             save_regions=[],
             block_overrides=[
@@ -549,7 +556,7 @@ def rl_grpo_qwen3_5_397b_a17b_mlperf() -> Controller.Config:
         ),
         generator_dist_moe=DistMoeTransform(
             expert_precision="mxfp8",
-            block_scaled_config=BlockScaledConfig(pipeline="mega"),
+            block_scaled_config=BlockScaledConfig(pipeline="mega", fast_math=True),
             mxfp8_mega_fused_inference=True,
         ),
         generator_dist_moe_runtime=DistMoeRuntime.Config(
@@ -562,6 +569,8 @@ def rl_grpo_qwen3_5_397b_a17b_mlperf() -> Controller.Config:
         ),
         reset_kv_cache_on_model_state_dict_load=False,
         moment_cpu_offload_fraction=1.0,
+        max_num_batched_tokens=32768,
+        session_kv_holder=VLLMSessionKVHolder.Config(),
         loss_num_chunks=16,
         generator_gpu_memory_limit=0.85,
     )
