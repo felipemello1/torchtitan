@@ -111,6 +111,11 @@ class MetricsProcessor(Configurable):
             )
 
     @classmethod
+    def aggregate(cls, metrics: Iterable[Metric]) -> dict[str, float]:
+        """Reduce a collection of `Metric` records into a flat `{key: float}` dict."""
+        return cls._aggregate_metrics(metrics)
+
+    @classmethod
     def _aggregate_metrics(cls, metrics: Iterable[Metric]) -> dict[str, float]:
         """Reduces a list of `Metric` records into a single float per metric key.
 

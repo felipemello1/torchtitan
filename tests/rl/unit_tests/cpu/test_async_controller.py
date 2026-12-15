@@ -1583,6 +1583,7 @@ def test_release_session_fn_logs_a_failed_release(caplog, monkeypatch) -> None:
     assert trace_events == ["release_session_failed"]
 
 
+<<<<<<< ours
 def test_should_validate_respects_freq_start_step() -> None:
     controller = object.__new__(Controller)
     controller.config = SimpleNamespace(
@@ -1596,3 +1597,118 @@ def test_should_validate_respects_freq_start_step() -> None:
     assert controller._should_validate(17) is False
     assert controller._should_validate(18) is True
     assert controller._should_validate(19) is True
+=======
+@pytest.mark.parametrize(
+    ("penultimate_score", "expect_final_pull_and_eval"),
+    [(0.72, False), (0.65, True)],
+)
+def test_maybe_validate_after_training_penultimate_early_stop(
+    penultimate_score: float,
+    expect_final_pull_and_eval: bool,
+) -> None:
+    async def run() -> None:
+        controller = object.__new__(Controller)
+        controller.config = SimpleNamespace(
+            async_loop=SimpleNamespace(
+                validation=ValidationConfig(
+                    steps=4,
+                    validate_after_training=True,
+                    validate_penultimate_after_training=True,
+                    stop_target_metric="validation_reward/best_of_4/mean",
+                    stop_target_threshold=0.69,
+                )
+            )
+        )
+        controller._trainer_policy_version = 11
+        controller._skipped_final_pull_step = 11
+        controller._log_ended_validations = lambda *, step: None
+        validated_steps: list[int] = []
+
+        async def fake_validate(*, step: int) -> list[m.Metric]:
+            validated_steps.append(step)
+            score = penultimate_score if step == 10 else 0.75
+            return [m.Metric("validation_reward/best_of_4", m.Mean.from_list([score]))]
+
+        controller.validate = fake_validate
+        logged: list[int] = []
+        controller.metrics_processor = SimpleNamespace(
+            log=lambda *, step, metrics, is_validation: logged.append(step)
+        )
+        pull_mock = AsyncMock()
+        controller.generator_router = SimpleNamespace(
+            pull_model_state_dict=SimpleNamespace(call_one=pull_mock)
+        )
+
+        await Controller._maybe_validate_after_training(controller, step=11)
+
+        if expect_final_pull_and_eval:
+            assert validated_steps == [10, 11]
+            assert logged == [10, 11]
+            pull_mock.assert_awaited_once_with(11)
+        else:
+            assert validated_steps == [10]
+            assert logged == [10]
+            pull_mock.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_validation_config_penultimate_and_early_break_guards() -> None:
+    with pytest.raises(ValueError, match="validate_after_training"):
+        ValidationConfig(
+            validate_after_training=False,
+            validate_penultimate_after_training=True,
+        )
+    with pytest.raises(ValueError, match="stop_target_metric"):
+        ValidationConfig(
+            validate_after_training=True,
+            stop_target_metric="validation_reward/best_of_4/mean",
+        )
+    with pytest.raises(ValueError, match="stop_target_metric"):
+        ValidationConfig(
+            validate_after_training=True,
+            stop_target_threshold=0.69,
+        )
+
+    async def run_early_break_and_missing_metric() -> None:
+        # Early break (no pull skipped) validates only the final step, not N-1.
+        controller = object.__new__(Controller)
+        controller.config = SimpleNamespace(
+            async_loop=SimpleNamespace(
+                validation=ValidationConfig(
+                    steps=4,
+                    validate_after_training=True,
+                    validate_penultimate_after_training=True,
+                )
+            )
+        )
+        controller._trainer_policy_version = 5
+        controller._skipped_final_pull_step = None
+        controller._log_ended_validations = lambda *, step: None
+        seen: list[int] = []
+
+        async def fake_val(*, step: int) -> list[m.Metric]:
+            seen.append(step)
+            return []
+
+        controller.validate = fake_val
+        controller.metrics_processor = SimpleNamespace(
+            log=lambda *, step, metrics, is_validation: None
+        )
+        await Controller._maybe_validate_after_training(controller, step=11)
+        assert seen == [11]
+
+        # Unknown stop_target_metric raises instead of silently failing to stop.
+        controller.config.async_loop.validation = ValidationConfig(
+            steps=4,
+            validate_after_training=True,
+            validate_penultimate_after_training=True,
+            stop_target_metric="typo/metric",
+            stop_target_threshold=0.69,
+        )
+        controller._skipped_final_pull_step = 11
+        with pytest.raises(ValueError, match="typo/metric"):
+            await Controller._maybe_validate_after_training(controller, step=11)
+
+    asyncio.run(run_early_break_and_missing_metric())
+>>>>>>> theirs
