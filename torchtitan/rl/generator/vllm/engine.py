@@ -408,9 +408,11 @@ class VLLMEngine(GenerationEngine):
             scheduler = self._engine.engine_core.engine_core.scheduler
             self._session_kv_holder = config.session_kv_holder.build(
                 scheduler=scheduler,
-                offload_connector=scheduler.connector
-                if isinstance(config.kv_offload, SimpleCPUKVOffloadConfig)
-                else None,
+                offload_connector=(
+                    scheduler.connector
+                    if isinstance(config.kv_offload, SimpleCPUKVOffloadConfig)
+                    else None
+                ),
             )
 
     @staticmethod
@@ -542,18 +544,16 @@ class VLLMEngine(GenerationEngine):
                 # generators on the same host must not bind/unlink each other's socket;
                 # cache_prefix separates runs that reuse generator names, and hashing
                 # bounds the socket path length.
-                kv_transfer_config.kv_connector_extra_config[
-                    "lookup_rpc_port"
-                ] = sha256(
-                    f"{self.config.kv_offload.cache_prefix}:{generator_name}".encode()
-                ).hexdigest()[
-                    :16
-                ]
+                kv_transfer_config.kv_connector_extra_config["lookup_rpc_port"] = (
+                    sha256(
+                        f"{self.config.kv_offload.cache_prefix}:{generator_name}".encode()
+                    ).hexdigest()[:16]
+                )
             engine_kwargs["kv_transfer_config"] = kv_transfer_config
             if self._coordinate_kv_offload:
-                engine_kwargs[
-                    "scheduler_cls"
-                ] = "torchtitan.rl.generator.vllm.kv_offload_scheduler.create_kv_offload_scheduler"
+                engine_kwargs["scheduler_cls"] = (
+                    "torchtitan.rl.generator.vllm.kv_offload_scheduler.create_kv_offload_scheduler"
+                )
         vllm_compilation_config = self.config.cuda_graph.get_vllm_compilation_config(
             max_num_seqs=max_num_seqs,
             max_model_len=model.max_context_length,
@@ -832,7 +832,7 @@ class VLLMEngine(GenerationEngine):
                     "SimpleCPUKVOffloadConfig(lazy_offload=True) is enabled, but "
                     "scheduler.connector.scheduler_manager is unavailable"
                 )
-            num_cpu_blocks = max(0, connector.scheduler_manager.num_cpu_blocks - 1)
+            num_cpu_blocks = connector.scheduler_manager.num_cpu_blocks - 1
         dp_size = self.data_parallel_size
         return KVCacheCapacity(
             num_blocks=usable_blocks * dp_size,
@@ -857,7 +857,8 @@ class VLLMEngine(GenerationEngine):
         self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]
     ) -> None:
         """Fetch the model state dict into the model's weights one FSDP group at a time, and
-        reset the KV cache (and, for image prompts, vLLM's encoder cache) when configured."""
+        reset the KV cache (and, for image prompts, vLLM's encoder cache) when configured.
+        """
         self._get_model().model_state_dict_loader.load(fetch)
         if self._reset_kv_cache_on_model_state_dict_load:
             # Always reset running requests too: the only reason to reset is a strict
