@@ -6,7 +6,7 @@
 
 """MLPerf Training v6.1 `qwen35_397b_grpo` RL recipes for TitanRL.
 
-Provides small-to-medium Qwen3.5 recipes (`4B`, `9B`, `35B-A3B`) running the
+Provides Qwen3.5 recipes (`4B`, `9B`, `35B-A3B`, `397B-A17B`) running the
 MLPerf R2E-Gym splits (700 train / 251 val tasks, fixed order), the 5-tool
 OpenHands CodeActAgent harness, leave-one-out GRPO, overlong filtering, and
 grouped `pass@4` validation.
@@ -93,11 +93,12 @@ DEFAULT_VAL_JSONL = "./assets/mlperf_r2e_gym/benchmark_r2e_gym_easy_val.jsonl"
 def _mlperf_lr_and_clip(global_batch_size: int) -> tuple[float, float]:
     """MLPerf `qwen35_397b_grpo` GBS scaling rules for LR and max grad norm.
 
-    From `mlcommons/training_policies` (`training_rules.adoc:460-476`):
-    `lr = 1e-6 * sqrt(GBS / 256)` and `grad_clip = 0.125 * sqrt(256 / GBS)`.
+    Matches `mlcommons/training_results_v6.1` (`d5458b9f8c3c`, `config_GBS512.sh:7-8`):
+    `lr = round(sqrt(GBS / 256), 10) * 1e-6` (`1.4142135624e-06` at GBS 512) and
+    `grad_clip = round(0.125 / sqrt(GBS / 256), 11)` (`0.08838834765` at GBS 512).
     """
     scale = math.sqrt(global_batch_size / 256.0)
-    return 1e-6 * scale, 0.125 / scale
+    return round(scale, 10) * 1e-6, round(0.125 / scale, 11)
 
 
 def _mlperf_r2e_rollouter_config(
@@ -175,11 +176,26 @@ def _build_mlperf_config(
     target_offpolicy_steps: int,
     windowed_fifo_batches: int | None,
     activation_remat: ActivationRematConfig,
-    use_dist_moe: bool = False,
-    generator_dist_moe_transform: DistMoeTransform | None = None,
-    generator_gpu_memory_limit: float = 0.8,
+    trainer_dist_moe: DistMoeTransform | None,
+    trainer_dist_moe_runtime: DistMoeRuntime.Config | None,
+    generator_dist_moe: DistMoeTransform | None,
+    generator_dist_moe_runtime: DistMoeRuntime.Config | None,
+    generator_checkpointer: CheckpointManager.Config | None,
+    cuda_graph: VLLMCudaGraphConfig,
+    reset_kv_cache_on_model_state_dict_load: bool,
+    moment_cpu_offload_fraction: float,
+    loss_num_chunks: int,
+    generator_gpu_memory_limit: float,
 ) -> Controller.Config:
     """Shared MLPerf R2E-Gym Qwen3.5 GRPO controller config builder."""
+    if (trainer_dist_moe is None) != (trainer_dist_moe_runtime is None):
+        raise ValueError(
+            "trainer_dist_moe and trainer_dist_moe_runtime must both be set or both be None."
+        )
+    if (generator_dist_moe is None) != (generator_dist_moe_runtime is None):
+        raise ValueError(
+            "generator_dist_moe and generator_dist_moe_runtime must both be set or both be None."
+        )
     max_context_length = 65536
     max_num_batched_tokens = 16384
     lr, max_norm = _mlperf_lr_and_clip(num_prompts * num_samples)
@@ -242,6 +258,7 @@ def _build_mlperf_config(
                             betas=(0.9, 0.999),
                             eps=1e-8,
                             weight_decay=0.0,
+                            moment_cpu_offload_fraction=moment_cpu_offload_fraction,
                         )
                     ]
                 ),
@@ -256,11 +273,7 @@ def _build_mlperf_config(
                 num_tokens_per_microbatch_per_dp_rank=max_context_length,
             ),
             parallelism=trainer_parallelism,
-            dist_moe_runtime=(
-                DistMoeRuntime.Config(scratch_capacity_factor=4.0)
-                if use_dist_moe
-                else None
-            ),
+            dist_moe_runtime=trainer_dist_moe_runtime,
             activation_remat=activation_remat,
             checkpointer=CheckpointManager.Config(
                 initial_load_in_hf=True, load_only=True
@@ -268,7 +281,7 @@ def _build_mlperf_config(
             # TODO: add exact MLPerf seq-mask-tis ([0.999, 1.002]) once
             # ChunkedLossWrapper receives per-sequence boundaries.
             loss=ChunkedLossWrapper.Config(
-                num_chunks=max_context_length // 2048,
+                num_chunks=loss_num_chunks,
                 loss_fn=DAPOLoss.Config(
                     ratio_clip_low=0.2,
                     ratio_clip_high=0.28,
@@ -278,30 +291,24 @@ def _build_mlperf_config(
         ),
         generator=Generator.Config(
             model=generator_model,
-            engine=VLLMEngine.Config(cuda_graph=VLLMCudaGraphConfig(mode="FULL")),
+            engine=VLLMEngine.Config(cuda_graph=cuda_graph),
             parallelism=generator_parallelism,
-            dist_moe_runtime=(
-                DistMoeRuntime.Config(scratch_capacity_factor=4.0, inference=True)
-                if use_dist_moe
-                else None
-            ),
-            checkpointer=CheckpointManager.Config(initial_load_in_hf=True),
+            dist_moe_runtime=generator_dist_moe_runtime,
+            checkpointer=generator_checkpointer,
             gpu_memory_limit=generator_gpu_memory_limit,
             max_num_batched_tokens=max_num_batched_tokens,
-            reset_kv_cache_on_model_state_dict_load=True,
+            reset_kv_cache_on_model_state_dict_load=(
+                reset_kv_cache_on_model_state_dict_load
+            ),
             sampling=SamplingConfig(
                 temperature=1.0, top_p=1.0, max_tokens=max_context_length
             ),
         ),
     )
-    if use_dist_moe:
-        config.trainer = apply_transforms(config.trainer, [DistMoeTransform()])
-        config.generator = apply_transforms(
-            config.generator,
-            [generator_dist_moe_transform or DistMoeTransform()],
-        )
-    elif generator_dist_moe_transform is not None:
-        raise ValueError("generator_dist_moe_transform requires use_dist_moe=True.")
+    if trainer_dist_moe is not None:
+        config.trainer = apply_transforms(config.trainer, [trainer_dist_moe])
+    if generator_dist_moe is not None:
+        config.generator = apply_transforms(config.generator, [generator_dist_moe])
     return config
 
 
@@ -330,6 +337,16 @@ def rl_grpo_qwen3_5_4b_mlperf() -> Controller.Config:
         target_offpolicy_steps=1,
         windowed_fifo_batches=None,
         activation_remat=FullActivationRematConfig(),
+        trainer_dist_moe=None,
+        trainer_dist_moe_runtime=None,
+        generator_dist_moe=None,
+        generator_dist_moe_runtime=None,
+        generator_checkpointer=CheckpointManager.Config(initial_load_in_hf=True),
+        cuda_graph=VLLMCudaGraphConfig(mode="FULL"),
+        reset_kv_cache_on_model_state_dict_load=True,
+        moment_cpu_offload_fraction=0.0,
+        loss_num_chunks=32,
+        generator_gpu_memory_limit=0.8,
     )
 
 
@@ -359,6 +376,16 @@ def rl_grpo_qwen3_5_9b_mlperf() -> Controller.Config:
         target_offpolicy_steps=1,
         windowed_fifo_batches=None,
         activation_remat=FullActivationRematConfig(),
+        trainer_dist_moe=None,
+        trainer_dist_moe_runtime=None,
+        generator_dist_moe=None,
+        generator_dist_moe_runtime=None,
+        generator_checkpointer=CheckpointManager.Config(initial_load_in_hf=True),
+        cuda_graph=VLLMCudaGraphConfig(mode="FULL"),
+        reset_kv_cache_on_model_state_dict_load=True,
+        moment_cpu_offload_fraction=0.0,
+        loss_num_chunks=32,
+        generator_gpu_memory_limit=0.8,
     )
 
 
@@ -413,11 +440,128 @@ def rl_grpo_qwen3_5_35b_a3b_mlperf() -> Controller.Config:
                 )
             ],
         ),
-        use_dist_moe=True,
-        generator_dist_moe_transform=DistMoeTransform(
+        trainer_dist_moe=DistMoeTransform(),
+        trainer_dist_moe_runtime=DistMoeRuntime.Config(scratch_capacity_factor=4.0),
+        generator_dist_moe=DistMoeTransform(
             expert_precision="mxfp8",
             block_scaled_config=BlockScaledConfig(pipeline="mega"),
             mxfp8_mega_fused_inference=True,
         ),
+        generator_dist_moe_runtime=DistMoeRuntime.Config(
+            scratch_capacity_factor=4.0, inference=True
+        ),
+        generator_checkpointer=CheckpointManager.Config(initial_load_in_hf=True),
+        cuda_graph=VLLMCudaGraphConfig(mode="FULL"),
+        reset_kv_cache_on_model_state_dict_load=True,
+        moment_cpu_offload_fraction=0.0,
+        loss_num_chunks=32,
+        generator_gpu_memory_limit=0.85,
+    )
+
+
+# vLLM's default list captures 130 FULL graphs (~6 min per engine on GB300);
+# these 19 sizes capture 32 graphs (~1 min on GB300).
+_MLPERF_397B_CUDAGRAPH_SIZES = (
+    1,
+    2,
+    4,
+    8,
+    16,
+    24,
+    32,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+)
+
+
+def rl_grpo_qwen3_5_397b_a17b_mlperf() -> Controller.Config:
+    """MLPerf v6.1 `qwen35_397b_grpo` recipe for 64 GPUs.
+
+    trainer      32 GPUs, BF16, FSDP 16 x TP 2 x EP 16, sequence parallel; Adam moments on the host
+    generators   4 engines x 8 GPUs, DP 8 x TP 1 x EP 8, MXFP8 Dist-MoE; first weights arrive by sync
+    remat        the 15 full-attention blocks (layers 3, 7, ..., 59) save `inner_attention`;
+                 the 45 GDN blocks recompute everything
+    off-policy   96 rollout groups in flight (1,536 sandboxes); a batch is at most 4 policy versions old
+
+    Needs: one NVLink domain per EP group; ~260 GiB of GPU memory per trainer GPU; pinned host memory of
+    ~160 GB per trainer GPU and ~100 GB per generator GPU; and
+    `PYTORCH_ALLOC_CONF=expandable_segments:True,pinned_max_round_threshold_mb:1`.
+    Each unit of `vmm_capacity_factor` above `scratch_capacity_factor` pins ~8.7 GB of host memory
+    per trainer GPU. See `torchtitan/rl/examples/verifiers/r2e_gym/README.md` for differences from the
+    MLPerf reference.
+    """
+    from dist_moe import BlockScaledConfig
+
+    return _build_mlperf_config(
+        model_flavor="397B-A17B",
+        hf_assets_path="./assets/hf/Qwen3.5-397B-A17B",
+        dump_folder="outputs/rl/qwen3_5_397b_a17b_mlperf",
+        num_training_steps=11,
+        num_prompts=32,
+        num_samples=16,
+        num_generators=4,
+        trainer_parallelism=ParallelismConfig(
+            data_parallel_shard_degree=16,
+            tensor_parallel_degree=2,
+            enable_sequence_parallel=True,
+            expert_parallel_degree=16,
+        ),
+        generator_parallelism=InferenceParallelismConfig(
+            data_parallel_degree=8,
+            tensor_parallel_degree=1,
+            expert_parallel_degree=8,
+        ),
+        validation=ValidationConfig(
+            steps=251,
+            freq=None,
+            num_samples_per_prompt=4,
+            temperature=0.1,
+            top_p=0.95,
+            validate_at_step_0=False,
+            validate_after_training=True,
+        ),
+        target_offpolicy_steps=2,
+        windowed_fifo_batches=2,
+        activation_remat=ActivationRematConfig(
+            save_regions=[],
+            block_overrides=[
+                BlockRematOverride(
+                    # Full-attention blocks are every 4th layer ((layer_id + 1) % 4 == 0).
+                    blocks=[f"layers.{i}" for i in range(3, 60, 4)],
+                    save_regions=["*inner_attention"],
+                )
+            ],
+        ),
+        trainer_dist_moe=DistMoeTransform(),
+        trainer_dist_moe_runtime=DistMoeRuntime.Config(
+            scratch_capacity_factor=4.0,
+            vmm_capacity_factor=8.0,
+        ),
+        generator_dist_moe=DistMoeTransform(
+            expert_precision="mxfp8",
+            block_scaled_config=BlockScaledConfig(pipeline="mega"),
+            mxfp8_mega_fused_inference=True,
+        ),
+        generator_dist_moe_runtime=DistMoeRuntime.Config(
+            scratch_capacity_factor=8.0,
+            inference=True,
+        ),
+        generator_checkpointer=None,
+        cuda_graph=VLLMCudaGraphConfig(
+            mode="FULL", capture_sizes=list(_MLPERF_397B_CUDAGRAPH_SIZES)
+        ),
+        reset_kv_cache_on_model_state_dict_load=False,
+        moment_cpu_offload_fraction=1.0,
+        loss_num_chunks=16,
         generator_gpu_memory_limit=0.85,
     )

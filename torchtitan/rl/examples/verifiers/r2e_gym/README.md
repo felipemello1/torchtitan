@@ -20,9 +20,9 @@ Verifiers 0.5.0 (`verifiers.v1`).
   `runtime.write` with zero in-container network egress.
 - `prompts/`: prompt templates (`system_prompt.j2`, `user_prompt.j2`,
   `security_risk_assessment.j2`) and tool schemas (`tools.json`).
-- `torchtitan_recipes/rl/verifiers_r2e_gym.py`: small-to-medium Qwen3.5 recipes
+- `torchtitan_recipes/rl/verifiers_r2e_gym.py`: Qwen3.5 recipes
   (`rl_grpo_qwen3_5_4b_mlperf`, `rl_grpo_qwen3_5_9b_mlperf`,
-  `rl_grpo_qwen3_5_35b_a3b_mlperf`).
+  `rl_grpo_qwen3_5_35b_a3b_mlperf`, `rl_grpo_qwen3_5_397b_a17b_mlperf`).
 
 ## Dataset setup
 
@@ -84,14 +84,22 @@ There is no CLI flag for dataset or checkpoint paths; edit `hf_assets_path`,
   `drop_overlong_rollouts=True`. Exact MLPerf `seq-mask-tis` (`[0.999, 1.002]`) is
   not yet implemented because sequence boundaries do not flow through
   `ChunkedLossWrapper`.
-- **Validation schedule:** MLPerf evaluates checkpoints offline at every step from
-  step 18; TitanRL runs `pass@4` validation overlapped with training (so a single
-  validation pass can span multiple generator policy versions).
-- **MoE router gate:** `rl_grpo_qwen3_5_35b_a3b_mlperf` follows TitanRL's RL
-  default (`build_rl_model_configs` freezes `expert_bias` and removes `aux_loss`,
+- **Validation schedule:** MLPerf evaluates checkpoints offline (from step 18 at
+  GBS 256, or step 10 at GBS 512); TitanRL runs `pass@4` validation overlapped
+  with training (so a single pass can span multiple generator policy versions),
+  while `rl_grpo_qwen3_5_397b_a17b_mlperf` validates once after its last step.
+- **MoE router gate:** `rl_grpo_qwen3_5_35b_a3b_mlperf` and
+  `rl_grpo_qwen3_5_397b_a17b_mlperf` follow TitanRL's RL default
+  (`build_rl_model_configs` freezes `expert_bias` and removes `aux_loss`,
   keeping `router.freeze_gate=False`). MLPerf's reference sets
   `freeze_moe_router: true`; override `moe.router.freeze_gate = True` if exact
-  router freezing is needed.
+  router freezing is needed (for `397B-A17B`, also set
+  `generator.checkpointer = CheckpointManager.Config(initial_load_in_hf=True)`
+  so frozen gates load on generators).
+- **Prefix KV cache across weight loads:** `rl_grpo_qwen3_5_397b_a17b_mlperf`
+  keeps generator KV across weight loads
+  (`reset_kv_cache_on_model_state_dict_load=False`), whereas the MLPerf
+  reference resets its prefix cache each step.
 
 ## Provenance
 
