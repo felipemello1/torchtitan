@@ -312,3 +312,27 @@ def test_failed_step_hands_its_in_flight_pull_to_run_for_teardown() -> None:
         assert not pull.done()
 
     asyncio.run(run())
+
+
+def test_trainer_loop_skips_final_pull_for_penultimate_validation() -> None:
+    events: list[str] = []
+    controller = _controller(events)
+    controller.config.async_loop.num_training_steps = 2
+    controller.config.async_loop.validation = ValidationConfig(
+        steps=4,
+        validate_after_training=True,
+        validate_penultimate_after_training=True,
+    )
+    controller._skipped_final_pull_step = None
+
+    asyncio.run(
+        asyncio.wait_for(
+            controller._trainer_loop(_batch_queue(2), num_training_steps=2),
+            timeout=10,
+        )
+    )
+
+    pulls = [e for e in events if e.startswith("pull ")]
+    assert pulls == ["pull 1"]
+    assert controller._skipped_final_pull_step == 2
+    assert controller._model_state_dict_pull_tasks == []
