@@ -38,12 +38,46 @@ class DAPOLoss(PolicyGradientLoss):
         """Upper clip: the ratio is clamped to ``<= 1 + ratio_clip_high``. Set larger
         than ``ratio_clip_low`` for DAPO "clip-higher" (e.g. 0.28)."""
 
+        force_on_policy_ratio: bool = False
+        """Force the PPO ratio to 1 in forward while keeping its gradient
+        (``exp(log_p - log_p.detach())``). Use only for single-epoch updates."""
+
+        use_importance_sampling_correction: bool = False
+        """Multiply the on-policy surrogate by detached ``exp(log_p.detach() - log_q)``
+        (non-truncated token IS correction for seq-mask-tis). Requires
+        ``force_on_policy_ratio=True``."""
+
+        def __post_init__(self) -> None:
+            if (
+                self.use_importance_sampling_correction
+                and not self.force_on_policy_ratio
+            ):
+                raise ValueError(
+                    "use_importance_sampling_correction=True requires "
+                    "force_on_policy_ratio=True"
+                )
+            if self.force_on_policy_ratio and self.score_centering is not None:
+                raise ValueError(
+                    "force_on_policy_ratio=True cannot be combined with score_centering"
+                )
+
     def __init__(self, config: Config) -> None:
         super().__init__(config)
         self.ratio_clip_low = config.ratio_clip_low
         self.ratio_clip_high = config.ratio_clip_high
+        self.force_on_policy_ratio = config.force_on_policy_ratio
+        self.use_importance_sampling_correction = (
+            config.use_importance_sampling_correction
+        )
 
     def token_loss(self, tokens: ScoredTokens) -> torch.Tensor:
+        if self.force_on_policy_ratio:
+            on_policy_ratio = (
+                tokens.trainer_logprobs - tokens.trainer_logprobs.detach()
+            ).exp()
+            if self.use_importance_sampling_correction:
+                return -(tokens.ratio.detach() * on_policy_ratio * tokens.advantages)
+            return -(on_policy_ratio * tokens.advantages)
         ratio, advantages = tokens.ratio, tokens.advantages
         clipped_ratio = self._clip(ratio)
         return -torch.min(ratio * advantages, clipped_ratio * advantages)

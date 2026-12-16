@@ -144,6 +144,8 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
         generator_topk_logprobs: torch.Tensor | None = None,
         generator_kept_token_ids: torch.Tensor | None = None,
         generator_kept_logprobs: torch.Tensor | None = None,
+        sequence_ids: torch.Tensor | None = None,
+        seq_mask_tis_keep_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute the policy-gradient loss.
 
@@ -169,6 +171,7 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
             (loss, metrics) where loss is a scalar tensor and metrics is a dict of
             scalar tensors pre-normalized for SUM reduction across DP ranks.
         """
+        del sequence_ids
         vocab_parallel_group = spmd_mesh_group("tp")
         trainer_kept_logprobs = None
         if generator_kept_token_ids is not None:
@@ -254,7 +257,12 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
             )
             token_loss = token_loss + advantages * correction
 
-        masked_loss = token_loss * effective_loss_mask
+        loss_mask_for_loss = (
+            effective_loss_mask & seq_mask_tis_keep_mask
+            if seq_mask_tis_keep_mask is not None
+            else effective_loss_mask
+        )
+        masked_loss = token_loss * loss_mask_for_loss
         loss = _normalize(masked_loss.sum(), global_loss_token_counts)
 
         with torch.no_grad():

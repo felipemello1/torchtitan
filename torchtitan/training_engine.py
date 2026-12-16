@@ -238,6 +238,15 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                         "replay: replay reruns a checked step, which would preprocess its "
                         "microbatches again."
                     )
+            if (
+                isinstance(self.loss, ChunkedLossWrapper.Config)
+                and self.loss.seq_mask_tis_bounds is not None
+                and not self.training.disable_accelerator_graphs
+            ):
+                raise ValueError(
+                    "ChunkedLossWrapper.seq_mask_tis_bounds requires "
+                    "training.disable_accelerator_graphs=True."
+                )
             num_tokens = self.training.num_tokens_per_microbatch_per_dp_rank
             sequence_parallel_degree = (
                 self.parallelism.tensor_parallel_degree

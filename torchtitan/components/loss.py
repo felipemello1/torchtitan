@@ -20,7 +20,11 @@ from torch.distributed.device_mesh import DeviceMesh
 from torchtitan.config import Function
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.distributed.local_compile import local_compile
-from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_size
+from torchtitan.distributed.spmd_types import (
+    current_spmd_mesh,
+    spmd_mesh_group,
+    spmd_mesh_size,
+)
 
 # PyTorch's default ignore index for cross-entropy loss
 IGNORE_INDEX = -100
@@ -1023,14 +1027,176 @@ class ChunkedLossWrapper(Loss[LossInput]):
         loss_fn: Loss.Config = field(default_factory=CrossEntropyLoss.Config)
         """Loss applied to each chunk's logits."""
 
+        seq_mask_tis_bounds: tuple[float, float] | None = None
+        """Optional ``(low, high)`` geometric-mean IS ratio bounds for sequence-level
+        masking (e.g. ``(0.999, 1.002)``). None disables the pre-pass."""
+
+        seq_logprob_error_threshold: float | None = None
+        """Optional per-sequence mean ``exp(|log_p - log_q|)`` threshold; sequences
+        exceeding it are masked out alongside ``seq_mask_tis_bounds``."""
+
+        seq_mask_tis_apply: bool = True
+        """When False with ``seq_mask_tis_bounds`` set, log the masked token fraction
+        without zeroing dropped sequences in the loss (diagnostic mode)."""
+
+        def __post_init__(self) -> None:
+            if self.seq_mask_tis_bounds is not None:
+                low, high = self.seq_mask_tis_bounds
+                if low <= 0.0 or low > high:
+                    raise ValueError(
+                        "seq_mask_tis_bounds must satisfy 0 < low <= high, got "
+                        f"{self.seq_mask_tis_bounds}"
+                    )
+            if self.seq_logprob_error_threshold is not None:
+                if self.seq_mask_tis_bounds is None:
+                    raise ValueError(
+                        "seq_logprob_error_threshold requires seq_mask_tis_bounds"
+                    )
+                if self.seq_logprob_error_threshold <= 0.0:
+                    raise ValueError(
+                        "seq_logprob_error_threshold must be positive, got "
+                        f"{self.seq_logprob_error_threshold}"
+                    )
+
     def __init__(self, config: Config):
         self.num_chunks = config.num_chunks
         self.loss_fn: Callable[..., LossResult] = config.loss_fn.build()
+        self.seq_mask_tis_bounds = config.seq_mask_tis_bounds
+        self.seq_logprob_error_threshold = config.seq_logprob_error_threshold
+        self.seq_mask_tis_apply = config.seq_mask_tis_apply
         self.lm_head: nn.Module | None = None
 
     def set_lm_head(self, lm_head: nn.Module) -> None:
         """Set the lm_head module. Must be called before the first __call__."""
         self.lm_head = lm_head
+
+    def _compute_seq_mask_tis(
+        self,
+        *,
+        lm_head: nn.Module,
+        hidden_chunks: tuple[torch.Tensor, ...],
+        label_chunks: tuple[torch.Tensor, ...],
+        input_chunks: dict[str, Any],
+        num_chunks: int,
+        global_loss_token_counts: torch.Tensor | None,
+    ) -> tuple[tuple[torch.Tensor, ...] | None, dict[str, torch.Tensor]]:
+        """No-grad pre-pass computing per-sequence IS geometric mean and mean exp(|Δ|) mask.
+
+        Example (bounds=(0.999, 1.002), threshold=2.0):
+            seq 1: geo_mean=1.000, mean(exp(|Δ|))=1.01 -> kept (True)
+            seq 2: geo_mean=1.050, mean(exp(|Δ|))=1.05 -> masked (False), loss zeroed
+        """
+        if self.seq_mask_tis_bounds is None:
+            raise ValueError("_compute_seq_mask_tis requires seq_mask_tis_bounds")
+        if spmd_mesh_size("cp") > 1:
+            raise ValueError(
+                "seq_mask_tis_bounds requires context_parallel_degree == 1"
+            )
+        if "generator_kept_token_ids" in input_chunks:
+            raise ValueError(
+                "seq_mask_tis_bounds does not support top-k/top-p kept-set replay"
+            )
+        missing = [
+            key
+            for key in ("sequence_ids", "generator_logprobs", "loss_mask")
+            if key not in input_chunks
+        ]
+        if missing:
+            raise ValueError(f"seq_mask_tis_bounds requires {missing} in loss_inputs")
+
+        sequence_id_chunks = input_chunks["sequence_ids"]
+        generator_logprob_chunks = input_chunks["generator_logprobs"]
+        loss_mask_chunks = input_chunks["loss_mask"]
+        temperature_chunks = input_chunks.get("temperature")
+
+        vocab_parallel_group = spmd_mesh_group("tp")
+        global_vocab_size = self.loss_fn.global_vocab_size
+        max_sequence_id = int(
+            torch.stack([c.max() for c in sequence_id_chunks if c.numel() > 0])
+            .max()
+            .item()
+        )
+        device = hidden_chunks[0].device
+        seq_log_ratio_sum = torch.zeros(
+            max_sequence_id + 1, dtype=torch.float32, device=device
+        )
+        seq_token_count = torch.zeros(
+            max_sequence_id + 1, dtype=torch.float32, device=device
+        )
+        seq_exp_abs_err_sum = torch.zeros(
+            max_sequence_id + 1, dtype=torch.float32, device=device
+        )
+
+        # Phase 1: accumulate per-sequence log-ratio sums and exp(|Δ|) errors across chunks.
+        with torch.no_grad():
+            for chunk_index in range(num_chunks):
+                logits = lm_head(hidden_chunks[chunk_index])
+                trainer_logprobs = compute_logprobs(
+                    logits,
+                    label_chunks[chunk_index],
+                    vocab_parallel_group=vocab_parallel_group,
+                    return_entropy=False,
+                    global_vocab_size=global_vocab_size,
+                    temperature=(
+                        temperature_chunks[chunk_index]
+                        if isinstance(temperature_chunks, tuple)
+                        else None
+                    ),
+                )
+                del logits
+
+                generator_logprobs = generator_logprob_chunks[chunk_index]
+                valid = loss_mask_chunks[chunk_index] & torch.isfinite(
+                    generator_logprobs
+                )
+                delta = (trainer_logprobs - generator_logprobs).float()
+                nonfinite_valid = valid & ~torch.isfinite(delta)
+                log_is = torch.where(valid & ~nonfinite_valid, delta, 0.0)
+                # Per-sequence mean(exp(|log_p - log_q|)); nonfinite trainer logprobs fail.
+                exp_abs_err = torch.where(
+                    nonfinite_valid,
+                    float("inf"),
+                    torch.where(valid, torch.exp(log_is.abs().clamp(max=80.0)), 0.0),
+                )
+
+                sequence_ids = sequence_id_chunks[chunk_index].long()
+                seq_log_ratio_sum.scatter_add_(0, sequence_ids, log_is)
+                seq_token_count.scatter_add_(0, sequence_ids, valid.float())
+                seq_exp_abs_err_sum.scatter_add_(0, sequence_ids, exp_abs_err)
+
+            # Phase 2: evaluate per-sequence keep mask and masked token fraction.
+            low, high = self.seq_mask_tis_bounds
+            has_tokens = seq_token_count > 0
+            safe_count = seq_token_count.clamp_min(1.0)
+            seq_geomean = torch.exp(
+                torch.where(has_tokens, seq_log_ratio_sum / safe_count, 0.0)
+            )
+            seq_kept = (seq_geomean >= low) & (seq_geomean <= high)
+            if self.seq_logprob_error_threshold is not None:
+                seq_mean_exp_err = torch.where(
+                    has_tokens, seq_exp_abs_err_sum / safe_count, 0.0
+                )
+                seq_kept = seq_kept & (
+                    seq_mean_exp_err <= self.seq_logprob_error_threshold
+                )
+
+            dropped_tokens = torch.where(
+                has_tokens & ~seq_kept, seq_token_count, 0.0
+            ).sum()
+            denom = (
+                global_loss_token_counts.reshape(-1)[0].clamp_min(1)
+                if global_loss_token_counts is not None
+                else seq_token_count.sum().clamp_min(1.0)
+            )
+            metrics = {"loss/seq_mask_tis_masked_token_frac": dropped_tokens / denom}
+            keep_mask_chunks = (
+                tuple(
+                    seq_kept[sequence_ids.long()] for sequence_ids in sequence_id_chunks
+                )
+                if self.seq_mask_tis_apply
+                else None
+            )
+            return keep_mask_chunks, metrics
 
     def __call__(
         self,
@@ -1145,6 +1311,23 @@ class ChunkedLossWrapper(Loss[LossInput]):
                 run_backward=run_backward,
                 outer_backward_follows=decoder_requires_grad,
             ) as fsdp:
+                seq_tis_metrics: dict[str, torch.Tensor] = {}
+                if self.seq_mask_tis_bounds is not None:
+                    if is_multi_output:
+                        raise ValueError(
+                            "seq_mask_tis_bounds does not support multi-output models"
+                        )
+                    keep_mask_chunks, seq_tis_metrics = self._compute_seq_mask_tis(
+                        lm_head=lm_head,
+                        hidden_chunks=hidden_state_chunks_per_output[0],
+                        label_chunks=label_chunks_per_output[0],
+                        input_chunks=input_chunks,
+                        num_chunks=num_chunks,
+                        global_loss_token_counts=global_loss_token_counts,
+                    )
+                    if keep_mask_chunks is not None:
+                        input_chunks["seq_mask_tis_keep_mask"] = keep_mask_chunks
+
                 for chunk_index in range(num_chunks):
                     if chunk_index == num_chunks - 1:
                         fsdp.before_last_forward()
@@ -1194,6 +1377,7 @@ class ChunkedLossWrapper(Loss[LossInput]):
                                     h_chunk.grad = None
 
             metrics = combine_loss_metrics(chunk_metrics_list)
+            metrics.update(seq_tis_metrics)
             if not decoder_requires_grad:
                 # Scaling this leaf cannot rescale already accumulated head gradients.
                 return total_loss.requires_grad_(run_backward), metrics

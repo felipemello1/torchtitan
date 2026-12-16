@@ -129,6 +129,7 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
             "temperature": self.temperature,
             "loss_mask": self.loss_mask,
             "advantages": self.advantages,
+            "sequence_ids": (self.positions == 0).cumsum(dim=0, dtype=torch.int32),
         }
         if self.generator_topk_token_ids is not None:
             token_ids_key, logprobs_key = self._row_keys()

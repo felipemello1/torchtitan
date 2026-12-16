@@ -348,6 +348,7 @@ def test_microbatch_moves_loss_kwargs_with_the_model_inputs() -> None:
         "temperature",
         "loss_mask",
         "advantages",
+        "sequence_ids",
     }
     for value in input_dict["loss_kwargs"].values():
         assert value.device.type == "meta"
