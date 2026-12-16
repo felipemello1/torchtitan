@@ -326,8 +326,11 @@ class AsyncLoopConfig(Configurable.Config):
     startup_initial_groups: int | None = None
     """Optional warm-start cap on prompt groups dispatched at t=0 before ramping to full capacity."""
 
+    startup_hold_seconds: float = 0.0
+    """Seconds to hold at ``startup_initial_groups`` before starting the linear ramp."""
+
     startup_ramp_seconds: float = 0.0
-    """Seconds over which to linearly trickle the remaining initial groups after ``startup_initial_groups``."""
+    """Seconds over which to linearly trickle the remaining initial groups after ``startup_hold_seconds``."""
 
     def __post_init__(self) -> None:
         if self.num_prompts_per_train_step < 1:
@@ -350,6 +353,10 @@ class AsyncLoopConfig(Configurable.Config):
             raise ValueError(
                 "startup_initial_groups must be in [1, (target_offpolicy_steps + 1) * "
                 f"num_prompts_per_train_step] ({max_active}), got {self.startup_initial_groups}"
+            )
+        if self.startup_hold_seconds < 0.0:
+            raise ValueError(
+                f"startup_hold_seconds must be >= 0, got {self.startup_hold_seconds}"
             )
         if self.startup_ramp_seconds < 0.0:
             raise ValueError(
@@ -1513,6 +1520,7 @@ class Controller(Configurable):
         # steps. finally, c) we need to check how will this data input loop truly overlaps with the
         # rollout loop.
         ramp_initial = self.config.async_loop.startup_initial_groups
+        ramp_hold = self.config.async_loop.startup_hold_seconds
         ramp_seconds = self.config.async_loop.startup_ramp_seconds
         ramp_total = (
             self.config.async_loop.target_offpolicy_steps + 1
@@ -1522,11 +1530,11 @@ class Controller(Configurable):
         while await group_buffer.wait_for_slot():
             if (
                 ramp_initial is not None
-                and ramp_seconds > 0.0
+                and (ramp_hold > 0.0 or ramp_seconds > 0.0)
                 and ramp_initial <= launched < ramp_total
             ):
                 frac = (launched - ramp_initial + 1) / (ramp_total - ramp_initial)
-                deadline = ramp_start + frac * ramp_seconds
+                deadline = ramp_start + ramp_hold + frac * ramp_seconds
                 while not group_buffer._closed:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
