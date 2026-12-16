@@ -304,17 +304,23 @@ class Trainer(Configurable):
         doc_len = min(max(1, num_tokens // 4 - 1), max_ctx)
 
         def _make_synthetic(
-            positions: torch.Tensor, *, allow_shared_prefixes: bool
+            positions: torch.Tensor, *, allow_shared_prefixes: bool, pad_tail: int = 0
         ) -> tuple[TrainingMicrobatch, dict[str, torch.Tensor]]:
             padding_mask = torch.zeros(num_tokens, dtype=torch.bool)
+            if pad_tail > 0:
+                padding_mask[-pad_tail:] = True
             loss_mask = torch.zeros(num_tokens, dtype=torch.bool)
-            loss_mask[-max(1, num_tokens // 5) :] = True
+            loss_start = max(0, num_tokens - pad_tail - max(1, num_tokens // 5))
+            loss_end = num_tokens - pad_tail
+            loss_mask[loss_start:loss_end] = True
             loss_tok, routing_tok = get_mtp_token_counts(
                 target_mask=loss_mask,
                 positions=positions,
                 padding_mask=padding_mask,
                 num_mtp_layers=0,
             )
+            advantages = torch.zeros(num_tokens, dtype=torch.float32)
+            advantages[loss_start:loss_end] = 1.0
             mb = TrainingMicrobatch(
                 input=token_ids,
                 labels=labels,
@@ -325,7 +331,7 @@ class Trainer(Configurable):
                 generator_logprobs=torch.full((num_tokens,), -1.0, dtype=torch.float32),
                 temperature=torch.ones(num_tokens, dtype=torch.float32),
                 loss_mask=loss_mask,
-                advantages=torch.zeros(num_tokens, dtype=torch.float32),
+                advantages=advantages,
                 allow_shared_prefixes=allow_shared_prefixes,
             )
             denom = aux_loss_denominators(
@@ -334,11 +340,14 @@ class Trainer(Configurable):
             )
             return mb, denom
 
+        base_positions = torch.arange(num_tokens, dtype=torch.int64) % doc_len
         warmup_batches: list[tuple[TrainingMicrobatch, dict[str, torch.Tensor]]] = [
+            _make_synthetic(base_positions, allow_shared_prefixes=False),
             _make_synthetic(
-                torch.arange(num_tokens, dtype=torch.int64) % doc_len,
+                base_positions,
                 allow_shared_prefixes=False,
-            )
+                pad_tail=min(512, max(0, num_tokens // 8)),
+            ),
         ]
         if share_prompt and num_tokens >= 256:
             # Warm up both (num_roots=1, perm_is_identity=True) and (num_roots>=2, perm_is_identity=False)
@@ -379,12 +388,16 @@ class Trainer(Configurable):
 
         saved_ntokens = engine.ntokens_seen
         try:
+            # Run the first two synthetic microbatches as a 2-MB accumulated step so grad
+            # accumulation, padding, and seq-mask loss kernels all compile before Step 1.
             for idx, (synthetic, denom) in enumerate(warmup_batches):
+                is_accum_first = idx == 0 and len(warmup_batches) >= 2 and not share_prompt
                 engine.forward_backward(
                     microbatch_groups=[[synthetic] * num_pp_microbatches],
                     aux_loss_denominators=denom,
+                    ends_step=not is_accum_first,
                 )
-                if idx < len(warmup_batches) - 1:
+                if not is_accum_first and idx < len(warmup_batches) - 1:
                     engine.optim.zero_grad(set_to_none=True)
                     engine._step_started = False
                     engine._has_unreduced_gradients = False
@@ -404,8 +417,9 @@ class Trainer(Configurable):
             engine._has_unreduced_gradients = False
             engine.local_loss_token_count = 0
             engine.ntokens_seen = saved_ntokens
-        # Materialize lazy optimizer state (e.g. AdamW FP32 moments) and compile fused
-        # optimizer kernels during Step-1 wait (~16s on 397B) with lr=0 and zero grads.
+        # Materialize lazy optimizer state (if not already pre-offloaded to CPU) AND run one
+        # lr=0, zero-grad optimizer step so fused AdamW / DTensor kernels compile during Step-1
+        # wait (~12-16s on 397B) even when init_cpu_offloaded_moments pre-populated optim.state.
         if engine.device.type != "xpu":
             if torch.accelerator.is_available() and (
                 not hasattr(utils.device_module, "is_initialized")
@@ -416,6 +430,45 @@ class Trainer(Configurable):
         engine.optim._is_first_step_call = False
         for optimizer in engine.optim.optimizers:
             init_optim_state(optimizer)
+            if isinstance(optimizer, (torch.optim.Adam, torch.optim.AdamW)):
+                params = [
+                    p
+                    for group in optimizer.param_groups
+                    for p in group["params"]
+                    if p.requires_grad
+                ]
+                # Only run the zero-lr kernel warmup on fresh step-0 optimizers so resumed runs
+                # never alter existing moments.
+                if params and all(
+                    "step" in optimizer.state.get(p, {})
+                    and optimizer.state[p]["step"].item() == 0
+                    for p in params
+                ):
+                    saved_lrs = []
+                    for group in optimizer.param_groups:
+                        saved_lrs.append(group["lr"])
+                        group["lr"] = (
+                            torch.zeros_like(group["lr"])
+                            if isinstance(group["lr"], torch.Tensor)
+                            else 0.0
+                        )
+                    for p in params:
+                        p.grad = torch.zeros_like(p)
+                    try:
+                        optimizer.step()
+                    finally:
+                        for p in params:
+                            p.grad = None
+                            st = optimizer.state[p]
+                            st["step"].zero_()
+                            st["exp_avg"].zero_()
+                            st["exp_avg_sq"].zero_()
+                            if "max_exp_avg_sq" in st:
+                                st["max_exp_avg_sq"].zero_()
+                        for group, lr in zip(
+                            optimizer.param_groups, saved_lrs, strict=True
+                        ):
+                            group["lr"] = lr
         engine.device_memory_monitor.reset_peak_stats()
         logger.info(
             f"Trainer warmup forward/backward complete (num_tokens={num_tokens}, share_prompt={share_prompt})"
