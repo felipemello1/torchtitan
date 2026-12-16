@@ -258,7 +258,10 @@ class ValidationConfig:
                 "greedy validation (temperature=0) repeats the same rollout; set "
                 f"num_samples_per_prompt=1, got {self.num_samples_per_prompt}"
             )
-        if self.validate_penultimate_after_training and not self.validate_after_training:
+        if (
+            self.validate_penultimate_after_training
+            and not self.validate_after_training
+        ):
             raise ValueError(
                 "validate_penultimate_after_training=True requires "
                 "validate_after_training=True"
@@ -320,6 +323,12 @@ class AsyncLoopConfig(Configurable.Config):
     warmup_trainer_before_step_1: bool = False
     """Run ``trainer.warmup()`` concurrently while waiting for the first training batch."""
 
+    startup_initial_groups: int | None = None
+    """Optional warm-start cap on prompt groups dispatched at t=0 before ramping to full capacity."""
+
+    startup_ramp_seconds: float = 0.0
+    """Seconds over which to linearly trickle the remaining initial groups after ``startup_initial_groups``."""
+
     def __post_init__(self) -> None:
         if self.num_prompts_per_train_step < 1:
             raise ValueError(
@@ -333,6 +342,18 @@ class AsyncLoopConfig(Configurable.Config):
         if self.target_offpolicy_steps < 0:
             raise ValueError(
                 f"target_offpolicy_steps must be >= 0, got {self.target_offpolicy_steps}"
+            )
+        max_active = (self.target_offpolicy_steps + 1) * self.num_prompts_per_train_step
+        if self.startup_initial_groups is not None and not (
+            1 <= self.startup_initial_groups <= max_active
+        ):
+            raise ValueError(
+                "startup_initial_groups must be in [1, (target_offpolicy_steps + 1) * "
+                f"num_prompts_per_train_step] ({max_active}), got {self.startup_initial_groups}"
+            )
+        if self.startup_ramp_seconds < 0.0:
+            raise ValueError(
+                f"startup_ramp_seconds must be >= 0, got {self.startup_ramp_seconds}"
             )
         if self.windowed_fifo_batches is not None and self.windowed_fifo_batches < 1:
             raise ValueError(
@@ -1067,9 +1088,7 @@ class Controller(Configurable):
         # loop, so every rank must be running it first).
         with sl.log_trace_span("generator_start_engine_loop"):
             await self.generator_router.start_engine_loop.call_one()
-        self._rank0_generators = (
-            await self.generator_router.rank0_generators.call_one()
-        )
+        self._rank0_generators = await self.generator_router.rank0_generators.call_one()
 
         # Initial push and pull: generators pull the trainer's trainable weights at
         # start_step; they load the frozen ones (e.g. a LoRA base) from
@@ -1493,7 +1512,28 @@ class Controller(Configurable):
         # can release them in _training_batch_builder_loop while still preserving max offpolicy
         # steps. finally, c) we need to check how will this data input loop truly overlaps with the
         # rollout loop.
+        ramp_initial = self.config.async_loop.startup_initial_groups
+        ramp_seconds = self.config.async_loop.startup_ramp_seconds
+        ramp_total = (
+            self.config.async_loop.target_offpolicy_steps + 1
+        ) * self.config.async_loop.num_prompts_per_train_step
+        launched = 0
+        ramp_start = time.monotonic()
         while await group_buffer.wait_for_slot():
+            if (
+                ramp_initial is not None
+                and ramp_seconds > 0.0
+                and ramp_initial <= launched < ramp_total
+            ):
+                frac = (launched - ramp_initial + 1) / (ramp_total - ramp_initial)
+                deadline = ramp_start + frac * ramp_seconds
+                while not group_buffer._closed:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    await asyncio.sleep(min(remaining, 0.05))
+                if group_buffer._closed:
+                    break
             with sl.log_trace_span("get_training_sample"):
                 # to_thread: Dont block on dataset reads
                 index, sample = await asyncio.to_thread(
@@ -1505,6 +1545,7 @@ class Controller(Configurable):
                     sample=sample,
                 )
             )
+            launched += 1
         logger.info("Buffer closed; data input loop stopping")
 
     async def _rollout_loop(
