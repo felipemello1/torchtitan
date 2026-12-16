@@ -514,14 +514,16 @@ class InterGeneratorRouter(Configurable):
                 )
                 raise
 
-        # Start the pulls in parallel. Technically we could do rolling sync to
-        # maintain availability during model state dict loads, but that's not a priority
-        # for now.
-        # TODO(perf): stagger the per-generator fetches when num_generators is large so they don't
-        #   all read the trainer's CPU-staged weights at once -- bounds trainer host RAM. Matters for
-        #   big models / many generators, not at small scale.
+        # Stagger per-generator NIXL reads (1 replica at a time) so 4 replicas x 8 ranks
+        # don't simultaneously saturate trainer UCX/IB QPs on multi-rack fabrics (~1.3s/replica).
+        sem = asyncio.Semaphore(1)
+
+        async def _pull_staggered(index: int, h: _GeneratorHandle) -> None:
+            async with sem:
+                await _pull_one(index, h)
+
         results = await asyncio.gather(
-            *[_pull_one(index, h) for index, h in enumerate(self._generators)],
+            *[_pull_staggered(index, h) for index, h in enumerate(self._generators)],
             return_exceptions=True,
         )
         failed = [
