@@ -514,16 +514,8 @@ class InterGeneratorRouter(Configurable):
                 )
                 raise
 
-        # Stagger per-generator NIXL reads (1 replica at a time) so 4 replicas x 8 ranks
-        # don't simultaneously saturate trainer UCX/IB QPs on multi-rack fabrics (~1.3s/replica).
-        sem = asyncio.Semaphore(1)
-
-        async def _pull_staggered(index: int, h: _GeneratorHandle) -> None:
-            async with sem:
-                await _pull_one(index, h)
-
         results = await asyncio.gather(
-            *[_pull_staggered(index, h) for index, h in enumerate(self._generators)],
+            *[_pull_one(index, h) for index, h in enumerate(self._generators)],
             return_exceptions=True,
         )
         failed = [
