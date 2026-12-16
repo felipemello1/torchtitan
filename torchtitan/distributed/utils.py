@@ -137,6 +137,17 @@ def dist_mean_tensor(x: torch.Tensor, mesh: DeviceMesh) -> torch.Tensor:
     return total / count
 
 
+def dist_min_tensor(
+    x: torch.Tensor,
+    mesh: DeviceMesh | None = None,
+    extra_pg: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+    """Min a tensor across process groups and keep the result on its device."""
+    return _dist_reduce_tensor(
+        x, reduceOp=c10d.ReduceOp.MIN.name, mesh=mesh, extra_pg=extra_pg
+    )
+
+
 def dist_max_tensor(
     x: torch.Tensor,
     mesh: DeviceMesh | None = None,
