@@ -1396,3 +1396,69 @@ def test_release_session_fn_logs_a_failed_release(caplog, monkeypatch) -> None:
 
     assert "releasing routing session group=1/rollout=0 failed" in caplog.text
     assert trace_events == ["release_session_failed"]
+
+
+def test_warmup_trainer_before_step_1_rejects_unsupported_configs() -> None:
+    from torchtitan.observability.sdc_replayer import SDCReplayer
+    from torchtitan.rl.trainer.losses import ScoreCentering
+
+    base = _controller_config_with_groups(num_groups=16, group_size=8)
+    warm_loop = dataclasses.replace(base.async_loop, warmup_trainer_before_step_1=True)
+    safe_trainer = dataclasses.replace(
+        base.trainer,
+        training=dataclasses.replace(
+            base.trainer.training, disable_accelerator_graphs=True
+        ),
+    )
+    ok = dataclasses.replace(base, async_loop=warm_loop, trainer=safe_trainer)
+
+    with pytest.raises(ValueError, match="warmup_trainer_before_step_1 requires"):
+        dataclasses.replace(
+            ok,
+            trainer=dataclasses.replace(
+                safe_trainer,
+                training=dataclasses.replace(
+                    safe_trainer.training,
+                    disable_accelerator_graphs=False,
+                    preprocess_microbatch_groups_lazily=False,
+                ),
+            ),
+        )
+    with pytest.raises(ValueError, match="num_mtp_layers"):
+        dataclasses.replace(
+            ok,
+            async_loop=dataclasses.replace(
+                warm_loop,
+                training_batch_builder=dataclasses.replace(
+                    warm_loop.training_batch_builder, num_mtp_layers=1
+                ),
+            ),
+        )
+    with pytest.raises(ValueError, match="sdc_replayer"):
+        dataclasses.replace(
+            ok,
+            trainer=dataclasses.replace(
+                safe_trainer,
+                training=dataclasses.replace(
+                    safe_trainer.training, preprocess_microbatch_groups_lazily=False
+                ),
+                debug=dataclasses.replace(safe_trainer.debug, deterministic=True),
+                sdc_replayer=SDCReplayer.Config(),
+            ),
+        )
+    loss = safe_trainer.loss
+    centered_loss = (
+        dataclasses.replace(
+            loss,
+            loss_fn=dataclasses.replace(
+                loss.loss_fn, score_centering=ScoreCentering.Config()
+            ),
+        )
+        if hasattr(loss, "loss_fn")
+        else dataclasses.replace(loss, score_centering=ScoreCentering.Config())
+    )
+    with pytest.raises(ValueError, match="score_centering"):
+        dataclasses.replace(
+            ok,
+            trainer=dataclasses.replace(safe_trainer, loss=centered_loss),
+        )

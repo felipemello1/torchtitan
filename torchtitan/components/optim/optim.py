@@ -158,8 +158,8 @@ class Optim(Configurable):
         """Clear gradients owned by the optimizers."""
         self.optimizers.zero_grad(set_to_none=set_to_none)
 
-    def step(self, loss: torch.Tensor, *, current_step: int) -> torch.Tensor:
-        """Validate loss and gradients, update parameters, then advance eager state."""
+    def _prepare_first_clip(self) -> None:
+        """Free cached device memory once before the first gradient clip so NCCL can allocate."""
         # TODO(https://github.com/intel/torch-xpu-ops/issues/6125): skip on XPU
         # until XCCL lets the driver reclaim memory that empty_cache() releases
         # after XCCL collectives. Today that memory stays allocated, and later
@@ -177,6 +177,19 @@ class Optim(Configurable):
                 device_module.synchronize()
             device_module.empty_cache()
         self._is_first_step_call = False
+
+    def clip_grad_norm(self) -> torch.Tensor:
+        """Clip gradients once (flushing cached device memory on the first call)."""
+        self._prepare_first_clip()
+        return self.gradient_clipper.clip_grad_norm_(
+            self.parameters,
+            self.config.max_norm,
+            parallelism_context=self.parallelism_context,
+        )
+
+    def step(self, loss: torch.Tensor, *, current_step: int) -> torch.Tensor:
+        """Validate loss and gradients, update parameters, then advance eager state."""
+        self._prepare_first_clip()
         grad_norm = self._run_update(loss)
         self.lr_schedulers.step()
         if self.ema is not None:
