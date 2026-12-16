@@ -77,6 +77,8 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
     """Whether the top-k rows are kept sets (top-k/top-p sampling), padded with -inf, which the
     loss replays: it receives them as ``generator_kept_token_ids`` and
     ``generator_kept_logprobs``."""
+    allow_shared_prefixes: bool = False
+    """True when ``share_prompt=True`` packed shared prompt prefixes in this microbatch."""
     vision_processor: VisionProcessor.Config | None = None
     """How `preprocess_images` turns ``model_kwargs["image_files"]`` into
     ``pixel_values``. None without images."""
@@ -124,22 +126,28 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
         returns them separately for the loss. Top-k rows stay one per loss
         token until ``to_input_dict``.
         """
+        is_seq_start = torch.ones_like(self.positions, dtype=torch.bool)
+        if self.positions.numel() > 1:
+            is_seq_start[1:] = self.positions[1:] <= self.positions[:-1]
         loss_kwargs = {
             "generator_logprobs": self.generator_logprobs,
             "temperature": self.temperature,
             "loss_mask": self.loss_mask,
             "advantages": self.advantages,
-            "sequence_ids": (self.positions == 0).cumsum(dim=0, dtype=torch.int32),
+            "sequence_ids": is_seq_start.cumsum(dim=0, dtype=torch.int32),
         }
         if self.generator_topk_token_ids is not None:
             token_ids_key, logprobs_key = self._row_keys()
             loss_kwargs[token_ids_key] = self.generator_topk_token_ids
             loss_kwargs[logprobs_key] = self.generator_topk_logprobs
         # Explicit base call: zero-argument super() fails in slots=True dataclasses.
-        return {
+        result = {
             **TokenizedTrainingMicrobatch.as_input_dict(self),
             "loss_kwargs": loss_kwargs,
         }
+        if self.allow_shared_prefixes:
+            result["allow_shared_prefixes"] = True
+        return result
 
     def to_input_dict(
         self, device: torch.device | str, *, non_blocking: bool = False
@@ -335,6 +343,12 @@ class TrainingBatchBuilder(Configurable):
         When unset, the trainer uses the microbatch token capacity as the
         CUDA-graph-safe metadata bound without imposing a tighter packing cap.
         """
+        share_prompt: bool = False
+        """Pack each GRPO prompt once per microbatch; its samples attend to that copy.
+
+        Requires varlen full attention (and GDN on Qwen3.5) with ``max_num_documents=None``
+        and ``per_sample_pad_multiple=1``.
+        """
         rdma_min_tensor_bytes: int | None = 1024
         """Send microbatch tensors of at least this many bytes as RDMA buffers (`RDMAMicrobatch`),
         not in the RPC message:
@@ -371,6 +385,19 @@ class TrainingBatchBuilder(Configurable):
                 raise ValueError("per_sample_pad_multiple must be positive")
             if self.max_num_documents is not None and self.max_num_documents <= 0:
                 raise ValueError("max_num_documents must be positive")
+            if self.share_prompt and self.max_num_documents is not None:
+                raise ValueError(
+                    "share_prompt needs data-dependent attention metadata, so it "
+                    "cannot be combined with max_num_documents."
+                )
+            if self.share_prompt and self.per_sample_pad_multiple > 1:
+                raise ValueError(
+                    "share_prompt does not support per_sample_pad_multiple > 1 yet."
+                )
+            if self.share_prompt and self.num_mtp_layers > 0:
+                raise ValueError(
+                    "share_prompt does not support num_mtp_layers > 0 yet."
+                )
             if (
                 self.rdma_min_tensor_bytes is not None
                 and self.rdma_min_tensor_bytes < 1
@@ -414,6 +441,7 @@ class TrainingBatchBuilder(Configurable):
         self._replays_kept_sets = replays_kept_sets
         self._per_sample_pad_multiple = config.per_sample_pad_multiple
         self._max_num_documents = config.max_num_documents
+        self._share_prompt = config.share_prompt
         self._num_mtp_layers = config.num_mtp_layers
         self._build_mrope_positions = build_mrope_positions
         self._num_prompts_per_train_step = num_prompts_per_train_step
@@ -430,6 +458,7 @@ class TrainingBatchBuilder(Configurable):
         self._num_microbatches_sent = 0
         self._num_loss_tokens_sent = 0
         self._num_encoded_images_sent = 0
+        self._num_packed_real_tokens_sent = 0
         self._rdma_min_tensor_bytes = config.rdma_min_tensor_bytes
         if self._rdma_min_tensor_bytes is not None:
             RDMAMicrobatch.start_owner()
@@ -615,7 +644,12 @@ class TrainingBatchBuilder(Configurable):
         3. If fewer than `dp_degree * num_pp_microbatches` samples would stay unsent, one group fewer
            is sent.
         """
-        bins = self._first_fit_decreasing(self._unsent_training_samples)
+        ordered_chunks = sorted(
+            self._split_into_chunks(self._unsent_training_samples),
+            key=self._num_tokens_to_pack_chunk,
+            reverse=True,
+        )
+        bins = self._first_fit_decreasing_chunks(ordered_chunks)
         num_bins_per_microbatch_group = self._num_pp_microbatches * self._dp_degree
         num_sent_bins = (
             len(bins) // num_bins_per_microbatch_group * num_bins_per_microbatch_group
@@ -701,11 +735,13 @@ class TrainingBatchBuilder(Configurable):
             microbatches[start : start + num_pp_microbatches]
             for start in range(0, len(microbatches), num_pp_microbatches)
         ]
+        num_packed_real_tokens = int(routing_token_counts[0].item())
 
         if streamed_training_samples is not None:
             self._num_microbatches_sent += len(assignments)
             self._num_loss_tokens_sent += num_loss_tokens
             self._num_encoded_images_sent += num_encoded_images
+            self._num_packed_real_tokens_sent += num_packed_real_tokens
             return TrainingBatch(
                 microbatch_groups=microbatch_groups,
                 num_loss_tokens=num_loss_tokens,
@@ -719,10 +755,14 @@ class TrainingBatchBuilder(Configurable):
         num_microbatches = self._num_microbatches_sent + len(assignments)
         step_num_loss_tokens = self._num_loss_tokens_sent + num_loss_tokens
         step_num_encoded_images = self._num_encoded_images_sent + num_encoded_images
+        step_num_packed_real_tokens = (
+            self._num_packed_real_tokens_sent + num_packed_real_tokens
+        )
         self._unsent_training_samples = []
         self._num_microbatches_sent = 0
         self._num_loss_tokens_sent = 0
         self._num_encoded_images_sent = 0
+        self._num_packed_real_tokens_sent = 0
         step_num_response_tokens = sum(
             int(np.count_nonzero(sample.loss_mask[1:])) for sample in training_samples
         )
@@ -747,6 +787,7 @@ class TrainingBatchBuilder(Configurable):
                     training_samples,
                     num_rollout_groups,
                     num_metric_only_groups,
+                    num_packed_real_tokens=step_num_packed_real_tokens,
                 ),
             ],
             group_ids=group_ids,
@@ -826,12 +867,12 @@ class TrainingBatchBuilder(Configurable):
         one pipeline step.
         """
         # Step 1: find the bin count with FFD, retaining its fallback packing.
-        ordered_samples = sorted(
-            training_samples,
-            key=self.num_tokens_to_pack,
+        ordered_chunks = sorted(
+            self._split_into_chunks(training_samples),
+            key=self._num_tokens_to_pack_chunk,
             reverse=True,
         )
-        ffd_bins = self._first_fit_decreasing(ordered_samples)
+        ffd_bins = self._first_fit_decreasing_chunks(ordered_chunks)
 
         # Step 2: make the [G][M][D] grid rectangular.
         num_bins_per_step = num_pp_microbatches * self._dp_degree
@@ -841,7 +882,7 @@ class TrainingBatchBuilder(Configurable):
         )
 
         # Step 3: repack across the entire grid, preserving the FFD bin count.
-        bins = self._pack_with_lpt(ordered_samples, target_num_bins=target_num_bins)
+        bins = self._pack_with_lpt(ordered_chunks, target_num_bins=target_num_bins)
         if bins is None:
             bins = ffd_bins
             self._expand_bins_by_splitting(bins, target_num_bins=target_num_bins)
@@ -863,18 +904,15 @@ class TrainingBatchBuilder(Configurable):
             for rank_indices in bin_indices_by_rank
         ]
 
-    def _first_fit_decreasing(
-        self, training_samples: list[TrainingSample]
+    def _first_fit_decreasing_chunks(
+        self, ordered_chunks: list[list[TrainingSample]]
     ) -> list[list[TrainingSample]]:
-        """Put each sample, longest first, in the first bin with room for its tokens and documents."""
         num_tokens_per_rank = self._num_tokens_per_microbatch
         ffd_bins: list[list[TrainingSample]] = []
         ffd_bin_num_tokens: list[int] = []
 
-        for training_sample in sorted(
-            training_samples, key=self.num_tokens_to_pack, reverse=True
-        ):
-            num_tokens = self.num_tokens_to_pack(training_sample)
+        for chunk in ordered_chunks:
+            num_tokens = self._num_tokens_to_pack_chunk(chunk)
             destination = next(
                 (
                     index
@@ -882,7 +920,7 @@ class TrainingBatchBuilder(Configurable):
                     if ffd_bin_num_tokens[index] + num_tokens <= num_tokens_per_rank
                     and (
                         self._max_num_documents is None
-                        or len(bin_) < self._max_num_documents
+                        or len(bin_) + len(chunk) <= self._max_num_documents
                     )
                 ),
                 None,
@@ -892,10 +930,9 @@ class TrainingBatchBuilder(Configurable):
                 ffd_bin_num_tokens.append(0)
                 destination = len(ffd_bins) - 1
 
-            ffd_bins[destination].append(training_sample)
+            ffd_bins[destination].extend(chunk)
             ffd_bin_num_tokens[destination] += num_tokens
         return ffd_bins
-
     def _attention_workload(self, training_samples: list[TrainingSample]) -> int:
         """Estimate document and tail-padding attention as squared lengths.
 
@@ -905,28 +942,35 @@ class TrainingBatchBuilder(Configurable):
         """
         # TODO(rl): Account for hybrid sliding-window or linear-attention layers, and for
         #   vision encoder work (distinct images per bin), which image affinity concentrates.
-        return packed_attention_cost(
-            [self.num_tokens_to_pack(sample) for sample in training_samples],
-            num_tokens=self._num_tokens_per_microbatch,
-            max_context_length=self.seq_len,
+        if not self._share_prompt:
+            return packed_attention_cost(
+                [self.num_tokens_to_pack(sample) for sample in training_samples],
+                num_tokens=self._num_tokens_per_microbatch,
+                max_context_length=self.seq_len,
+            )
+        prompt_groups = self._group_by_prompt(training_samples)
+        documents_workload = 0
+        packed_tokens = 0
+        for prompt_group in prompt_groups:
+            shared = self._num_shared_tokens(prompt_group)
+            packed_tokens += self._num_tokens_to_pack_chunk(prompt_group)
+            documents_workload += shared**2 + sum(
+                self.num_tokens_to_pack(sample) ** 2 - shared**2
+                for sample in prompt_group
+            )
+        num_full_pad, rem_pad = divmod(
+            max(self._num_tokens_per_microbatch - packed_tokens, 0), self.seq_len
         )
+        return documents_workload + num_full_pad * self.seq_len**2 + rem_pad**2
 
     def _pack_with_lpt(
         self,
-        ordered_samples: list[TrainingSample],
+        ordered_chunks: list[list[TrainingSample]],
         *,
         target_num_bins: int,
     ) -> list[list[TrainingSample]] | None:
-        """Put longest samples first into a feasible bin that already holds one of their
+        """Put longest chunks first into a feasible bin that already holds one of their
         images, else into the highest-workload feasible bin.
-
-        Image affinity lets the trainer encode the images of a GRPO group in fewer
-        microbatches (step 1 in `_pack_image_inputs`'s example).
-        Adding a sample cannot increase padding-aware attention work. Break
-        workload ties by fewer packed tokens to spread full-length documents
-        whose work exactly replaces one padding segment.
-        Return None if token or document capacity blocks a sample; the caller
-        then discards this partial assignment and uses the FFD fallback.
         """
         num_tokens_per_bin = self._num_tokens_per_microbatch
         bins: list[list[TrainingSample]] = [[] for _ in range(target_num_bins)]
@@ -934,9 +978,11 @@ class TrainingBatchBuilder(Configurable):
         bin_workloads = [self._attention_workload([])] * target_num_bins
         bin_image_hashes: list[set[str]] = [set() for _ in range(target_num_bins)]
 
-        for sample in ordered_samples:
-            num_tokens = self.num_tokens_to_pack(sample)
-            image_hashes = {image.hash_value for image in sample.images}
+        for chunk in ordered_chunks:
+            num_tokens = self._num_tokens_to_pack_chunk(chunk)
+            image_hashes = {
+                image.hash_value for sample in chunk for image in sample.images
+            }
             destination = max(
                 (
                     index
@@ -944,11 +990,9 @@ class TrainingBatchBuilder(Configurable):
                     if bin_num_tokens[index] + num_tokens <= num_tokens_per_bin
                     and (
                         self._max_num_documents is None
-                        or len(bin_) < self._max_num_documents
+                        or len(bin_) + len(chunk) <= self._max_num_documents
                     )
                 ),
-                # False for every bin when a sample has no images, so text samples pick
-                # the same bin as before.
                 key=lambda index: (
                     not image_hashes.isdisjoint(bin_image_hashes[index]),
                     bin_workloads[index],
@@ -959,7 +1003,7 @@ class TrainingBatchBuilder(Configurable):
             if destination is None:
                 return None
 
-            bins[destination].append(sample)
+            bins[destination].extend(chunk)
             bin_num_tokens[destination] += num_tokens
             bin_workloads[destination] = self._attention_workload(bins[destination])
             bin_image_hashes[destination] |= image_hashes
@@ -1061,18 +1105,81 @@ class TrainingBatchBuilder(Configurable):
         bins.extend([] for _ in range(target_num_bins - len(bins)))
 
     def num_tokens_to_pack(self, training_sample: TrainingSample) -> int:
-        """Tokens this training_sample contributes to a packed input.
-
-        The loss-target split drops the last token (``input_ids = raw[:-1]``), and batch-invariant
-        mode rounds the length up to ``per_sample_pad_multiple``.
-
-        Example:
-
-            # token_ids of length 6, per_sample_pad_multiple=1     -> 5
-            # token_ids of length 6, per_sample_pad_multiple=8     -> 8
-        """
+        """Tokens this training_sample contributes to a packed input."""
         num_tokens = len(training_sample.token_ids) - 1
         return round_up(num_tokens, self._per_sample_pad_multiple)
+
+    @staticmethod
+    def _prompt_length(training_sample: TrainingSample) -> int:
+        """Tokens before the first loss token (0 when all tokens are masked, e.g. overlong)."""
+        loss_positions = np.flatnonzero(training_sample.loss_mask)
+        return int(loss_positions[0]) if loss_positions.size else 0
+
+    def _group_by_prompt(
+        self, training_samples: list[TrainingSample]
+    ) -> list[list[TrainingSample]]:
+        """Group samples by shared initial prompt tokens when ``share_prompt`` is enabled."""
+        if not self._share_prompt:
+            return [[training_sample] for training_sample in training_samples]
+        samples_by_prompt: dict[bytes, list[TrainingSample]] = {}
+        solo: list[list[TrainingSample]] = []
+        for training_sample in training_samples:
+            prompt_len = self._prompt_length(training_sample)
+            if prompt_len <= 1 or training_sample.images:
+                solo.append([training_sample])
+                continue
+            key = np.asarray(training_sample.token_ids[:prompt_len]).tobytes()
+            samples_by_prompt.setdefault(key, []).append(training_sample)
+        return list(samples_by_prompt.values()) + solo
+
+    def _num_shared_tokens(self, chunk: list[TrainingSample]) -> int:
+        """Input tokens packed once per prompt group: prompt minus its last token."""
+        if not self._share_prompt or len(chunk) <= 1 or chunk[0].images:
+            return 0
+        return max(self._prompt_length(chunk[0]) - 1, 0)
+
+    def _num_tokens_to_pack_chunk(self, chunk: list[TrainingSample]) -> int:
+        """Tokens packed for a chunk sharing one prompt."""
+        num_shared = self._num_shared_tokens(chunk)
+        return num_shared + sum(
+            self.num_tokens_to_pack(sample) - num_shared for sample in chunk
+        )
+
+    def _split_into_chunks(
+        self, training_samples: list[TrainingSample]
+    ) -> list[list[TrainingSample]]:
+        """Split each prompt group into microbatch-sized chunks via FFD."""
+        if not self._share_prompt:
+            return [[sample] for sample in training_samples]
+        cap = self._num_tokens_per_microbatch
+        chunks: list[list[TrainingSample]] = []
+        for prompt_group in self._group_by_prompt(training_samples):
+            if len(prompt_group) == 1:
+                chunks.append(prompt_group)
+                continue
+            num_shared = max(self._prompt_length(prompt_group[0]) - 1, 0)
+            group_chunks: list[list[TrainingSample]] = []
+            group_chunk_tokens: list[int] = []
+            for sample in sorted(
+                prompt_group, key=self.num_tokens_to_pack, reverse=True
+            ):
+                new_tokens = self.num_tokens_to_pack(sample) - num_shared
+                destination = next(
+                    (
+                        i
+                        for i, used in enumerate(group_chunk_tokens)
+                        if used + new_tokens <= cap
+                    ),
+                    None,
+                )
+                if destination is None:
+                    group_chunks.append([sample])
+                    group_chunk_tokens.append(num_shared + new_tokens)
+                else:
+                    group_chunks[destination].append(sample)
+                    group_chunk_tokens[destination] += new_tokens
+            chunks.extend(group_chunks)
+        return chunks
 
     # TODO(async-rl): make packing pluggable -- a `Packer` protocol on `TrainingBatchBuilder.Config` (e.g. `TextPacker`)
     #   so callers swap logic per modality, and move the image path (`_pack_image_inputs`, the
@@ -1083,7 +1190,7 @@ class TrainingBatchBuilder(Configurable):
         """Concatenate samples into one fixed-size local microbatch.
 
         - Labels and logits are shifted
-        -`positions` restart at 0 per sample
+        - `positions` restart at 0 per sample (or at the shared prefix length when ``share_prompt=True``)
 
         Example:
 
@@ -1098,14 +1205,23 @@ class TrainingBatchBuilder(Configurable):
         }
         sample_lens: list[int] = []
 
+        # Only the first sample of each prompt group packs the shared prompt prefix.
+        ordered_samples: list[TrainingSample] = []
+        start_offsets: list[int] = []
+        for prompt_group in self._group_by_prompt(training_samples):
+            num_shared = self._num_shared_tokens(prompt_group)
+            ordered_samples.extend(prompt_group)
+            start_offsets.extend([0] + [num_shared] * (len(prompt_group) - 1))
+        training_samples = ordered_samples
+
         # Shift labels/logits and pad to per_sample_pad_multiple.
-        for training_sample in training_samples:
+        for training_sample, start in zip(ordered_samples, start_offsets, strict=True):
             sample = {
-                "input_ids": training_sample.token_ids[:-1],
-                "labels": training_sample.token_ids[1:],
-                "generator_logprobs": training_sample.logprobs[1:],
-                "loss_mask": training_sample.loss_mask[1:],
-                "advantages": training_sample.advantage[1:],
+                "input_ids": training_sample.token_ids[:-1][start:],
+                "labels": training_sample.token_ids[1:][start:],
+                "generator_logprobs": training_sample.logprobs[1:][start:],
+                "loss_mask": training_sample.loss_mask[1:][start:],
+                "advantages": training_sample.advantage[1:][start:],
             }
             sample_len = append_padded_segment(
                 packed_fields,
@@ -1113,6 +1229,7 @@ class TrainingBatchBuilder(Configurable):
                 per_sample_pad_multiple=self._per_sample_pad_multiple,
                 pad_values=pad_values,
                 padding_mask=None,
+                position_offset=start,
             )
             sample_lens.append(sample_len)
 
@@ -1202,6 +1319,7 @@ class TrainingBatchBuilder(Configurable):
             generator_topk_token_ids=topk_token_ids,
             generator_topk_logprobs=topk_logprobs,
             replays_kept_sets=self._replays_kept_sets,
+            allow_shared_prefixes=self._share_prompt,
         )
 
     def _pack_image_inputs(
@@ -1329,12 +1447,11 @@ class TrainingBatchBuilder(Configurable):
         self,
         *,
         num_microbatches: int,
-        training_samples: list[TrainingSample],
+        num_packed_real_tokens: int,
     ) -> float:
         num_tokens_per_rank = self._num_tokens_per_microbatch
         total_slots = num_microbatches * self._dp_degree * num_tokens_per_rank
-        num_real_tokens = sum(len(sample.token_ids) - 1 for sample in training_samples)
-        return (total_slots - num_real_tokens) / total_slots
+        return (total_slots - num_packed_real_tokens) / total_slots
 
     def _packing_metrics(
         self,
@@ -1343,12 +1460,24 @@ class TrainingBatchBuilder(Configurable):
         training_samples: list[TrainingSample],
         num_rollout_groups: int,
         num_metric_only_groups: int,
+        *,
+        num_packed_real_tokens: int,
     ) -> list[m.Metric]:
         """Per-training-batch packing + count metrics. (policy age is logged at trainer consume time.)"""
         padding_frac = self._padding_fraction(
             num_microbatches=num_microbatches,
-            training_samples=training_samples,
+            num_packed_real_tokens=num_packed_real_tokens,
         )
+        share_metrics: list[m.Metric] = []
+        if self._share_prompt and num_packed_real_tokens is not None:
+            num_unshared = sum(len(sample.token_ids) - 1 for sample in training_samples)
+            if num_unshared > 0:
+                share_metrics.append(
+                    m.Metric(
+                        "train_batch/share_prompt_saved_token_frac",
+                        m.NoReduce(1.0 - num_packed_real_tokens / num_unshared),
+                    )
+                )
         image_metrics = []
         if self._vision_processor is not None:
             # Images the trainer encodes (once per microbatch) vs images the samples show.
@@ -1366,6 +1495,7 @@ class TrainingBatchBuilder(Configurable):
             ]
         return [
             *image_metrics,
+            *share_metrics,
             m.Metric(
                 "train_batch/padding_frac",
                 m.NoReduce(padding_frac),
