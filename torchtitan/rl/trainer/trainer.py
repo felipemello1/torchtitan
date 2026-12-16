@@ -300,7 +300,8 @@ class Trainer(Configurable):
         token_ids = torch.randint(1, vocab_size, (num_tokens,), generator=rng)
         labels = torch.randint(1, vocab_size, (num_tokens,), generator=rng)
         max_ctx = getattr(self.config.model, "max_context_length", num_tokens)
-        doc_len = min(max(1, num_tokens // 4), max_ctx)
+        # Keep doc_len non-multiple of 64 so unaligned GDN WarpDrive bprop kernels compile in warmup.
+        doc_len = min(max(1, num_tokens // 4 - 1), max_ctx)
 
         def _make_synthetic(
             positions: torch.Tensor, *, allow_shared_prefixes: bool
@@ -340,21 +341,41 @@ class Trainer(Configurable):
             )
         ]
         if share_prompt and num_tokens >= 256:
-            # Warm up both aligned (% 64 == 0) and unaligned (% 64 != 0) shared-prefix
-            # CuTeDSL GDN WarpDrive (output_final_state / initial_state) & FA4 aux_data bwd kernels.
-            for p_base in (min(4096, num_tokens // 4), min(4099, num_tokens // 4 + 3)):
-                c_len = max(1, min(max_ctx - p_base, (num_tokens - p_base) // 2))
-                rem = num_tokens - p_base - 2 * c_len
-                sp_pos = torch.cat(
-                    [
-                        torch.arange(p_base + c_len, dtype=torch.int64),
-                        torch.arange(p_base, p_base + c_len, dtype=torch.int64),
-                        torch.arange(rem, dtype=torch.int64) % max(1, doc_len),
-                    ]
-                )
-                warmup_batches.append(
-                    _make_synthetic(sp_pos, allow_shared_prefixes=True)
-                )
+            # Warm up both (num_roots=1, perm_is_identity=True) and (num_roots>=2, perm_is_identity=False)
+            # unaligned shared-prefix CuTeDSL GDN WarpDrive & FA4 aux_data bwd kernels.
+            p1 = min(4099, max(3, num_tokens // 8 + 3), max_ctx - 2)
+            c1 = max(1, min(max_ctx - p1, (num_tokens - p1) // 2))
+            c2 = max(1, min(max_ctx - p1, num_tokens - p1 - c1))
+            rem1 = num_tokens - p1 - c1 - c2
+            sp_single_root = torch.cat(
+                [
+                    torch.arange(p1 + c1, dtype=torch.int64),
+                    torch.arange(p1, p1 + c2, dtype=torch.int64),
+                    torch.arange(rem1, dtype=torch.int64) % max(1, doc_len),
+                ]
+            )
+            warmup_batches.append(
+                _make_synthetic(sp_single_root, allow_shared_prefixes=True)
+            )
+
+            p2 = min(5003, max(5, num_tokens // 8 + 5), max_ctx - 2)
+            half = num_tokens // 2
+            g1_c = max(1, min(max_ctx - p1, (half - p1) // 2))
+            g2_c = max(1, min(max_ctx - p2, (num_tokens - half - p2) // 2))
+            used = p1 + 2 * g1_c + p2 + 2 * g2_c
+            rem2 = max(0, num_tokens - used)
+            sp_multi_root = torch.cat(
+                [
+                    torch.arange(p1 + g1_c, dtype=torch.int64),
+                    torch.arange(p1, p1 + g1_c, dtype=torch.int64),
+                    torch.arange(p2 + g2_c, dtype=torch.int64),
+                    torch.arange(p2, p2 + g2_c, dtype=torch.int64),
+                    torch.arange(rem2, dtype=torch.int64) % max(1, doc_len),
+                ]
+            )[:num_tokens]
+            warmup_batches.append(
+                _make_synthetic(sp_multi_root, allow_shared_prefixes=True)
+            )
 
         saved_ntokens = engine.ntokens_seen
         try:
