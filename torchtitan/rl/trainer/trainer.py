@@ -412,11 +412,6 @@ class Trainer(Configurable):
         finally:
             # Free synthetic gradients and reset step-accumulation flags so the first real
             # forward_backward starts clean and counts only real loss tokens.
-            engine.optim.gradient_clipper.clip_grad_norm_(
-                engine.optim.parameters,
-                engine.optim.config.max_norm,
-                parallelism_context=engine.parallelism_context,
-            )
             engine.optim.zero_grad(set_to_none=True)
             engine._step_started = False
             engine._has_unreduced_gradients = False
