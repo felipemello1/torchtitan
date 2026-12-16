@@ -285,8 +285,8 @@ class Trainer(Configurable):
         return out
 
     @sl.log_trace_span("trainer_warmup")
-    async def warmup(self) -> None:
-        """Compile forward/backward kernels on one synthetic microbatch group without changing state."""
+    async def warmup(self, *, share_prompt: bool = False) -> None:
+        """Compile forward/backward kernels on synthetic microbatches without changing state."""
         engine = self.engine
         num_pp_microbatches = (
             self.config.parallelism.num_pp_microbatches
@@ -300,38 +300,73 @@ class Trainer(Configurable):
         labels = torch.randint(1, vocab_size, (num_tokens,), generator=rng)
         max_ctx = getattr(self.config.model, "max_context_length", num_tokens)
         doc_len = min(max(1, num_tokens // 4), max_ctx)
-        positions = torch.arange(num_tokens, dtype=torch.int64) % doc_len
-        padding_mask = torch.zeros(num_tokens, dtype=torch.bool)
-        loss_mask = torch.zeros(num_tokens, dtype=torch.bool)
-        loss_mask[-max(1, num_tokens // 5) :] = True
-        loss_tok, routing_tok = get_mtp_token_counts(
-            target_mask=loss_mask,
-            positions=positions,
-            padding_mask=padding_mask,
-            num_mtp_layers=0,
-        )
-        synthetic = TrainingMicrobatch(
-            input=token_ids,
-            labels=labels,
-            positions=positions,
-            padding_mask=padding_mask,
-            loss_token_count=loss_tok,
-            routing_token_counts=routing_tok,
-            generator_logprobs=torch.full((num_tokens,), -1.0, dtype=torch.float32),
-            temperature=torch.ones(num_tokens, dtype=torch.float32),
-            loss_mask=loss_mask,
-            advantages=torch.zeros(num_tokens, dtype=torch.float32),
-        )
-        denom = aux_loss_denominators(
-            routing_tok * (self.dp_size * num_pp_microbatches),
-            loss_tok * (self.dp_size * num_pp_microbatches),
-        )
+
+        def _make_synthetic(
+            positions: torch.Tensor, *, allow_shared_prefixes: bool
+        ) -> tuple[TrainingMicrobatch, dict[str, torch.Tensor]]:
+            padding_mask = torch.zeros(num_tokens, dtype=torch.bool)
+            loss_mask = torch.zeros(num_tokens, dtype=torch.bool)
+            loss_mask[-max(1, num_tokens // 5) :] = True
+            loss_tok, routing_tok = get_mtp_token_counts(
+                target_mask=loss_mask,
+                positions=positions,
+                padding_mask=padding_mask,
+                num_mtp_layers=0,
+            )
+            mb = TrainingMicrobatch(
+                input=token_ids,
+                labels=labels,
+                positions=positions,
+                padding_mask=padding_mask,
+                loss_token_count=loss_tok,
+                routing_token_counts=routing_tok,
+                generator_logprobs=torch.full((num_tokens,), -1.0, dtype=torch.float32),
+                temperature=torch.ones(num_tokens, dtype=torch.float32),
+                loss_mask=loss_mask,
+                advantages=torch.zeros(num_tokens, dtype=torch.float32),
+                allow_shared_prefixes=allow_shared_prefixes,
+            )
+            denom = aux_loss_denominators(
+                routing_tok * (self.dp_size * num_pp_microbatches),
+                loss_tok * (self.dp_size * num_pp_microbatches),
+            )
+            return mb, denom
+
+        warmup_batches: list[tuple[TrainingMicrobatch, dict[str, torch.Tensor]]] = [
+            _make_synthetic(
+                torch.arange(num_tokens, dtype=torch.int64) % doc_len,
+                allow_shared_prefixes=False,
+            )
+        ]
+        if share_prompt and num_tokens >= 256:
+            # Warm up both aligned (% 64 == 0) and unaligned (% 64 != 0) shared-prefix
+            # CuTeDSL GDN WarpDrive (output_final_state / initial_state) & FA4 aux_data bwd kernels.
+            for p_base in (min(4096, num_tokens // 4), min(4099, num_tokens // 4 + 3)):
+                c_len = max(1, min(max_ctx - p_base, (num_tokens - p_base) // 2))
+                rem = num_tokens - p_base - 2 * c_len
+                sp_pos = torch.cat(
+                    [
+                        torch.arange(p_base + c_len, dtype=torch.int64),
+                        torch.arange(p_base, p_base + c_len, dtype=torch.int64),
+                        torch.arange(rem, dtype=torch.int64) % max(1, doc_len),
+                    ]
+                )
+                warmup_batches.append(
+                    _make_synthetic(sp_pos, allow_shared_prefixes=True)
+                )
+
         saved_ntokens = engine.ntokens_seen
         try:
-            engine.forward_backward(
-                microbatch_groups=[[synthetic] * num_pp_microbatches],
-                aux_loss_denominators=denom,
-            )
+            for idx, (synthetic, denom) in enumerate(warmup_batches):
+                engine.forward_backward(
+                    microbatch_groups=[[synthetic] * num_pp_microbatches],
+                    aux_loss_denominators=denom,
+                )
+                if idx < len(warmup_batches) - 1:
+                    engine.optim.zero_grad(set_to_none=True)
+                    engine._step_started = False
+                    engine._has_unreduced_gradients = False
+                    engine.local_loss_token_count = 0
             # Warm up gradient clipping's foreach norm & DTensor reduction kernels during Step-1 wait
             # (~20s JIT on 397B) without mutating weights or optimizer state.
             engine.optim.gradient_clipper.clip_grad_norm_(
@@ -349,7 +384,7 @@ class Trainer(Configurable):
             engine.ntokens_seen = saved_ntokens
         engine.device_memory_monitor.reset_peak_stats()
         logger.info(
-            f"Trainer warmup forward/backward complete (num_tokens={num_tokens})"
+            f"Trainer warmup forward/backward complete (num_tokens={num_tokens}, share_prompt={share_prompt})"
         )
 
     @sl.log_trace_span("forward_backward")

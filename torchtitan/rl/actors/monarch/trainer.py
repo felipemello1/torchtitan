@@ -62,8 +62,8 @@ class _TrainerActorEndpoints:
         await super().sync_log_step(step, relative_step)
 
     @concurrent_endpoint
-    async def warmup(self) -> None:
-        await super().warmup()
+    async def warmup(self, *, share_prompt: bool = False) -> None:
+        await super().warmup(share_prompt=share_prompt)
 
     @concurrent_endpoint
     async def forward_backward(
