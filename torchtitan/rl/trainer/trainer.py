@@ -20,6 +20,7 @@ from torchstore import RankRole
 
 from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.components.loss import combine_loss_metrics, loss_metric_reduce_op
+from torchtitan.components.optim.utils import init_optim_state
 from torchtitan.config import Configurable, PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import utils as dist_utils
@@ -382,6 +383,18 @@ class Trainer(Configurable):
             engine._has_unreduced_gradients = False
             engine.local_loss_token_count = 0
             engine.ntokens_seen = saved_ntokens
+        # Materialize lazy optimizer state (e.g. AdamW FP32 moments) and compile fused
+        # optimizer kernels during Step-1 wait (~16s on 397B) with lr=0 and zero grads.
+        if engine.device.type != "xpu":
+            if torch.accelerator.is_available() and (
+                not hasattr(utils.device_module, "is_initialized")
+                or utils.device_module.is_initialized()
+            ):
+                utils.device_module.synchronize()
+            utils.device_module.empty_cache()
+        engine.optim._is_first_step_call = False
+        for optimizer in engine.optim.optimizers:
+            init_optim_state(optimizer)
         engine.device_memory_monitor.reset_peak_stats()
         logger.info(
             f"Trainer warmup forward/backward complete (num_tokens={num_tokens}, share_prompt={share_prompt})"
