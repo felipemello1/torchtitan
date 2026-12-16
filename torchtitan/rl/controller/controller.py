@@ -1002,34 +1002,29 @@ class Controller(Configurable):
                 generator_parallelism=config.generator.parallelism,
                 num_generators=config.num_generators,
             )
-            # Spawn trainer and generators concurrently: trainer HF checkpoint loading (~4.5 min
-            # for 397B) and generator vLLM engine/CUDA-graph init (~7 min) use disjoint meshes.
-            self.trainer, self.generator_router = await asyncio.gather(
-                actor_system.spawn_trainer(
-                    config.trainer,
-                    dp_degree=self.trainer_dp_degree,
-                    precision=config.precision,
-                    hf_assets_path=config.hf_assets_path,
-                    max_num_documents=config.async_loop.training_batch_builder.max_num_documents,
-                    output_dir=config.dump_folder,
+            self.trainer = await actor_system.spawn_trainer(
+                config.trainer,
+                dp_degree=self.trainer_dp_degree,
+                precision=config.precision,
+                hf_assets_path=config.hf_assets_path,
+                max_num_documents=config.async_loop.training_batch_builder.max_num_documents,
+                output_dir=config.dump_folder,
+            )
+            # TODO: torch.compile with aot_eager backend (inductor crashes the vLLM engine on the shared model path).
+            self.generator_router = await actor_system.spawn_generator_router(
+                config.generator_router,
+                generator_config=config.generator,
+                precision=config.precision,
+                model_path=config.hf_assets_path,
+                avg_num_seqs_per_dp_rank=config.avg_num_seqs_per_generator_dp_rank,
+                # Clients such as Verifiers' renderers ask for k + 2 top logprobs and keep at
+                # most k per token, dropping candidates tied at the k-th logprob.
+                max_num_topk_logprobs=(
+                    config.num_topk_logprobs + 2 if config.num_topk_logprobs > 0 else 0
                 ),
-                actor_system.spawn_generator_router(
-                    config.generator_router,
-                    generator_config=config.generator,
-                    precision=config.precision,
-                    model_path=config.hf_assets_path,
-                    avg_num_seqs_per_dp_rank=config.avg_num_seqs_per_generator_dp_rank,
-                    # Clients such as Verifiers' renderers ask for k + 2 top logprobs and keep at
-                    # most k per token, dropping candidates tied at the k-th logprob.
-                    max_num_topk_logprobs=(
-                        config.num_topk_logprobs + 2
-                        if config.num_topk_logprobs > 0
-                        else 0
-                    ),
-                    output_dir=config.dump_folder,
-                    vision_processor=config.vision_processor,
-                    mooncake_master_address=mooncake_master_address,
-                ),
+                output_dir=config.dump_folder,
+                vision_processor=config.vision_processor,
+                mooncake_master_address=mooncake_master_address,
             )
             self.training_batch_builder = await actor_system.spawn_training_batch_builder(
                 async_loop.training_batch_builder,
