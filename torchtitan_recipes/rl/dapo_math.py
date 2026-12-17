@@ -262,8 +262,28 @@ def _dapo_math_4gpu_batch_invariant_config(
         trainer_parallelism=trainer_parallelism,
         generator_parallelism=generator_parallelism,
     )
+    # Keep local_compile regions marked is_batch_invariant=True for invariant_kernel;
+    # batch_invariant_ops keeps regions=[] to match main's existing batch-invariant recipes.
+    # TODO: Derive batch_invariant_regions from local_compile once its registry records the flag.
+    batch_invariant_regions = {
+        "fused_binary_activation",
+        "rope",
+        "fp32_to_bf16_split",
+        "gdn_split_in_proj",
+        "partial_rope",
+        "shared_expert_gate",
+        "attn_output_gate",
+        "gdn_gate",
+    }
     for model_config in (trainer_model, generator_model):
-        model_config.local_compile.regions = []
+        if backend == "invariant_kernel":
+            model_config.local_compile.regions = [
+                region
+                for region in model_config.local_compile.regions
+                if region in batch_invariant_regions
+            ]
+        else:
+            model_config.local_compile.regions = []
 
     return Controller.Config(
         hf_assets_path=hf_assets_path,
