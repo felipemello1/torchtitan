@@ -616,5 +616,279 @@ class TestBitwiseParityQwen306BInvariantKernel(bitwise_parity.BitwiseParityTestB
     MAX_GEN_TOKENS = 16
 
 
+@unittest.skipUnless(
+    _HAS_BLACKWELL,
+    "Requires Blackwell (SM100/SM103) CUDA GPU",
+)
+class TestInvariantKernelMoE(unittest.TestCase):
+    """Verify 0-ULP SM100 SwiGLU MoE dispatch, backward across cutoffs, and fallback guards."""
+
+    @classmethod
+    def setUpClass(cls):
+        set_batch_invariance(True, backend="invariant_kernel")
+        assert is_invariant_kernel_enabled()
+
+    def test_routed_experts_0ulp_and_backward_across_qwen_moe_shapes(self):
+        """RoutedExperts hits swiglu_moe, matches bs=1 == bs=N at 0-ULP, and computes grads across cutoffs."""
+        from torchtitan.models.common.activation import SwiGLU
+        from torchtitan.models.common.linear import GroupedLinear
+        from torchtitan.models.common.moe.moe import RoutedExperts
+        from torchtitan.models.common.moe.token_dispatcher import (
+            AllToAllTokenDispatcher,
+        )
+
+        # Covers Qwen3.5-35B/Qwen4-35B (256, 8, 2048, 512), Qwen3-30B (128, 8, 2048, 768),
+        # and a small K=8 shape at M=1024 >= quack_cutoff for state-saved backward.
+        with mock.patch.object(
+            ik_mod, "_swiglu_moe", wraps=ik_mod._swiglu_moe
+        ) as moe_spy:
+            for num_experts, top_k, dim, hidden_dim, grad_m in (
+                (256, 8, 2048, 512, 32),
+                (128, 8, 2048, 768, 32),
+                (16, 8, 256, 256, 1024),
+            ):
+                torch.manual_seed(0)
+                experts = (
+                    RoutedExperts.Config(
+                        w13=GroupedLinear.Config(
+                            group_size=num_experts,
+                            in_features=dim,
+                            out_features=hidden_dim,
+                            num_linears=2,
+                        ),
+                        w2=GroupedLinear.Config(
+                            group_size=num_experts,
+                            in_features=hidden_dim,
+                            out_features=dim,
+                            num_linears=1,
+                        ),
+                        token_dispatcher=AllToAllTokenDispatcher.Config(
+                            num_experts=num_experts, top_k=top_k
+                        ),
+                        activation_fn=SwiGLU.Config(),
+                    )
+                    .build()
+                    .to(device="cuda", dtype=torch.bfloat16)
+                )
+                with torch.no_grad():
+                    experts.w13.weight.normal_(0.0, 0.02)
+                    experts.w2.weight.normal_(0.0, 0.02)
+
+                m_max = max(128, grad_m)
+                x_full = torch.randn(m_max, dim, device="cuda", dtype=torch.bfloat16)
+                logits = torch.randn(
+                    m_max, num_experts, device="cuda", dtype=torch.float32
+                )
+                probs = torch.softmax(logits, dim=-1)
+                scores, ids = torch.topk(probs, k=top_k, dim=-1)
+                scores = scores / scores.sum(dim=-1, keepdim=True)
+                rmap = torch.zeros(
+                    m_max, num_experts, dtype=torch.bool, device="cuda"
+                ).scatter_(-1, ids, True)
+
+                with torch.no_grad():
+                    ref_1 = experts(x_full[:1], scores[:1], ids[:1], rmap[:1])
+                    out_128 = experts(x_full[:128], scores[:128], ids[:128], rmap[:128])
+                    self.assertTrue(
+                        torch.equal(ref_1, out_128[:1]),
+                        f"MoE 0-ULP mismatch for (E={num_experts}, K={top_k}, H={dim}, I={hidden_dim})",
+                    )
+                    empty = experts(x_full[:0], scores[:0], ids[:0], rmap[:0])
+                    self.assertEqual(tuple(empty.shape), (0, dim))
+
+                x_grad = x_full[:grad_m].clone().requires_grad_(True)
+                s_grad = scores[:grad_m].clone().requires_grad_(True)
+                out_g = experts(x_grad, s_grad, ids[:grad_m], rmap[:grad_m])
+                # Trainer grad path (including state-saved M >= quack_cutoff) == generator no-grad M=1.
+                self.assertTrue(
+                    torch.equal(out_g.detach()[:1], ref_1),
+                    f"MoE grad vs no-grad 0-ULP mismatch for (E={num_experts}, K={top_k}, M={grad_m})",
+                )
+                out_g.float().square().mean().backward()
+                self.assertIsNotNone(x_grad.grad)
+                self.assertIsNotNone(s_grad.grad)
+                self.assertIsNotNone(experts.w13.weight.grad)
+                self.assertIsNotNone(experts.w2.weight.grad)
+                self.assertTrue(torch.isfinite(x_grad.grad).all())
+                self.assertTrue(torch.isfinite(experts.w13.weight.grad).all())
+            self.assertEqual(moe_spy.call_count, 9)
+
+    def test_subclass_experts_and_sharded_ep_fall_back_without_calling_swiglu_moe(self):
+        """GroupedLinear subclasses and sharded EP experts must bypass swiglu_moe."""
+        from torchtitan.models.common.activation import SwiGLU
+        from torchtitan.models.common.linear import GroupedLinear
+        from torchtitan.models.common.moe.moe import RoutedExperts
+        from torchtitan.models.common.moe.token_dispatcher import LocalTokenDispatcher
+
+        class _GroupedLinearSubclass(GroupedLinear):
+            @dataclasses.dataclass(kw_only=True, slots=True)
+            class Config(GroupedLinear.Config):
+                pass
+
+        sub_experts = (
+            RoutedExperts.Config(
+                w13=_GroupedLinearSubclass.Config(
+                    group_size=16, in_features=64, out_features=64, num_linears=2
+                ),
+                w2=GroupedLinear.Config(
+                    group_size=16, in_features=64, out_features=64, num_linears=1
+                ),
+                token_dispatcher=LocalTokenDispatcher.Config(num_experts=16, top_k=8),
+                activation_fn=SwiGLU.Config(),
+            )
+            .build()
+            .to(device="cuda", dtype=torch.bfloat16)
+        )
+        x = torch.randn(4, 64, device="cuda", dtype=torch.bfloat16)
+        scores = torch.full((4, 8), 0.125, device="cuda", dtype=torch.float32)
+        ids = torch.arange(8, device="cuda").unsqueeze(0).expand(4, 8).contiguous()
+        rmap = torch.zeros(4, 16, dtype=torch.bool, device="cuda").scatter_(
+            -1, ids, True
+        )
+
+        with mock.patch.object(
+            ik_mod,
+            "_swiglu_moe",
+            side_effect=AssertionError("swiglu_moe must not run on fallback cases"),
+        ):
+            with torch.no_grad():
+                out = sub_experts(x, scores, ids, rmap)
+            self.assertEqual(tuple(out.shape), (4, 64))
+
+            # Sharded-expert case (E_local=16 < E_global=32): must bypass swiglu_moe.
+            plain_experts = (
+                RoutedExperts.Config(
+                    w13=GroupedLinear.Config(
+                        group_size=16, in_features=64, out_features=64, num_linears=2
+                    ),
+                    w2=GroupedLinear.Config(
+                        group_size=16, in_features=64, out_features=64, num_linears=1
+                    ),
+                    token_dispatcher=LocalTokenDispatcher.Config(
+                        num_experts=16, top_k=8
+                    ),
+                    activation_fn=SwiGLU.Config(),
+                )
+                .build()
+                .to(device="cuda", dtype=torch.bfloat16)
+            )
+            rmap_global = torch.zeros(4, 32, dtype=torch.bool, device="cuda").scatter_(
+                -1, ids, True
+            )
+            with mock.patch.object(
+                plain_experts.token_dispatcher,
+                "dispatch",
+                return_value=(
+                    x,
+                    torch.tensor(
+                        [1, 1, 1, 1] + [0] * 12, device="cuda", dtype=torch.int32
+                    ),
+                    None,
+                ),
+            ), mock.patch.object(
+                plain_experts.token_dispatcher,
+                "combine",
+                side_effect=lambda routed, _md, _x: routed,
+            ):
+                with torch.no_grad():
+                    out_ep = plain_experts(x, scores, ids, rmap_global)
+            self.assertEqual(tuple(out_ep.shape), (4, 64))
+
+
+def _qwen3_5_moe_debug_1gpu_ik_config():
+    debug_base = rl_grpo_qwen3_5_debug_varlen_batch_invariant(seq_len=1024)
+    config = _qwen3_5_1gpu_ik_config("debugmodel_moe", debug_base.hf_assets_path)
+    # Use E=16, top_k=8 so both trainer and generator hit invariant_kernel.ops.moe.swiglu_moe
+    # (which requires top_k in (8, 10)).
+    for model_cfg in (config.trainer.model, config.generator.model):
+        new_layers = []
+        for layer in model_cfg.layers:
+            moe = layer.feed_forward
+            new_moe = dataclasses.replace(
+                moe,
+                num_experts=16,
+                router=dataclasses.replace(
+                    moe.router,
+                    num_experts=16,
+                    top_k=8,
+                    gate=dataclasses.replace(moe.router.gate, out_features=16),
+                ),
+                routed_experts=dataclasses.replace(
+                    moe.routed_experts,
+                    w13=dataclasses.replace(moe.routed_experts.w13, group_size=16),
+                    w2=dataclasses.replace(moe.routed_experts.w2, group_size=16),
+                    token_dispatcher=dataclasses.replace(
+                        moe.routed_experts.token_dispatcher,
+                        num_experts=16,
+                        top_k=8,
+                    ),
+                ),
+            )
+            new_layers.append(dataclasses.replace(layer, feed_forward=new_moe))
+        model_cfg.layers = new_layers
+    return config
+
+
+@unittest.skipUnless(
+    _HAS_BLACKWELL,
+    "Requires Blackwell (SM100/SM103) CUDA GPU",
+)
+class TestBitwiseParityQwen35MoEDebugInvariantKernel(
+    bitwise_parity.BitwiseParityTestBase
+):
+    """1-GPU random-weight Qwen3.5 MoE (E=16, K=8: GDN + SwiGLU MoE + FA4) parity (CI-safe)."""
+
+    __test__ = True
+    config_fn = staticmethod(_qwen3_5_moe_debug_1gpu_ik_config)
+    attn_backend = "varlen"
+    sync_weights_from_trainer = True
+    BATCH_SIZE = 3
+    PROMPT_LENGTH = 64
+    MAX_GEN_TOKENS = 16
+
+    def test_swiglu_moe_kernel_runs_in_model_forward(self):
+        """Confirm the CI debug MoE actually executes invariant_kernel.ops.moe.swiglu_moe."""
+        with (
+            mock.patch.object(
+                ik_mod, "_swiglu_moe", wraps=ik_mod._swiglu_moe
+            ) as moe_spy,
+            type(self).parallelism_context.activate_spmd(),
+            torch.no_grad(),
+        ):
+            bitwise_parity.compute_trainer_prefill_logprobs(
+                self.model,
+                self.prompt_ids[:1],
+                self.device,
+                attn_backend=self.attn_backend,
+            )
+        self.assertGreater(moe_spy.call_count, 0)
+
+
+def _qwen3_5_35b_1gpu_ik_config():
+    config = _qwen3_5_1gpu_ik_config("35B-A3B", "./assets/hf/Qwen3.5-35B-A3B-Base")
+    # Trainer FP32 (~140 GB) + vLLM BF16 (~70 GB) share one 284 GB GB300 in this test.
+    return dataclasses.replace(
+        config,
+        generator=dataclasses.replace(config.generator, gpu_memory_limit=0.35),
+    )
+
+
+@unittest.skipUnless(
+    _HAS_BLACKWELL,
+    "Requires Blackwell (SM100/SM103) CUDA GPU",
+)
+class TestBitwiseParityQwen3535BA3BInvariantKernel(
+    bitwise_parity.BitwiseParityTestBase
+):
+    """1-GPU real-weight Qwen3.5-35B-A3B MoE trainer-vs-vLLM 0-ULP parity on GB300."""
+
+    __test__ = True
+    config_fn = staticmethod(_qwen3_5_35b_1gpu_ik_config)
+    attn_backend = "varlen"
+    BATCH_SIZE = 2
+    PROMPT_LENGTH = 64
+    MAX_GEN_TOKENS = 12
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,10 @@ from torch.optim import Optimizer
 
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
+from torchtitan.distributed.invariant_kernel import (
+    is_invariant_kernel_enabled,
+    swiglu_moe_invariant_kernel,
+)
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import (
@@ -148,6 +152,44 @@ class RoutedExperts(Module):
         # TODO(acisseJZhong): skip padding rows' dispatch, expert compute and
         # combine in the stock token dispatchers too, as Dist-MoE does.
         del padding_mask_T
+
+        # invariant_kernel runs routed experts only without expert parallelism (the
+        # dispatcher class cannot tell because every flavor builds
+        # AllToAllTokenDispatcher, which runs locally when the EP group is absent).
+        # Its SM100 SwiGLU kernel supports E <= 512, top_k in (8, 10), and
+        # hidden / intermediate dims divisible by 8.
+        # TODO: Wire invariant_kernel.ops.moe.ep_all2all_swiglu_moe for EP > 1
+        # (needs SymmetricMemory workspace setup).
+        if is_invariant_kernel_enabled():
+            with maybe_set_sparse_mesh():
+                ep_group = spmd_mesh_group(MeshAxisName.EP)
+            if ep_group is None:
+                w13_weight = self.w13.weight
+                w2_weight = self.w2.weight
+                use_invariant_kernel_moe = (
+                    w13_weight.shape[0] == routing_map_TE.shape[1]
+                    and type(self.activation_fn) is SwiGLU
+                    and type(self.w13) is GroupedLinear
+                    and type(self.w2) is GroupedLinear
+                    and self.output_postprocess is None
+                    and x_TD.is_cuda
+                    and x_TD.dtype == torch.bfloat16
+                    and w13_weight.shape[0] <= 512
+                    and topk_expert_ids_TK.shape[-1] in (8, 10)
+                    and x_TD.shape[-1] % 8 == 0
+                    and w2_weight.shape[-1] % 8 == 0
+                )
+                if use_invariant_kernel_moe:
+                    if x_TD.shape[0] == 0:
+                        return torch.empty_like(x_TD)
+                    return swiglu_moe_invariant_kernel(
+                        x_TD,
+                        w13_weight.flatten(1, -2),
+                        w2_weight,
+                        topk_scores_TK,
+                        topk_expert_ids_TK.to(torch.int32),
+                    )
+
         (
             routed_input_RD,
             num_global_tokens_per_local_expert_e,

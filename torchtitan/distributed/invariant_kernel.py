@@ -22,6 +22,7 @@ _fixed_matmul: Any = None
 _selected_logprobs: Any = None
 _causal_conv1d: Any = None
 _causal_wy_gdn: Any = None
+_swiglu_moe: Any = None
 
 
 def is_invariant_kernel_enabled() -> bool:
@@ -32,7 +33,7 @@ def is_invariant_kernel_enabled() -> bool:
 def enable_invariant_kernel() -> None:
     """Validate Blackwell hardware, apply SM103 compatibility, and cache hot kernels."""
     global _invariant_kernel_enabled, _run_sm100_spec_into, _fixed_matmul, _selected_logprobs
-    global _causal_conv1d, _causal_wy_gdn
+    global _causal_conv1d, _causal_wy_gdn, _swiglu_moe
     if _invariant_kernel_enabled:
         return
 
@@ -77,12 +78,16 @@ def enable_invariant_kernel() -> None:
     from invariant_kernel.ops.logprob import (  # pyrefly: ignore[missing-import]
         selected_logprobs as selected_logprobs_fn,
     )
+    from invariant_kernel.ops.moe import (  # pyrefly: ignore[missing-import]
+        swiglu_moe as swiglu_moe_fn,
+    )
 
     _run_sm100_spec_into = run_spec_fn
     _fixed_matmul = fixed_matmul_fn
     _selected_logprobs = selected_logprobs_fn
     _causal_conv1d = causal_conv1d_fn
     _causal_wy_gdn = causal_wy_gdn_fn
+    _swiglu_moe = swiglu_moe_fn
     _invariant_kernel_enabled = True
     logger.info(
         "Activated invariant_kernel batch-invariant backend on SM%d%d",
@@ -223,6 +228,23 @@ def causal_wy_gdn_train_invariant_kernel(
         Hk=local_num_k_heads,
         Hv=local_num_v_heads,
         cu_seqlens=cu_seqlens,
+    )
+
+
+def swiglu_moe_invariant_kernel(
+    hidden_states: torch.Tensor,
+    gate_up_weight: torch.Tensor,
+    down_weight: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Call cached ``invariant_kernel.ops.moe.swiglu_moe``."""
+    return _swiglu_moe(
+        hidden_states,
+        gate_up_weight,
+        down_weight,
+        topk_weights,
+        topk_ids,
     )
 
 
