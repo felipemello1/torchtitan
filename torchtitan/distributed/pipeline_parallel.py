@@ -836,10 +836,9 @@ def build_decoder_stage_io(
         hidden_tokens, model_config.dim, dtype=hidden_dtype
     ).requires_grad_()
     if lm_head_in_loss:
-        final_hidden_dtype = (
-            getattr(model_config, "final_norm_input_dtype", None) or hidden_dtype
-        )
-        decoder_output = example(num_tokens, model_config.dim, dtype=final_hidden_dtype)
+        # TODO: models that cast the final norm output narrower than residual_dtype
+        # (e.g. bf16) are not modeled separately on the fake PP backend.
+        decoder_output = example(num_tokens, model_config.dim, dtype=hidden_dtype)
     else:
         local_vocab_size = model_config.vocab_size
         if parallelism_context.tp_enabled:
