@@ -20,6 +20,8 @@ _invariant_kernel_enabled: bool = False
 _run_sm100_spec_into: Any = None
 _fixed_matmul: Any = None
 _selected_logprobs: Any = None
+_causal_conv1d: Any = None
+_causal_wy_gdn: Any = None
 
 
 def is_invariant_kernel_enabled() -> bool:
@@ -30,6 +32,7 @@ def is_invariant_kernel_enabled() -> bool:
 def enable_invariant_kernel() -> None:
     """Validate Blackwell hardware, apply SM103 compatibility, and cache hot kernels."""
     global _invariant_kernel_enabled, _run_sm100_spec_into, _fixed_matmul, _selected_logprobs
+    global _causal_conv1d, _causal_wy_gdn
     if _invariant_kernel_enabled:
         return
 
@@ -67,6 +70,10 @@ def enable_invariant_kernel() -> None:
     from invariant_kernel.kernels.common.linear.sm100_core import (  # pyrefly: ignore[missing-import]
         run_sm100_spec_into as run_spec_fn,
     )
+    from invariant_kernel.ops.gdn import (  # pyrefly: ignore[missing-import]
+        causal_conv1d as causal_conv1d_fn,
+        causal_wy_gdn as causal_wy_gdn_fn,
+    )
     from invariant_kernel.ops.logprob import (  # pyrefly: ignore[missing-import]
         selected_logprobs as selected_logprobs_fn,
     )
@@ -74,6 +81,8 @@ def enable_invariant_kernel() -> None:
     _run_sm100_spec_into = run_spec_fn
     _fixed_matmul = fixed_matmul_fn
     _selected_logprobs = selected_logprobs_fn
+    _causal_conv1d = causal_conv1d_fn
+    _causal_wy_gdn = causal_wy_gdn_fn
     _invariant_kernel_enabled = True
     logger.info(
         "Activated invariant_kernel batch-invariant backend on SM%d%d",
@@ -162,6 +171,59 @@ def selected_logprobs_invariant_kernel(
     aligned_logits = _ensure_contiguous_aligned(logits)
     logprobs = _selected_logprobs(aligned_logits, labels)
     return torch.where(labels == ignore_index, 0.0, logprobs)
+
+
+def can_use_invariant_kernel_gdn(
+    local_num_k_heads: int,
+    local_num_v_heads: int,
+    key_head_dim: int,
+    value_head_dim: int,
+    conv_kernel_size: int,
+    *,
+    dtype: torch.dtype,
+) -> bool:
+    """Return whether a rank-local GDN geometry matches ``invariant_kernel`` Causal-WY (C=64)."""
+    if dtype != torch.bfloat16:
+        return False
+    if key_head_dim != 128 or value_head_dim != 128 or conv_kernel_size != 4:
+        return False
+    if local_num_k_heads <= 0 or local_num_v_heads <= 0:
+        return False
+    if local_num_v_heads % local_num_k_heads != 0:
+        return False
+    conv_channels = (2 * local_num_k_heads + local_num_v_heads) * 128
+    return conv_channels % 256 == 0
+
+
+def causal_wy_gdn_train_invariant_kernel(
+    mixed_qkv_TC: torch.Tensor,
+    conv_weight_CW: torch.Tensor,
+    a_TH: torch.Tensor,
+    b_TH: torch.Tensor,
+    A_log_H: torch.Tensor,
+    dt_bias_H: torch.Tensor,
+    *,
+    local_num_k_heads: int,
+    local_num_v_heads: int,
+    cu_seqlens: torch.Tensor,
+) -> torch.Tensor:
+    """Run ``invariant_kernel`` varlen conv1d + Causal-WY (C=64) GDN training forward/backward."""
+    conv_out_TC = _causal_conv1d(
+        mixed_qkv_TC,
+        conv_weight_CW,
+        cu_seqlens=cu_seqlens,
+        activation="silu",
+    )
+    return _causal_wy_gdn(
+        conv_out_TC,
+        a_TH,
+        b_TH,
+        A_log_H,
+        dt_bias_H,
+        Hk=local_num_k_heads,
+        Hv=local_num_v_heads,
+        cu_seqlens=cu_seqlens,
+    )
 
 
 def _apply_sm103_compat() -> None:

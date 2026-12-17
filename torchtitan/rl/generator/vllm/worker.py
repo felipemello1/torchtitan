@@ -19,6 +19,9 @@ from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
+from torchtitan.rl.generator.vllm.attention.linear_attention import (
+    set_current_idx_mapping,
+)
 
 
 class TorchTitanCudaGraphManager(ModelCudaGraphManager):
@@ -121,11 +124,9 @@ class TorchTitanGPUModelRunner(GPUModelRunner):
         (Qwen3-8B TP2: 11 decode graphs added 0.03 GiB to 1.57).
         """
         super().initialize_kv_cache(kv_cache_config, is_profiling, **kwargs)
-        # TODO: Only Flash-Next's VLLMPLELayer defines allocate_request_states: it
-        # keeps PLE history in model-owned buffers sized from the GDN state slots
-        # bound here, to work around vLLM's one-layer-per-group KV-cache limit (see
-        # the TODO in torchtitan/rl/generator/vllm/model/ple.py). Delete this loop
-        # once PLE can use a vLLM KV-cache state again.
+        # Model-owned request states (e.g. VLLMPLELayer's PLE history and
+        # VLLMInnerGDN's Causal-WY open-tail buffers) size or rebind against the
+        # KV cache allocated above.
         for module in self.model.modules():
             allocate_request_states = getattr(module, "allocate_request_states", None)
             if allocate_request_states is not None:
@@ -180,6 +181,7 @@ class TorchTitanGPUModelRunner(GPUModelRunner):
         input_batch = super().prepare_inputs(
             scheduler_output, batch_req_state, batch_desc, num_active_loras
         )
+        set_current_idx_mapping(input_batch.idx_mapping)
         if (
             self.model_config.is_hybrid
             and batch_desc.cg_mode == CUDAGraphMode.FULL

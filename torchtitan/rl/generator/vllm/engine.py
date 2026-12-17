@@ -32,8 +32,8 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
-from torchtitan.config import DebugConfig, PrecisionConfig
-from torchtitan.models.common.attention.gdn import GDN
+from torchtitan.config import DebugConfig, PrecisionConfig, TORCH_DTYPE_MAP
+from torchtitan.models.common.attention.gdn import GDN, model_uses_invariant_kernel_gdn
 from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRuntime
@@ -496,6 +496,26 @@ class VLLMEngine(GenerationEngine):
         if serves_images:
             # Image prompts bypass vLLM's processor, so its cache would only hold copies.
             engine_kwargs["mm_processor_cache_gb"] = 0
+        if model_uses_invariant_kernel_gdn(
+            model,
+            tp_degree=parallelism.tensor_parallel_degree,
+            dtype=TORCH_DTYPE_MAP[param_dtype],
+        ):
+            if (
+                self.config.session_kv_holder is not None
+                or self.config.kv_offload is not None
+            ):
+                # TODO: Hold and offload the Causal-WY side buffers with the session
+                # (invariant_kernel's sync_h_from_e), then allow session_kv_holder and
+                # kv_offload.
+                raise ValueError(
+                    "invariant_kernel Causal-WY GDN does not support session_kv_holder "
+                    "or kv_offload yet."
+                )
+            # TODO: Wire sync_h_from_e and pos synchronization on block boundaries once
+            # fixed-region attention aligns block_size to a multiple of 64.
+            engine_kwargs["enable_prefix_caching"] = False
+            engine_kwargs["mamba_cache_mode"] = "none"
         add_extra_vllm_engine_args(engine_kwargs, self.config.extra_engine_args)
         return EngineArgs(**engine_kwargs)
 
