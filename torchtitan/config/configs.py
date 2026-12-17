@@ -112,7 +112,7 @@ class PrecisionConfig:
     it is narrower than dtype.
     """
 
-    param_dtype: Literal["bfloat16", "float32"] = "bfloat16"
+    param_dtype: Literal["bfloat16", "float16", "float32"] = "bfloat16"
     """
     torch dtype to use for parameters when applying mixed precision via fully_shard or torch.autocast.
     This feature takes effect via fully_shard when data_parallel_shard_degree > 1 or
@@ -126,10 +126,21 @@ class PrecisionConfig:
     This feature only takes effect when data_parallel_shard_degree > 1
     """
 
+    loss_scale: float = 1.0
+    """Constant multiplier applied to the loss before backward and divided out of
+    parameter gradients before clipping and optimizer.step(). With param_dtype='float16',
+    set about the number of loss tokens in a step as a power of two (e.g. 8192 for 8k
+    tokens, 65536 for 78k tokens) so small gradients do not underflow fp16."""
+
     def __post_init__(self) -> None:
-        if self.dtype == "bfloat16" and self.param_dtype == "float32":
+        if self.dtype == "bfloat16" and self.param_dtype != "bfloat16":
+            label = "fp32" if self.param_dtype == "float32" else self.param_dtype
             raise ValueError(
-                "fp32 compute needs fp32 parameters. Set precision.dtype='float32'."
+                f"{label} compute needs fp32 parameters. Set precision.dtype='float32'."
+            )
+        if not (self.loss_scale > 0.0) or self.loss_scale == float("inf"):
+            raise ValueError(
+                f"precision.loss_scale must be finite and positive, got {self.loss_scale}"
             )
 
 

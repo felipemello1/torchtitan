@@ -167,6 +167,7 @@ class FaultTolerantTrainingEngine(TrainingEngine):
         with sl.log_trace_span("optim_step"):
             if hasattr(self, "checkpointer"):
                 self.checkpointer.maybe_wait_for_staging()
+            self._unscale_gradients()
             grad_norm = self.optim.step(
                 self.loss, current_step=self.num_completed_steps + 1
             )

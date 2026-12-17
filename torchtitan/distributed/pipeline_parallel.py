@@ -827,13 +827,18 @@ def build_decoder_stage_io(
             )
 
     dtype = TORCH_DTYPE_MAP[precision.param_dtype]
+    hidden_dtype = model_config.residual_dtype or dtype
 
     def example(*shape: int, dtype: torch.dtype = dtype) -> torch.Tensor:
         return torch.empty(shape, dtype=dtype, device="meta")
 
-    hidden = example(hidden_tokens, model_config.dim).requires_grad_()
+    hidden = example(
+        hidden_tokens, model_config.dim, dtype=hidden_dtype
+    ).requires_grad_()
     if lm_head_in_loss:
-        decoder_output = example(num_tokens, model_config.dim)
+        # TODO: models that cast the final norm output narrower than residual_dtype
+        # (e.g. bf16) are not modeled separately on the fake PP backend.
+        decoder_output = example(num_tokens, model_config.dim, dtype=hidden_dtype)
     else:
         local_vocab_size = model_config.vocab_size
         if parallelism_context.tp_enabled:
@@ -842,7 +847,8 @@ def build_decoder_stage_io(
                 model_config.vocab_size, parallelism_context.tp
             )
             local_vocab_size += tp_rank < remainder
-        decoder_output = example(num_tokens, local_vocab_size)
+        out_dtype = model_config.lm_head.out_dtype or dtype
+        decoder_output = example(num_tokens, local_vocab_size, dtype=out_dtype)
 
     return DecoderStageIO(
         decoder_input=example(num_tokens, dtype=torch.int64),

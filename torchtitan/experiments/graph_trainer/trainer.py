@@ -115,6 +115,13 @@ class GraphTrainingEngine(TrainingEngine):
         return kwargs
 
     def _initialize_forward_backward(self) -> None:
+        if self.precision.loss_scale != 1.0:
+            # TODO: wire precision.loss_scale into traced SPMD graph runtimes and
+            # GraphTrainingEngine._pp_forward_backward_microbatch_group.
+            raise ValueError(
+                "GraphTrainingEngine does not yet support precision.loss_scale != 1.0 "
+                f"(got {self.precision.loss_scale})."
+            )
         if self.config.parallelism.storage_sharding.defer_gradient_reduction:
             raise ValueError(
                 "GraphTrainer does not support "

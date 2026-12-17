@@ -12,6 +12,7 @@ from .async_tensor_parallel import AsyncTensorParallelTransform
 from .base import ModelConfigTransform
 from .context_parallel import ContextParallelTransform
 from .dist_moe import DistMoeTransform
+from .fp16_compute_fp32_residual import FP16ComputeFP32ResidualTransform
 from .lm_head_fp32 import LMHeadFP32OutputTransform
 from .lora import LoRATransform
 from .quantization import (
@@ -44,6 +45,9 @@ _BUILTIN_PRECEDES: tuple[PrecedenceRelation, ...] = (
     # Quantization and the fp32 lm_head must target different Linears. Running
     # quantization first lets the lm_head transform reject a quantized lm_head.
     (QuantizationTransform, LMHeadFP32OutputTransform),
+    # Run quantization first so FP16ComputeFP32ResidualTransform rejects quantized
+    # residual projections instead of silently leaving out_dtype ignored.
+    (QuantizationTransform, FP16ComputeFP32ResidualTransform),
 )
 
 # Each pair is unordered.
@@ -51,6 +55,15 @@ _BUILTIN_CONFLICTS: tuple[ConflictRelation, ...] = (
     # Async kernels invoke fused autograd functions directly instead of the
     # projection's _linear method, which would silently omit LoRA computation.
     (AsyncTensorParallelTransform, LoRATransform),
+    # AsyncRowParallelLinear bypasses _linear and would silently ignore out_dtype.
+    (AsyncTensorParallelTransform, FP16ComputeFP32ResidualTransform),
+    # HiMidLoLinear's fast path requires bf16 operands; with fp16 weights it falls
+    # back to slow fp32 matmuls. FP16ComputeFP32ResidualTransform already sets
+    # lm_head.out_dtype = torch.float32.
+    (LMHeadFP32OutputTransform, FP16ComputeFP32ResidualTransform),
+    # LoRA adapters on lm_head expect matching input/weight dtypes while the root
+    # norm keeps fp32 output under FP16ComputeFP32ResidualTransform.
+    (LoRATransform, FP16ComputeFP32ResidualTransform),
     # Async TP converts only stock ColumnParallelLinear and RowParallelLinear
     # owners, so it would silently leave quantized projections synchronous, and
     # quantization does not support the async projection classes. Grouped

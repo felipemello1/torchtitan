@@ -22,6 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch_remat as remat
 
+from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
@@ -78,6 +79,10 @@ class Linear(nn.Linear, Module):
         full-size temporary. Tracing cannot represent this, so torch.compile and
         GraphTrainer must set it to False; forward raises if it is traced with
         this on. Subclasses whose compute cannot do it reject True."""
+        out_dtype: torch.dtype | None = None
+        """Optional output dtype for the local projection. ``torch.float32`` returns
+        the GEMM's fp32 accumulator directly (e.g. into an fp32 residual stream)
+        without rounding to the weight dtype first; ``None`` keeps input/weight dtype."""
 
     def __init__(self, config: Config):
         super().__init__(
@@ -88,6 +93,21 @@ class Linear(nn.Linear, Module):
         self.out_features = config.out_features
         self.num_linears = config.num_linears
         self.inplace_wgrad_accum = config.inplace_wgrad_accum
+
+        if config.out_dtype not in (None, torch.float32):
+            raise ValueError(
+                f"Linear.Config.out_dtype must be None or torch.float32, got {config.out_dtype}"
+            )
+        if config.out_dtype is not None and type(self) not in (
+            Linear,
+            ColumnParallelLinear,
+            RowParallelLinear,
+        ):
+            raise ValueError(
+                f"{type(self).__qualname__} does not support "
+                f"out_dtype={config.out_dtype}"
+            )
+        self.out_dtype = config.out_dtype
         if config.num_linears > 1:
             self.weight = nn.Parameter(
                 self.weight.detach().unflatten(
@@ -141,6 +161,8 @@ class Linear(nn.Linear, Module):
         result = nn.Linear.extra_repr(self)
         if self.num_linears > 1:
             result += f", num_linears={self.num_linears}"
+        if self.out_dtype is not None:
+            result += f", out_dtype={self.out_dtype}"
         return result
 
     def _linear(
@@ -162,33 +184,55 @@ class Linear(nn.Linear, Module):
         Explicit operands let those boundaries adjust an operand's SPMD type
         before invoking the selected local compute implementation.
         """
-        if uses_inplace_wgrad_accum(self.inplace_wgrad_accum, weight, self):
+        use_inplace = uses_inplace_wgrad_accum(self.inplace_wgrad_accum, weight, self)
+        device_type = input.device.type
+        autocast_on = torch.amp.is_autocast_available(
+            device_type
+        ) and torch.is_autocast_enabled(device_type)
+        if use_inplace and autocast_on:
             # The Function's backward does not replicate autocast's casts, and
             # its in-place addmm(out=) is not autocast-eligible.
-            device_type = input.device.type
-            if torch.amp.is_autocast_available(
-                device_type
-            ) and torch.is_autocast_enabled(device_type):
-                raise RuntimeError(
-                    f"{type(self).__qualname__} has inplace_wgrad_accum=True but "
-                    "runs under autocast; set inplace_wgrad_accum=False."
-                )
-            return _LinearFunction.apply(input, weight, bias)
+            raise RuntimeError(
+                f"{type(self).__qualname__} has inplace_wgrad_accum=True but "
+                "runs under autocast; set inplace_wgrad_accum=False."
+            )
+        if self.out_dtype is not None and autocast_on:
+            raise RuntimeError(
+                f"{type(self).__qualname__} has out_dtype={self.out_dtype} but "
+                "runs under autocast, where weights stay fp32 and out_dtype would "
+                "be ignored; use FSDP mixed precision instead of autocast."
+            )
+
+        if self.out_dtype is not None and weight.dtype != self.out_dtype:
+            return _LinearFunction.apply(
+                input, weight, bias, self.out_dtype, use_inplace
+            )
+        if use_inplace:
+            return _LinearFunction.apply(input, weight, bias, None, True)
         return F.linear(input, *self._flatten_weight_and_bias(weight, bias))
 
 
 @spmd.register_autograd_function
 class _LinearFunction(torch.autograd.Function):
-    """``F.linear`` whose backward adds WGRAD into ``weight.grad`` in place.
+    """``F.linear`` with optional fp32 output accumulation and in-place WGRAD accumulation.
 
-    ``Linear._linear`` uses it only when in-place WGRAD accumulation is on.
-    Without a running gradient it computes the same GEMMs as ``F.linear``'s
-    autograd formula, so the gradients are bitwise identical, except that a
-    WGRAD whose ``weight.grad_dtype`` is wider than the input (e.g. FSDP's
-    fp32 reduce dtype) comes out of the GEMM in that dtype instead of being
-    rounded to the input dtype and upcast by autograd. Later contributions use
-    ``addmm(out=weight.grad)``, which adds the GEMM's fp32 accumulator into the
-    running gradient instead of first rounding the WGRAD to the weight dtype.
+    ``out_dtype=None`` (in-place WGRAD accumulation):
+        Without a running gradient it computes the same GEMMs as ``F.linear``'s
+        autograd formula, so the gradients are bitwise identical, except that a
+        WGRAD whose ``weight.grad_dtype`` is wider than the input (e.g. FSDP's
+        fp32 reduce dtype) comes out of the GEMM in that dtype instead of being
+        rounded to the input dtype and upcast by autograd. Later contributions use
+        ``addmm(out=weight.grad)``, which adds the GEMM's fp32 accumulator into the
+        running gradient instead of first rounding the WGRAD to the weight dtype.
+
+    ``out_dtype=torch.float32``:
+        Forward casts ``input`` to ``weight.dtype`` (fp16/bf16) and runs
+        ``torch.mm(..., out_dtype=torch.float32)`` on CUDA (fp32 matmul on CPU or
+        when batch-invariant mode is active), returning the fp32 accumulator directly.
+        Backward rounds ``grad_output`` to ``weight.dtype`` when ``weight.dtype`` is
+        narrower than ``grad_output``, then runs the two GEMMs of ``F.linear``.
+        With fp16 weights, gradients below 6e-8 round to 0: scale the loss via
+        ``precision.loss_scale``.
     """
 
     @staticmethod
@@ -197,7 +241,10 @@ class _LinearFunction(torch.autograd.Function):
         input: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None,
+        out_dtype: torch.dtype | None = None,
+        inplace_wgrad_accum: bool = True,
     ) -> torch.Tensor | spmd.rules.NdimWithSpmdType:
+        del out_dtype, inplace_wgrad_accum
         stack = "_" if weight.dim() == 3 else ""
         output = spmd.rules.einsum(
             f"...k,{stack}nk->...n", input, weight, linear_in=(0, 1)
@@ -214,31 +261,88 @@ class _LinearFunction(torch.autograd.Function):
         input: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None,
+        out_dtype: torch.dtype | None = None,
+        inplace_wgrad_accum: bool = True,
     ) -> torch.Tensor:
         weight_NK, bias_N = Linear._flatten_weight_and_bias(weight, bias)
-        ctx.save_for_backward(input, weight_NK)
+        compute_dtype = weight_NK.dtype
+
+        if out_dtype is None:
+            input_saved = input
+            output = F.linear(input, weight_NK, bias_N)
+        else:
+            input_2d = input.reshape(-1, input.shape[-1])
+            input_saved = (
+                input_2d
+                if input_2d.dtype == compute_dtype
+                else input_2d.to(compute_dtype)
+            )
+            if (
+                input_saved.is_cuda
+                and compute_dtype in (torch.float16, torch.bfloat16)
+                and not is_in_batch_invariant_mode()
+            ):
+                output_2d = torch.mm(input_saved, weight_NK.t(), out_dtype=out_dtype)
+            else:
+                output_2d = F.linear(input_saved.float(), weight_NK.float())
+            if bias_N is not None:
+                output_2d = output_2d + bias_N.float()
+            output = output_2d.reshape(*input.shape[:-1], weight_NK.shape[0])
+
+        ctx.save_for_backward(input_saved, weight_NK)
+        ctx.input_shape = input.shape
+        ctx.input_dtype = input.dtype
+        ctx.weight_shape = weight.shape
         # Kept on ctx rather than saved: backward needs this exact parameter
         # object to read and clear its .grad, and saved-tensor hooks may unpack
         # a different one. A leaf parameter does not reference its graph, so
-        # this forms no cycle.
-        ctx.weight_param = weight
+        # this forms no cycle. Omitted when inplace_wgrad_accum is False so
+        # torch.compile never traces non-Tensor parameter attributes.
+        ctx.weight_param = weight if inplace_wgrad_accum else None
+        ctx.grad_dtype = None if torch.compiler.is_compiling() else weight.grad_dtype
         ctx.bias_shape = None if bias is None else bias.shape
-        return F.linear(input, weight_NK, bias_N)
+        ctx.bias_dtype = None if bias is None else bias.dtype
+        ctx.out_dtype = out_dtype
+        return output
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(  # pyrefly: ignore[bad-override]
         ctx, grad_output: torch.Tensor
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-        input, weight_NK = ctx.saved_tensors
-        weight = ctx.weight_param
-        grad_MN = grad_output.reshape(-1, grad_output.shape[-1])
-        input_MK = input.reshape(-1, input.shape[-1])
+    ) -> tuple[
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        None,
+        None,
+    ]:
+        input_saved, weight_NK = ctx.saved_tensors
+        compute_dtype = weight_NK.dtype
+        grad_MN = grad_output.reshape(-1, weight_NK.shape[0])
+        grad_low = (
+            grad_MN if grad_MN.dtype == compute_dtype else grad_MN.to(compute_dtype)
+        )
+        input_MK = input_saved.reshape(-1, input_saved.shape[-1])
+        skip_out_dtype_gemm = ctx.out_dtype is not None and is_in_batch_invariant_mode()
+        use_cuda_out_dtype = (
+            grad_low.is_cuda
+            and compute_dtype in (torch.float16, torch.bfloat16)
+            and not skip_out_dtype_gemm
+        )
+
         grad_input = grad_weight = grad_bias = None
         if ctx.needs_input_grad[0]:
-            grad_input = grad_MN.mm(weight_NK).view(input.shape)
+            if use_cuda_out_dtype and ctx.input_dtype == torch.float32:
+                grad_input = torch.mm(grad_low, weight_NK, out_dtype=torch.float32)
+            else:
+                grad_input = grad_low.mm(weight_NK)
+                if grad_input.dtype != ctx.input_dtype:
+                    grad_input = grad_input.to(ctx.input_dtype)
+            grad_input = grad_input.reshape(ctx.input_shape)
+
         if ctx.needs_input_grad[1]:
-            grad = running_grad(weight)
+            weight = ctx.weight_param
+            grad = None if weight is None else running_grad(weight)
             if grad is None:
                 # Produce the WGRAD in the parameter's grad_dtype (e.g. FSDP's
                 # fp32 reduce dtype on a microbatch with gradient sync
@@ -247,12 +351,14 @@ class _LinearFunction(torch.autograd.Function):
                 # grad_dtype None (FSDP deferring the upcast) accepts any.
                 # out_dtype only when it differs from the inputs': CPU has no
                 # mm(out_dtype=) kernel, even when it matches them.
-                grad_dtype = weight.grad_dtype
-                if grad_dtype is None or grad_dtype == input_MK.dtype:
-                    grad_weight = grad_MN.t().mm(input_MK)
+                grad_dtype = ctx.grad_dtype if weight is None else weight.grad_dtype
+                if grad_dtype is None or grad_dtype == compute_dtype:
+                    grad_weight = grad_low.t().mm(input_MK)
+                elif use_cuda_out_dtype:
+                    grad_weight = torch.mm(grad_low.t(), input_MK, out_dtype=grad_dtype)
                 else:
-                    grad_weight = torch.mm(grad_MN.t(), input_MK, out_dtype=grad_dtype)
-                grad_weight = grad_weight.view(weight.shape)
+                    grad_weight = grad_low.t().mm(input_MK).to(grad_dtype)
+                grad_weight = grad_weight.reshape(ctx.weight_shape)
             else:
                 # A later microbatch or chunk: add into the running gradient in
                 # the GEMM epilogue. Then hand the same buffer back and clear
@@ -262,21 +368,28 @@ class _LinearFunction(torch.autograd.Function):
                 # Add in the running gradient's dtype. out_dtype only when it
                 # differs from the inputs': CPU has no addmm(out_dtype=) kernel,
                 # even when it matches them.
-                if grad.dtype == input_MK.dtype:
-                    torch.addmm(grad_NK, grad_MN.t(), input_MK, out=grad_NK)
-                else:
+                if grad.dtype == compute_dtype:
+                    torch.addmm(grad_NK, grad_low.t(), input_MK, out=grad_NK)
+                elif use_cuda_out_dtype:
                     torch.addmm(
                         grad_NK,
-                        grad_MN.t(),
+                        grad_low.t(),
                         input_MK,
                         out_dtype=grad.dtype,
                         out=grad_NK,
                     )
+                else:
+                    grad_NK.add_(grad_low.t().mm(input_MK).to(grad.dtype))
                 weight.grad = None
                 grad_weight = grad
+
         if ctx.needs_input_grad[2]:
-            grad_bias = grad_MN.sum(0).view(ctx.bias_shape)
-        return grad_input, grad_weight, grad_bias
+            grad_bias = (
+                grad_MN.float().sum(0).to(ctx.bias_dtype).reshape(ctx.bias_shape)
+                if ctx.out_dtype is not None
+                else grad_MN.sum(0).reshape(ctx.bias_shape)
+            )
+        return grad_input, grad_weight, grad_bias, None, None
 
 
 def maybe_gather_tp_input(module: Module, x: torch.Tensor) -> torch.Tensor:
