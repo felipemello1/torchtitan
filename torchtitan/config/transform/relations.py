@@ -12,6 +12,7 @@ from .async_tensor_parallel import AsyncTensorParallelTransform
 from .base import ModelConfigTransform
 from .context_parallel import ContextParallelTransform
 from .dist_moe import DistMoeTransform
+from .fp16_residual_precision import FP16ResidualPrecisionTransform
 from .lm_head_fp32 import LMHeadFP32OutputTransform
 from .lora import LoRATransform
 from .quantization import (
@@ -40,10 +41,15 @@ _BUILTIN_PRECEDES: tuple[PrecedenceRelation, ...] = (
     # other config with a frozen dynamic subclass. Quantization and the fp32
     # lm_head convert only stock projection configs, so they run first.
     (QuantizationTransform, LoRATransform),
+    (FP16ResidualPrecisionTransform, LoRATransform),
     (LMHeadFP32OutputTransform, LoRATransform),
     # Quantization and the fp32 lm_head must target different Linears. Running
     # quantization first lets the lm_head transform reject a quantized lm_head.
+    (QuantizationTransform, FP16ResidualPrecisionTransform),
     (QuantizationTransform, LMHeadFP32OutputTransform),
+    # LMHeadFP32OutputTransform upgrades lm_head to HiMidLoLinear before
+    # FP16ResidualPrecisionTransform inspects it, so lm_head keeps HiMidLoLinear.
+    (LMHeadFP32OutputTransform, FP16ResidualPrecisionTransform),
 )
 
 # Each pair is unordered.

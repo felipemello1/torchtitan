@@ -20,6 +20,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from torchtitan.models.base.module import Module
 
@@ -140,6 +141,8 @@ class RMSNorm(nn.RMSNorm, Module):
         normalized_shape: int
         eps: float = 1e-5
         elementwise_affine: bool = True
+        out_dtype: torch.dtype | None = None
+        """Optional output dtype. When set, computes in fp32 and casts once on output."""
 
     def __init__(self, config: Config):
         super().__init__(
@@ -147,12 +150,18 @@ class RMSNorm(nn.RMSNorm, Module):
             eps=config.eps,
             elementwise_affine=config.elementwise_affine,
         )
+        self._out_dtype = config.out_dtype
 
     # ShardingConfig keys use "input" for both RMSNorm and LayerNorm; some
     # PyTorch versions name the RMSNorm argument "x".
     # pyrefly: ignore[bad-param-name-override]
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        return super().forward(input)
+        if self._out_dtype is None:
+            return super().forward(input)
+        weight = None if self.weight is None else self.weight.float()
+        return F.rms_norm(input.float(), self.normalized_shape, weight, self.eps).to(
+            self._out_dtype
+        )
 
 
 __all__ = [

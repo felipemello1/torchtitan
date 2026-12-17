@@ -98,6 +98,10 @@ class Decoder(BaseModel):
         # itself is handled by ``Decoder.__init__``, ``Decoder._parallelize``
         # and ``Decoder.init_states``.
         enable_weight_tying: bool = False
+        residual_dtype: torch.dtype | None = None
+        """Optional dtype for the residual stream across transformer blocks.
+        ``torch.float32`` promotes embeddings once at entry so residual adds and
+        norms accumulate in fp32; ``None`` keeps the embedding output dtype."""
 
         def __post_init__(self) -> None:
             if self.enable_weight_tying:
@@ -300,6 +304,7 @@ class Decoder(BaseModel):
         self.lm_head = config.lm_head.build()
 
         self.enable_weight_tying = config.enable_weight_tying
+        self.residual_dtype = config.residual_dtype
         if self.enable_weight_tying:
             self.tok_embeddings.weight = self.lm_head.weight
 
@@ -402,6 +407,8 @@ class Decoder(BaseModel):
         """`forward` after the token embedding: the layers, the final norm and the LM head
         (unless ``_skip_lm_head``). For callers that build the input embeddings
         themselves, e.g. the RL generator merging image embeddings into a prompt."""
+        if self.residual_dtype is not None and h.dtype != self.residual_dtype:
+            h = h.to(self.residual_dtype)
         with spmd.no_typecheck():
             aux_loss_denominator = (
                 None if aux_loss_denominators is None else aux_loss_denominators[0]

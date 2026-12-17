@@ -513,7 +513,7 @@ class InnerGDN(InnerAttention):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Fuse the decay ``g_TH`` and the update gate ``beta_TH``."""
         g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
-        beta_TH = torch.sigmoid(b_TH)
+        beta_TH = torch.sigmoid(b_TH.float())
         return g_TH, beta_TH
 
     def short_convolution(
@@ -526,34 +526,41 @@ class InnerGDN(InnerAttention):
         routing: ContextParallelRouting | None,
     ) -> torch.Tensor:
         del routing
+        input_dtype = x_TC.dtype
+        conv_input_TC = (
+            x_TC if input_dtype == weight_C1W.dtype else x_TC.to(weight_C1W.dtype)
+        )
         if initial_state is not None:
             output_1TC = causal_conv1d(
-                x_TC.unsqueeze(0),
+                conv_input_TC.unsqueeze(0),
                 weight_C1W[:, 0],
                 activation="silu",
                 cu_seqlens=cu_seqlens,
                 initial_state=initial_state,
             )
             assert isinstance(output_1TC, torch.Tensor)
-            return output_1TC.squeeze(0)
-        if cu_seqlens is not None:
-            return _causal_conv1d_varlen(x_TC, weight_C1W, cu_seqlens)
-
-        x_1CT = F.pad(
-            x_TC.transpose(0, 1).unsqueeze(0),
-            [weight_C1W.shape[-1] - 1, 0],
-        )
-        return (
-            F.silu(
-                F.conv1d(
-                    x_1CT,
-                    weight_C1W,
-                    None,
-                    groups=weight_C1W.shape[0],
-                )
+            output_TC = output_1TC.squeeze(0)
+        elif cu_seqlens is not None:
+            output_TC = _causal_conv1d_varlen(conv_input_TC, weight_C1W, cu_seqlens)
+        else:
+            x_1CT = F.pad(
+                conv_input_TC.transpose(0, 1).unsqueeze(0),
+                [weight_C1W.shape[-1] - 1, 0],
             )
-            .squeeze(0)
-            .transpose(0, 1)
+            output_TC = (
+                F.silu(
+                    F.conv1d(
+                        x_1CT,
+                        weight_C1W,
+                        None,
+                        groups=weight_C1W.shape[0],
+                    )
+                )
+                .squeeze(0)
+                .transpose(0, 1)
+            )
+        return (
+            output_TC if output_TC.dtype == input_dtype else output_TC.to(input_dtype)
         )
 
     def gdn_core(

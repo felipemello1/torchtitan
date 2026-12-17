@@ -76,22 +76,25 @@ class OffsetRMSNorm(Module):
     class Config(Module.Config):
         dim: int
         eps: float = 1e-6
+        out_dtype: torch.dtype | None = None
+        """Optional output dtype. ``None`` returns the input dtype."""
 
     def __init__(self, config: Config):
         super().__init__()
         self.eps = config.eps
         self.weight = nn.Parameter(torch.empty(config.dim))
+        self._out_dtype = config.out_dtype
 
     @local_compile(
         "offset_rmsnorm", is_batch_invariant=False, is_bitwise=False, recompile_limit=16
     )
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         # Upcast to float32 for numerical stability in pow/rsqrt
-        input_dtype = input.dtype
+        out_dtype = input.dtype if self._out_dtype is None else self._out_dtype
         input = input.float()
         variance = input.pow(2).mean(-1, keepdim=True)
         input = input * torch.rsqrt(variance + self.eps)
-        return ((1.0 + self.weight.float()) * input).to(input_dtype)
+        return ((1.0 + self.weight.float()) * input).to(out_dtype)
 
 
 class Qwen35Attention(Attention):
