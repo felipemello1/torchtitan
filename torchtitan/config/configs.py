@@ -128,8 +128,9 @@ class PrecisionConfig:
 
     loss_scale: float = 1.0
     """Constant multiplier applied to the loss before backward and divided out of
-    parameter gradients before clipping and optimizer.step(). Set a power of two
-    (e.g. 256.0-1024.0) with param_dtype='float16' to avoid fp16 gradient underflow."""
+    parameter gradients before clipping and optimizer.step(). With param_dtype='float16',
+    set about the number of loss tokens in a step as a power of two (e.g. 8192 for 8k
+    tokens, 65536 for 78k tokens) so small gradients do not underflow fp16."""
 
     def __post_init__(self) -> None:
         if self.dtype == "bfloat16" and self.param_dtype != "bfloat16":

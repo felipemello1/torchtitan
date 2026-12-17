@@ -11,6 +11,8 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
+import torch
+
 from torchtitan.models.common.attention import Attention, LinearAttention
 
 if TYPE_CHECKING:
@@ -186,19 +188,21 @@ def validate_model_training_config(
 
     if isinstance(model, Decoder.Config):
         if precision is not None:
-            import torch
-
-            if (
-                any(
-                    getattr(norm, "out_dtype", None) == torch.float16
-                    for layer in model.layers
-                    for norm in (layer.attention_norm, layer.ffn_norm)
-                )
-                and precision.param_dtype != "float16"
-            ):
+            has_fp16_layer_norms = any(
+                getattr(norm, "out_dtype", None) == torch.float16
+                for layer in model.layers
+                for norm in (layer.attention_norm, layer.ffn_norm)
+            )
+            if has_fp16_layer_norms and precision.param_dtype != "float16":
                 raise ValueError(
                     "Layer norms cast to torch.float16 (FP16ComputeFP32ResidualTransform), "
                     f"which requires precision.param_dtype='float16'; got {precision.param_dtype!r}."
+                )
+            if has_fp16_layer_norms and precision.loss_scale == 1.0:
+                raise ValueError(
+                    "FP16ComputeFP32ResidualTransform with precision.param_dtype='float16' "
+                    "requires precision.loss_scale > 1.0 (e.g. about the number of loss "
+                    "tokens per step as a power of two) to prevent fp16 gradient underflow."
                 )
 
         if model.enable_weight_tying and parallelism.pipeline_parallel_degree > 1:

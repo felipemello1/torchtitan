@@ -6,10 +6,13 @@
 
 import warnings
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
 
+from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import (
@@ -20,11 +23,13 @@ from torchtitan.config.transform import (
     transform_model_config_,
 )
 from torchtitan.config.validation import validate_model_training_config
+from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.qwen3_5 import build_model_config
 from torchtitan.models.qwen3_5.model import OffsetRMSNorm
+from torchtitan.training_engine import TrainingEngine
 
 
 def test_precision_config_rejects_invalid_fp16_and_loss_scale():
@@ -166,6 +171,16 @@ def test_validation_rejects_bf16_param_dtype_with_fp16_residual_transform():
             max_num_documents=1,
             precision=PrecisionConfig(param_dtype="bfloat16"),
         )
+    with pytest.raises(ValueError, match="precision.loss_scale > 1.0"):
+        validate_model_training_config(
+            cfg,
+            parallelism=ParallelismConfig(),
+            training=TrainingConfig(),
+            debug=DebugConfig(),
+            activation_remat=None,
+            max_num_documents=1,
+            precision=PrecisionConfig(param_dtype="float16", loss_scale=1.0),
+        )
     validate_model_training_config(
         cfg,
         parallelism=ParallelismConfig(),
@@ -173,5 +188,52 @@ def test_validation_rejects_bf16_param_dtype_with_fp16_residual_transform():
         debug=DebugConfig(),
         activation_remat=None,
         max_num_documents=1,
-        precision=PrecisionConfig(param_dtype="float16", loss_scale=256.0),
+        precision=PrecisionConfig(param_dtype="float16", loss_scale=8192.0),
     )
+
+
+def test_chunked_loss_wrapper_and_engine_loss_scale_cpu():
+    torch.manual_seed(0)
+    lm_head = torch.nn.Linear(8, 16, bias=False)
+    hidden_plain = torch.randn(4, 8, requires_grad=True)
+    hidden_scaled = hidden_plain.detach().clone().requires_grad_(True)
+    labels = torch.randint(0, 16, (4,))
+
+    wrapper = ChunkedLossWrapper.Config(
+        num_chunks=2, loss_fn=CrossEntropyLoss.Config()
+    ).build()
+    wrapper.set_lm_head(lm_head)
+
+    loss_plain, _ = wrapper(hidden_plain, labels)
+    loss_plain.backward()
+    head_grad_plain = lm_head.weight.grad.clone()
+    hidden_grad_plain = hidden_plain.grad.clone()
+
+    lm_head.zero_grad(set_to_none=True)
+    wrapper.loss_scale = 8.0
+    loss_scaled, _ = wrapper(hidden_scaled, labels)
+    loss_scaled.backward()
+
+    # Returned loss is unscaled; gradients are scaled by exactly 8x (power of two).
+    assert torch.equal(loss_scaled.detach(), loss_plain.detach())
+    assert torch.equal(lm_head.weight.grad, 8.0 * head_grad_plain)
+    assert torch.equal(hidden_scaled.grad, 8.0 * hidden_grad_plain)
+
+    # TrainingEngine._unscale_gradients divides parameter grads back to exact unscaled values.
+    fake_engine = SimpleNamespace(
+        precision=PrecisionConfig(loss_scale=8.0),
+        model_parts=[lm_head],
+    )
+    TrainingEngine._unscale_gradients(fake_engine)
+    assert torch.equal(lm_head.weight.grad, head_grad_plain)
+
+    # Eval under torch.no_grad() returns unscaled loss.
+    with torch.no_grad():
+        eval_loss, _ = wrapper(hidden_plain.detach(), labels)
+    assert torch.equal(eval_loss, loss_plain.detach())
+
+    # GraphTrainingEngine fails loudly on precision.loss_scale != 1.0.
+    with pytest.raises(ValueError, match="GraphTrainingEngine"):
+        GraphTrainingEngine._initialize_forward_backward(
+            SimpleNamespace(precision=PrecisionConfig(loss_scale=8.0))
+        )

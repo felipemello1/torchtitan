@@ -464,7 +464,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
 
                 def _scaled_pp_loss(pred, labels, **kwargs):
                     loss, metrics = self.loss_fn(pred, labels, **kwargs)
-                    return loss * loss_scale, metrics
+                    if torch.is_grad_enabled():
+                        loss = loss * loss_scale
+                    return loss, metrics
 
                 pp_loss_fn = _scaled_pp_loss
             (
@@ -990,21 +992,36 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             return total_loss, loss_metrics
         return self._pp_loss_sentinel_on_non_last_stage, loss_metrics
 
+    def _unscale_gradients(self) -> None:
+        """Divide accumulated parameter gradients by ``precision.loss_scale``."""
+        if self.precision.loss_scale == 1.0:
+            return
+        # TODO: derive static scale from the step's token count (removes the knob)
+        # or add dynamic GradScaler (overflow detection + step skip).
+        inv_scale = 1.0 / self.precision.loss_scale
+        plain_by_key: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+        with torch.no_grad():
+            for model_part in self.model_parts:
+                for param in model_part.parameters():
+                    grad = param.grad
+                    if grad is None:
+                        continue
+                    if type(grad) is torch.Tensor:
+                        plain_by_key.setdefault((grad.device, grad.dtype), []).append(
+                            grad
+                        )
+                    else:
+                        grad.mul_(inv_scale)
+            for grads in plain_by_key.values():
+                torch._foreach_mul_(grads, inv_scale)
+
     @sl.log_trace_span("optim_step")
     def optim_step(self) -> torch.Tensor:
         """Run one optimization update and advance its eager state."""
         current_step = self.num_completed_steps + 1
         if hasattr(self, "checkpointer"):
             self.checkpointer.maybe_wait_for_staging()
-        if self.precision.loss_scale != 1.0:
-            # TODO: add dynamic GradScaler (overflow detection + step skip) if
-            # fp16 training encounters gradient spikes beyond static scaling.
-            inv_scale = 1.0 / self.precision.loss_scale
-            with torch.no_grad():
-                for model_part in self.model_parts:
-                    for param in model_part.parameters():
-                        if param.grad is not None:
-                            param.grad.mul_(inv_scale)
+        self._unscale_gradients()
         grad_norm = self.optim.step(
             self.loss,
             current_step=current_step,

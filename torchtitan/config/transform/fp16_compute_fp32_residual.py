@@ -50,13 +50,12 @@ class FP16ComputeFP32ResidualTransform(ModelConfigTransform):
         x = x + delta                                           fp32
 
     The final ``norm`` stays fp32 and a plain ``lm_head`` returns fp32 logits. Norm weights
-    keep their fp32 dtype. Pair with ``precision.loss_scale`` (e.g. 256.0-1024.0) in training
+    keep their fp32 dtype. Pair with ``precision.loss_scale`` set to about the number of
+    loss tokens in a step as a power of two (e.g. 8192 for 8k tokens, 65536 for 78k tokens)
     so small gradients do not underflow fp16.
     """
 
     def transform(self, model):
-        # TODO: wire out_dtype=torch.float32 into attention and GDN kernels once
-        # upstream varlen_attn and warpdrive GDN support fp32 output without extra overhead.
         found_decoder = False
         for _, decoder_config, _, _ in model.traverse(Decoder.Config):
             found_decoder = True
@@ -101,18 +100,6 @@ class FP16ComputeFP32ResidualTransform(ModelConfigTransform):
                             f"to support out_dtype, got {type(norm_config).__qualname__}"
                         )
                     norm_config.out_dtype = torch.float16
-                    if (
-                        not isinstance(norm_config, RMSNorm.Config)
-                        or norm_config.elementwise_affine
-                    ):
-                        _preserve_param(norm_config, "weight")
-
-            root_norm = decoder_config.norm
-            if (
-                not isinstance(root_norm, RMSNorm.Config)
-                or root_norm.elementwise_affine
-            ):
-                _preserve_param(root_norm, "weight")
 
             for _, mod_config, _, _ in decoder_config.traverse(
                 Module.Config, recurse=True
