@@ -100,40 +100,50 @@ def enable_invariant_kernel() -> None:
 
 
 def bf16_mm_invariant_kernel(
-    input_MK: torch.Tensor, weight_KN: torch.Tensor
+    input_MK: torch.Tensor,
+    weight_KN: torch.Tensor,
+    *,
+    output_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """Compute batch-invariant BF16 ``input_MK @ weight_KN`` on SM100/SM103."""
+    """Compute batch-invariant BF16 ``input_MK @ weight_KN`` on SM100/SM103.
+
+    Uses the 5-spec Lean/QuACK schedule for ``output_dtype=torch.bfloat16`` and
+    ``_fixed_matmul`` for ``torch.float32`` (LM head 248,320 x 2,560 on GB300:
+    7-8x faster than ``batch_invariant_ops``'s fp32 matmul at ``M <= 64``,
+    1.5-1.7x slower at ``M >= 512``).
+    """
     num_rows = int(input_MK.shape[0])
     in_features = int(input_MK.shape[1])
     out_features = int(weight_KN.shape[1])
     if num_rows == 0 or out_features == 0:
         return torch.empty(
-            (num_rows, out_features), dtype=torch.bfloat16, device=input_MK.device
+            (num_rows, out_features), dtype=output_dtype, device=input_MK.device
         )
     if in_features == 0:
         return torch.zeros(
-            (num_rows, out_features), dtype=torch.bfloat16, device=input_MK.device
+            (num_rows, out_features), dtype=output_dtype, device=input_MK.device
         )
 
     input_MK = _ensure_contiguous_aligned(input_MK)
-    # F.linear passes weight_KN = weight.T, so weight_KN.t() is already contiguous [N, K].
+    # F.linear / HiMidLoLinear pass weight_KN = weight.T, so weight_KN.t() is contiguous [N, K].
     weight_NK = _ensure_contiguous_aligned(weight_KN.t())
 
-    spec = _select_bf16_linear_spec(num_rows, out_features, in_features)
-    if spec is not None:
-        out = torch.empty(
-            (num_rows, out_features), dtype=torch.bfloat16, device=input_MK.device
-        )
-        _run_sm100_spec_into(
-            input_MK,
-            weight_NK,
-            out,
-            spec=spec,
-            load_deep_gemm_fn=_no_deep_gemm,
-        )
-        return out
+    if output_dtype == torch.bfloat16:
+        spec = _select_bf16_linear_spec(num_rows, out_features, in_features)
+        if spec is not None:
+            out = torch.empty(
+                (num_rows, out_features), dtype=torch.bfloat16, device=input_MK.device
+            )
+            _run_sm100_spec_into(
+                input_MK,
+                weight_NK,
+                out,
+                spec=spec,
+                load_deep_gemm_fn=_no_deep_gemm,
+            )
+            return out
 
-    return _fixed_matmul(input_MK, weight_NK, output_dtype=torch.bfloat16)
+    return _fixed_matmul(input_MK, weight_NK, output_dtype=output_dtype)
 
 
 def bf16_addmm_invariant_kernel(

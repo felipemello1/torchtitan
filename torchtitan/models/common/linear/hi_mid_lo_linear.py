@@ -14,6 +14,10 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
+from torchtitan.distributed.invariant_kernel import (
+    bf16_mm_invariant_kernel,
+    is_invariant_kernel_enabled,
+)
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.linear.inplace_wgrad_accum import (
@@ -35,7 +39,9 @@ class HiMidLoLinear(Linear):
     Falls back to slower fp32 matmuls when:
     (a) the input is not on CUDA,
     (b) the input or the weight is not bf16, or
-    (c) batch-invariant mode is on.
+    (c) batch-invariant mode is on with ``batch_invariant_ops`` (``invariant_kernel``
+        uses its batch-invariant bf16->fp32 forward and keeps the fast bf16-piece
+        backward).
 
     Accuracy and timings: https://github.com/pytorch/torchtitan/pull/4923
     """
@@ -98,14 +104,19 @@ class _HiMidLoLinearFunction(torch.autograd.Function):
         """
         weight_OD = weight.flatten(0, -2)
         ctx.weight_shape = weight.shape
-        ctx.use_bf16_gemm = (
+        is_cuda_bf16 = (
             # aten::mm.dtype (bf16 inputs, fp32 output) is only implemented for CUDA/ROCm.
             input_TD.is_cuda
             and input_TD.dtype == weight_OD.dtype == torch.bfloat16
-            # TODO: batch-invariant mode can't use this op (cuBLAS's out_dtype GEMM isn't
-            # batch-invariant), so it takes the slow fallback. A bf16-input, fp32-output matmul
-            # in batch_invariant_ops would let it take the optimized path.
-            and not is_in_batch_invariant_mode()
+        )
+        use_invariant_kernel = is_cuda_bf16 and is_invariant_kernel_enabled()
+        # Under invariant_kernel, forward is 0-ULP batch-invariant via _fixed_matmul
+        # (bf16 -> fp32) and backward keeps the fast bf16-piece cuBLAS path (forward-only
+        # batch-invariant).
+        # TODO: A bf16-input, fp32-output matmul in batch_invariant_ops would let that
+        # backend take the fast path too instead of falling back to fp32 matmuls.
+        ctx.use_bf16_gemm = is_cuda_bf16 and (
+            use_invariant_kernel or not is_in_batch_invariant_mode()
         )
         ctx.num_pieces = num_pieces
         ctx.save_for_backward(input_TD, weight_OD)
@@ -113,6 +124,10 @@ class _HiMidLoLinearFunction(torch.autograd.Function):
         # clear its .grad, and saved-tensor hooks may unpack a different one. A leaf parameter
         # does not reference its graph, so this forms no cycle.
         ctx.weight_param = weight if inplace_wgrad_accum else None
+        if use_invariant_kernel:
+            return bf16_mm_invariant_kernel(
+                input_TD, weight_OD.T, output_dtype=torch.float32
+            )
         if ctx.use_bf16_gemm:
             return torch.mm(input_TD, weight_OD.T, out_dtype=torch.float32)
         # Slow fallback: upcast the input and weight to fp32.

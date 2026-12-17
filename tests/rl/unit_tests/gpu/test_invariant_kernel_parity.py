@@ -211,6 +211,110 @@ class TestInvariantKernelLinear(unittest.TestCase):
     _HAS_BLACKWELL,
     "Requires Blackwell (SM100/SM103) CUDA GPU",
 )
+class TestInvariantKernelHiMidLoLinear(unittest.TestCase):
+    """Verify HiMidLoLinear uses 0-ULP bf16->fp32 forward and fast bf16-piece backward."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._prev_deterministic = torch.are_deterministic_algorithms_enabled()
+        set_batch_invariance(True, backend="invariant_kernel")
+        torch.use_deterministic_algorithms(True)
+        assert is_invariant_kernel_enabled()
+
+    @classmethod
+    def tearDownClass(cls):
+        torch.use_deterministic_algorithms(cls._prev_deterministic)
+
+    def test_himidlo_0ulp_forward_and_fast_backward_wide_and_narrow(self):
+        """LM-head (wide, including in-place wgrad accum) and router (narrow) paths match 0-ULP."""
+        import torchtitan.models.common.linear.hi_mid_lo_linear as hml_mod
+        from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
+
+        with (
+            mock.patch.object(
+                hml_mod,
+                "bf16_mm_invariant_kernel",
+                wraps=ik_mod.bf16_mm_invariant_kernel,
+            ) as fwd_spy,
+            mock.patch.object(
+                hml_mod,
+                "_fp32_backward",
+                side_effect=AssertionError(
+                    "_fp32_backward must not run under invariant_kernel"
+                ),
+            ),
+        ):
+            # Wide (LM head: O > T) and narrow (router: T > O).
+            for in_features, out_features, num_tokens in (
+                (256, 4096, 128),
+                (256, 64, 128),
+            ):
+                torch.manual_seed(0)
+                layer = (
+                    HiMidLoLinear.Config(
+                        in_features=in_features,
+                        out_features=out_features,
+                        inplace_wgrad_accum=True,
+                    )
+                    .build()
+                    .to(device="cuda", dtype=torch.bfloat16)
+                )
+                with torch.no_grad():
+                    layer.weight.normal_(0.0, 0.02)
+                x_full = torch.randn(
+                    num_tokens, in_features, device="cuda", dtype=torch.bfloat16
+                )
+                with torch.no_grad():
+                    ref_1 = layer(x_full[:1])
+                    out_n = layer(x_full)
+                    self.assertEqual(ref_1.dtype, torch.float32)
+                    self.assertTrue(
+                        torch.equal(ref_1, out_n[:1]),
+                        f"HiMidLoLinear 0-ULP mismatch for ({in_features} -> {out_features})",
+                    )
+                    empty = ik_mod.bf16_mm_invariant_kernel(
+                        x_full[:0], layer.weight.T, output_dtype=torch.float32
+                    )
+                    self.assertEqual(tuple(empty.shape), (0, out_features))
+                    self.assertEqual(empty.dtype, torch.float32)
+
+                # Two backward chunks exercise both initial grad_weight and in-place addmm accum.
+                x_a = x_full[: num_tokens // 2].clone().requires_grad_(True)
+                x_b = x_full[num_tokens // 2 :].clone().requires_grad_(True)
+                out_a = layer(x_a)
+                out_a.square().mean().backward()
+                out_b = layer(x_b)
+                out_b.square().mean().backward()
+                self.assertIsNotNone(x_a.grad)
+                self.assertIsNotNone(x_b.grad)
+                self.assertIsNotNone(layer.weight.grad)
+                self.assertTrue(torch.isfinite(x_a.grad).all())
+                self.assertTrue(torch.isfinite(layer.weight.grad).all())
+
+                # Verify both dx and accumulated dw against fp64 CPU reference across both chunks.
+                ref_w = layer.weight.detach().cpu().double().requires_grad_(True)
+                ref_xa = x_a.detach().cpu().double().requires_grad_(True)
+                ref_xb = x_b.detach().cpu().double().requires_grad_(True)
+                (
+                    (ref_xa @ ref_w.T).square().mean()
+                    + (ref_xb @ ref_w.T).square().mean()
+                ).backward()
+                rel_dx = (
+                    x_b.grad.cpu().double() - ref_xb.grad
+                ).norm() / ref_xb.grad.norm()
+                rel_dw = (
+                    layer.weight.grad.cpu().double() - ref_w.grad
+                ).norm() / ref_w.grad.norm()
+                self.assertLess(rel_dx.item(), 5e-3)
+                self.assertLess(rel_dw.item(), 5e-3)
+
+            self.assertGreater(fwd_spy.call_count, 0)
+
+
+@unittest.skipUnless(
+    _HAS_BLACKWELL,
+    "Requires Blackwell (SM100/SM103) CUDA GPU",
+)
 class TestInvariantKernelLogprobs(unittest.TestCase):
     """Verify 0-ULP selected_logprobs parity between trainer and generator calls."""
 
@@ -888,6 +992,52 @@ class TestBitwiseParityQwen3535BA3BInvariantKernel(
     BATCH_SIZE = 2
     PROMPT_LENGTH = 64
     MAX_GEN_TOKENS = 12
+
+
+def _qwen3_5_debug_compiled_regions_1gpu_ik_config():
+    from torchtitan.models.qwen3_5 import build_model_config as build_qwen3_5
+
+    debug_base = rl_grpo_qwen3_5_debug_varlen_batch_invariant(seq_len=1024)
+    config = _qwen3_5_1gpu_ik_config("debugmodel", debug_base.hf_assets_path)
+    default_regions = build_qwen3_5(
+        "debugmodel",
+        parallelism=config.trainer.parallelism,
+        seq_len=1024,
+        attn_backend="varlen",
+    ).local_compile.regions
+    batch_invariant_regions = {
+        "fused_binary_activation",
+        "rope",
+        "fp32_to_bf16_split",
+        "gdn_split_in_proj",
+        "partial_rope",
+        "shared_expert_gate",
+        "attn_output_gate",
+        "gdn_gate",
+    }
+    kept = [r for r in default_regions if r in batch_invariant_regions]
+    assert kept, "Expected at least one batch-invariant local_compile region"
+    config.trainer.model.local_compile.regions = list(kept)
+    config.generator.model.local_compile.regions = list(kept)
+    return config
+
+
+@unittest.skipUnless(
+    _HAS_BLACKWELL,
+    "Requires Blackwell (SM100/SM103) CUDA GPU",
+)
+class TestBitwiseParityQwen35DebugCompiledRegionsInvariantKernel(
+    bitwise_parity.BitwiseParityTestBase
+):
+    """1-GPU Qwen3.5 debug parity with batch-invariant local_compile regions enabled (CI-safe)."""
+
+    __test__ = True
+    config_fn = staticmethod(_qwen3_5_debug_compiled_regions_1gpu_ik_config)
+    attn_backend = "varlen"
+    sync_weights_from_trainer = True
+    BATCH_SIZE = 3
+    PROMPT_LENGTH = 64
+    MAX_GEN_TOKENS = 16
 
 
 if __name__ == "__main__":

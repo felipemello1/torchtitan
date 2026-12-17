@@ -177,9 +177,14 @@ unaffected.
   Qwen3.5-0.8B/2B's GDN `in_proj`, `N = 8224`) fall back to `_fixed_matmul`,
   which is faster than `batch_invariant_ops` at decode (`M <= 64`) and 2-4x
   slower at training sizes (`M >= 1024`).
-- Default RL recipes use `fp32_lm_head=True` (`HiMidLoLinear`), whose FP32
-  matmul stays on `batch_invariant_ops`; passing `fp32_lm_head=False` routes the
-  LM head through the BF16 Lean/QuACK kernels too.
+- Default RL recipes use `fp32_lm_head=True` (`HiMidLoLinear`). Under
+  `invariant_kernel`, its forward runs `invariant_kernel`'s fixed-order
+  BF16->FP32 matmul (0-ULP batch-invariant without copying the weight to FP32:
+  7-8x faster on decode `M <= 64`, ~1.5-1.7x slower on large-M forward
+  `M >= 512`) and its backward keeps `HiMidLoLinear`'s fast BF16-piece cuBLAS
+  path (forward-only batch-invariant, outweighing the large-M forward cost during training
+  and matching the rest of `invariant_kernel`); under `batch_invariant_ops`,
+  both forward and backward remain on FP32 batch-invariant matmuls.
 
 ## Usage
 
