@@ -303,7 +303,10 @@ class Generator(Configurable):
         dp_rank = self._rank // tp_degree
         tp_rank = self._rank % tp_degree
 
-        set_batch_invariance(config.debug.batch_invariant)
+        set_batch_invariance(
+            config.debug.batch_invariant,
+            backend=config.debug.batch_invariant_backend,
+        )
         self._set_determinism(config.debug)
 
         max_num_seqs = config.resolve_max_num_seqs(avg_num_seqs_per_dp_rank)

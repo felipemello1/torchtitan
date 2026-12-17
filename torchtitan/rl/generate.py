@@ -80,7 +80,10 @@ def generate() -> None:
         model_path = os.path.abspath(model_path)
     is_rank0 = os.environ.get("RANK", "0") == "0"
 
-    set_batch_invariance(gen_config.debug.batch_invariant)
+    set_batch_invariance(
+        gen_config.debug.batch_invariant,
+        backend=gen_config.debug.batch_invariant_backend,
+    )
     engine = gen_config.engine.build(
         model=gen_config.model,
         parallelism=gen_config.parallelism,

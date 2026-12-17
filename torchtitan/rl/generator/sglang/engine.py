@@ -326,6 +326,14 @@ class SGLangEngine(GenerationEngine):
             # kernels, process-wide. Batch invariance is DebugConfig.batch_invariant's,
             # with the trainer's kernels; skip SGLang's.
             ModelRunner.maybe_enable_batch_invariant_mode = lambda self: None
+        if debug.batch_invariant_backend == "invariant_kernel":
+            # TODO: Wire invariant_kernel support in SGLangEngine after validating
+            # its paged attention and GDN adapters against the vLLM path.
+            raise ValueError(
+                "SGLangEngine does not support "
+                "debug.batch_invariant_backend='invariant_kernel' yet; "
+                "use VLLMEngine or batch_invariant_backend='batch_invariant_ops'."
+            )
         if debug.batch_invariant:
             force_trainer_logprobs_for_batch_invariance()
         register_to_sglang(

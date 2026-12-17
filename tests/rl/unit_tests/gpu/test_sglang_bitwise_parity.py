@@ -154,7 +154,10 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
             config.hf_assets_path = hf_path
         activate_cuda_flash_attention_impl()
         # Enable batch-invariant mode BEFORE init_distributed
-        set_batch_invariance(config.trainer.debug.batch_invariant)
+        set_batch_invariance(
+            config.trainer.debug.batch_invariant,
+            backend=config.trainer.debug.batch_invariant_backend,
+        )
         if not dist.is_initialized():
             base_folder = tempfile.mkdtemp(prefix="rl_sglang_bitwise_")
             cls.addClassCleanup(shutil.rmtree, base_folder, ignore_errors=True)

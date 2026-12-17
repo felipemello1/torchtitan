@@ -8,7 +8,8 @@
 
 from __future__ import annotations
 
-from typing import cast, Literal
+from collections.abc import Callable
+from typing import Any, cast, Literal
 
 from renderers import Qwen3RendererConfig
 
@@ -24,7 +25,8 @@ from torchtitan.components.optim import (
     OptimizersContainer,
 )
 from torchtitan.components.renderer import from_renderers
-from torchtitan.config import PrecisionConfig, TrainingConfig
+from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
+from torchtitan.config.configs import BatchInvariantBackend
 from torchtitan.config.parallelism import ParallelismConfig
 
 from torchtitan.config.transform import apply_transforms, ContextParallelTransform
@@ -218,6 +220,153 @@ def rl_dapo_qwen3_4b_math_8k() -> Controller.Config:
         max_response_tokens=8192,
         max_total_tokens=10240,
         dump_folder="outputs/rl/qwen3_4b_dapo_math_8k",
+    )
+
+
+def _dapo_math_4gpu_batch_invariant_config(
+    *,
+    model_builder: Callable[..., Any],
+    flavor: str,
+    hf_assets_path: str,
+    dump_folder: str,
+    renderer: Any,
+    backend: BatchInvariantBackend = "batch_invariant_ops",
+    extra_engine_args: dict[str, Any] | None = None,
+) -> Controller.Config:
+    """Build a 4-GPU on-policy batch-invariant DAPO-Math config (1 TP=1 trainer + 3 TP=1 generators)."""
+    max_response_tokens = 1024
+    max_total_tokens = 2048
+    microbatch_tokens = 4096
+    debug = DebugConfig(
+        seed=42,
+        batch_invariant=True,
+        deterministic=True,
+        batch_invariant_backend=backend,
+    )
+    trainer_parallelism = ParallelismConfig(
+        data_parallel_replicate_degree=1,
+        data_parallel_shard_degree=1,
+        tensor_parallel_degree=1,
+        enable_sequence_parallel=False,
+    )
+    generator_parallelism = InferenceParallelismConfig(
+        data_parallel_degree=1,
+        tensor_parallel_degree=1,
+    )
+    trainer_model, generator_model = build_rl_model_configs(
+        model_builder,
+        flavor,
+        seq_len=microbatch_tokens,
+        attn_backend="varlen",
+        trainer_parallelism=trainer_parallelism,
+        generator_parallelism=generator_parallelism,
+    )
+    for model_config in (trainer_model, generator_model):
+        model_config.local_compile.regions = []
+
+    return Controller.Config(
+        hf_assets_path=hf_assets_path,
+        dump_folder=dump_folder,
+        async_loop=AsyncLoopConfig(
+            num_training_steps=10,
+            num_prompts_per_train_step=4,
+            num_samples_per_prompt=8,
+            target_offpolicy_steps=0,
+            validation=ValidationConfig(steps=0),
+            training_batch_builder=TrainingBatchBuilder.Config(
+                training_sample_builder=TrainingSampleBuilder.Config(
+                    drop_zero_std_reward_groups=False,
+                )
+            ),
+        ),
+        rollouter=_dapo_math_rollouter_config(
+            validation_dataset=AIME2025Dataset.Config(),
+            token_env=TokenEnv.Config(
+                max_rollout_tokens=max_total_tokens,
+                max_num_turns=1,
+            ),
+        ),
+        renderer=renderer,
+        num_generators=3,
+        metrics=MetricsProcessor.Config(loggers=[WandBLogger.Config()]),
+        trainer=Trainer.Config(
+            model=trainer_model,
+            debug=debug,
+            optim=Optim.Config(
+                optimizer=OptimizersContainer.Config(
+                    optimizers=[
+                        AdamW.Config(
+                            pattern=r".*",
+                            lr=1e-6,
+                            betas=(0.9, 0.98),
+                            weight_decay=0.1,
+                        )
+                    ]
+                ),
+                lr_scheduler=LRSchedulersContainer.Config(
+                    warmup_steps=0,
+                    min_lr_factor=1.0,
+                ),
+            ),
+            training=TrainingConfig(
+                disable_accelerator_graphs=True,
+                preprocess_microbatch_groups_lazily=True,
+                num_tokens_per_microbatch_per_dp_rank=microbatch_tokens,
+            ),
+            parallelism=trainer_parallelism,
+            checkpointer=CheckpointManager.Config(
+                initial_load_in_hf=True,
+                load_only=True,
+            ),
+            loss=ChunkedLossWrapper.Config(
+                num_chunks=4,
+                loss_fn=DAPOLoss.Config(
+                    ratio_clip_low=0.2,
+                    ratio_clip_high=0.28,
+                    global_vocab_size=decoder_vocab_size(trainer_model),
+                ),
+            ),
+        ),
+        generator=Generator.Config(
+            model=generator_model,
+            debug=debug,
+            parallelism=generator_parallelism,
+            engine=VLLMEngine.Config(
+                cuda_graph=VLLMCudaGraphConfig(mode="FULL"),
+                extra_engine_args=dict(extra_engine_args or {}),
+            ),
+            checkpointer=None,
+            reset_kv_cache_on_model_state_dict_load=True,
+            sampling=SamplingConfig(
+                temperature=1.0,
+                top_p=1.0,
+                max_tokens=max_response_tokens,
+            ),
+        ),
+    )
+
+
+def rl_dapo_qwen3_4b_math_1k_batch_invariant() -> Controller.Config:
+    """4-GPU on-policy batch-invariant DAPO-Math for Qwen3-4B (``batch_invariant_ops``)."""
+    return _dapo_math_4gpu_batch_invariant_config(
+        model_builder=build_model_config,
+        flavor="4B",
+        hf_assets_path="./assets/hf/Qwen3-4B-Base",
+        dump_folder="outputs/rl/qwen3_4b_dapo_math_1k_bi",
+        renderer=from_renderers(Qwen3RendererConfig(enable_thinking=True)),
+        backend="batch_invariant_ops",
+    )
+
+
+def rl_dapo_qwen3_4b_math_1k_batch_invariant_ik() -> Controller.Config:
+    """4-GPU on-policy batch-invariant DAPO-Math for Qwen3-4B (``invariant_kernel``, SM100/SM103)."""
+    return _dapo_math_4gpu_batch_invariant_config(
+        model_builder=build_model_config,
+        flavor="4B",
+        hf_assets_path="./assets/hf/Qwen3-4B-Base",
+        dump_folder="outputs/rl/qwen3_4b_dapo_math_1k_bi_ik",
+        renderer=from_renderers(Qwen3RendererConfig(enable_thinking=True)),
+        backend="invariant_kernel",
     )
 
 

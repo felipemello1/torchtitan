@@ -228,7 +228,7 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
     else:
         os.environ["VLLM_ATTENTION_BACKEND"] = "CUSTOM"
         if gen_config.debug.batch_invariant:
-            set_batch_invariance(True)
+            set_batch_invariance(True, backend=gen_config.debug.batch_invariant_backend)
         backend_enum = AttentionBackendEnum.CUSTOM
     if gen_config.debug.batch_invariant:
         from torchtitan.rl.generator.vllm.batch_invariance import (
@@ -659,7 +659,10 @@ class BitwiseParityTestBase(unittest.TestCase):
                 activate_flash_attention_impl(flash_attention_impl)
 
         # Enable batch-invariant mode BEFORE init_distributed
-        set_batch_invariance(config.trainer.debug.batch_invariant)
+        set_batch_invariance(
+            config.trainer.debug.batch_invariant,
+            backend=config.trainer.debug.batch_invariant_backend,
+        )
 
         if not dist.is_initialized():
             # Writable base_folder for comm_traces
