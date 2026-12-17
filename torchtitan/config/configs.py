@@ -126,10 +126,20 @@ class PrecisionConfig:
     This feature only takes effect when data_parallel_shard_degree > 1
     """
 
+    loss_scale: float = 1.0
+    """Constant multiplier applied to the loss before backward and divided out of
+    parameter gradients before clipping and optimizer.step(). Set a power of two
+    (e.g. 256.0-1024.0) with param_dtype='float16' to avoid fp16 gradient underflow."""
+
     def __post_init__(self) -> None:
-        if self.dtype == "bfloat16" and self.param_dtype == "float32":
+        if self.dtype == "bfloat16" and self.param_dtype != "bfloat16":
+            label = "fp32" if self.param_dtype == "float32" else self.param_dtype
             raise ValueError(
-                "fp32 compute needs fp32 parameters. Set precision.dtype='float32'."
+                f"{label} compute needs fp32 parameters. Set precision.dtype='float32'."
+            )
+        if not (self.loss_scale > 0.0) or self.loss_scale == float("inf"):
+            raise ValueError(
+                f"precision.loss_scale must be finite and positive, got {self.loss_scale}"
             )
 
 

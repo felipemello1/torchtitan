@@ -82,9 +82,14 @@ frozen weights. TODO: Cache their quantized operands across forwards.
 Synchronous tensor-parallel boundaries compose with quantization and LoRA.
 Their transforms replace the projection computation while preserving its
 column- or row-parallel role. Async tensor parallelism does not yet support
-converted projections; it conflicts with `LoRATransform`, `MXFP8LinearTransform`
-and `NVFP4LinearTransform`. Grouped quantization changes only routed experts,
-which async TP never converts.
+converted projections; it conflicts with `LoRATransform`, `MXFP8LinearTransform`,
+`NVFP4LinearTransform`, and `FP16ComputeFP32ResidualTransform`. Grouped
+quantization changes only routed experts, which async TP never converts.
+
+`FP16ComputeFP32ResidualTransform` conflicts with `LMHeadFP32OutputTransform`
+(it sets `lm_head.out_dtype = torch.float32` directly instead of using bf16-only
+`HiMidLoLinear`) and `LoRATransform`, and runs after `QuantizationTransform` so
+quantized residual projections are rejected rather than silently ignoring `out_dtype`.
 
 Use `transform_model_config_` when there is no trainer config. It rewrites the
 model config in place and returns the root. It does not copy or validate the

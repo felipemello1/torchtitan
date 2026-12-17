@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from torchtitan.models.common.attention import Attention, LinearAttention
 
 if TYPE_CHECKING:
-    from torchtitan.config import DebugConfig, TrainingConfig
+    from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.distributed.activation_remat import ActivationRematConfig
     from torchtitan.distributed.parallelism_context import MeshAxisName
@@ -166,6 +166,7 @@ def validate_model_training_config(
     debug: DebugConfig,
     activation_remat: ActivationRematConfig | None,
     max_num_documents: int | None,
+    precision: PrecisionConfig | None = None,
 ) -> None:
     """Validate compatibility between a model and its training configuration."""
     from torchtitan.distributed.accelerator_graph import accelerator_graphs_supported
@@ -184,6 +185,22 @@ def validate_model_training_config(
     _validate_declared_parallel_axes(model, parallelism)
 
     if isinstance(model, Decoder.Config):
+        if precision is not None:
+            import torch
+
+            if (
+                any(
+                    getattr(norm, "out_dtype", None) == torch.float16
+                    for layer in model.layers
+                    for norm in (layer.attention_norm, layer.ffn_norm)
+                )
+                and precision.param_dtype != "float16"
+            ):
+                raise ValueError(
+                    "Layer norms cast to torch.float16 (FP16ComputeFP32ResidualTransform), "
+                    f"which requires precision.param_dtype='float16'; got {precision.param_dtype!r}."
+                )
+
         if model.enable_weight_tying and parallelism.pipeline_parallel_degree > 1:
             raise NotImplementedError(
                 "Weight tying is not supported with Pipeline Parallel."

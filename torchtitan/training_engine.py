@@ -416,6 +416,8 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
     ) -> None:
         """Build the loss and model execution state."""
         self.loss_fn = self.config.loss.build()
+        if isinstance(self.loss_fn, ChunkedLossWrapper):
+            self.loss_fn.loss_scale = self.precision.loss_scale
         if create_seed_checkpoint:
             init_device = "cpu"
             buffer_device = None
@@ -454,6 +456,17 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         )
         config = self.config
         if self.parallelism_context.pp_enabled:
+            pp_loss_fn = self.loss_fn
+            if self.precision.loss_scale != 1.0 and not isinstance(
+                self.loss_fn, ChunkedLossWrapper
+            ):
+                loss_scale = self.precision.loss_scale
+
+                def _scaled_pp_loss(pred, labels, **kwargs):
+                    loss, metrics = self.loss_fn(pred, labels, **kwargs)
+                    return loss * loss_scale, metrics
+
+                pp_loss_fn = _scaled_pp_loss
             (
                 self.pp_schedule,
                 self.model_parts,
@@ -468,7 +481,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 dump_folder=self.output_dir,
                 device=self.device,
                 model_config=self.model_config,
-                loss_fn=self.loss_fn,
+                loss_fn=pp_loss_fn,
                 **self._parallelize_kwargs(),
             )
             del model
@@ -916,7 +929,15 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             )
             del pred
             with spmd.no_typecheck():
-                loss.backward()
+                scaled_loss = (
+                    loss
+                    if (
+                        self.precision.loss_scale == 1.0
+                        or isinstance(self.loss_fn, ChunkedLossWrapper)
+                    )
+                    else loss * self.precision.loss_scale
+                )
+                scaled_loss.backward()
         return loss
 
     def _pp_forward_backward_microbatch_group(
@@ -961,7 +982,12 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             assert losses is not None
             detached_losses = [loss.detach() for loss in losses]
             losses.clear()
-            return torch.sum(torch.stack(detached_losses)).to(self.device), loss_metrics
+            total_loss = torch.sum(torch.stack(detached_losses)).to(self.device)
+            if self.precision.loss_scale != 1.0 and not isinstance(
+                self.loss_fn, ChunkedLossWrapper
+            ):
+                total_loss = total_loss / self.precision.loss_scale
+            return total_loss, loss_metrics
         return self._pp_loss_sentinel_on_non_last_stage, loss_metrics
 
     @sl.log_trace_span("optim_step")
@@ -970,6 +996,15 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         current_step = self.num_completed_steps + 1
         if hasattr(self, "checkpointer"):
             self.checkpointer.maybe_wait_for_staging()
+        if self.precision.loss_scale != 1.0:
+            # TODO: add dynamic GradScaler (overflow detection + step skip) if
+            # fp16 training encounters gradient spikes beyond static scaling.
+            inv_scale = 1.0 / self.precision.loss_scale
+            with torch.no_grad():
+                for model_part in self.model_parts:
+                    for param in model_part.parameters():
+                        if param.grad is not None:
+                            param.grad.mul_(inv_scale)
         grad_norm = self.optim.step(
             self.loss,
             current_step=current_step,

@@ -99,9 +99,7 @@ class Decoder(BaseModel):
         # and ``Decoder.init_states``.
         enable_weight_tying: bool = False
         residual_dtype: torch.dtype | None = None
-        """Optional dtype for the residual stream across transformer blocks.
-        ``torch.float32`` promotes embeddings once at entry so residual adds and
-        norms accumulate in fp32; ``None`` keeps the embedding output dtype."""
+        """Optional dtype to cast embeddings to once at entry; ``None`` keeps embedding dtype."""
 
         def __post_init__(self) -> None:
             if self.enable_weight_tying:
@@ -303,8 +301,9 @@ class Decoder(BaseModel):
         self.norm = config.norm.build()
         self.lm_head = config.lm_head.build()
 
-        self.enable_weight_tying = config.enable_weight_tying
         self.residual_dtype = config.residual_dtype
+
+        self.enable_weight_tying = config.enable_weight_tying
         if self.enable_weight_tying:
             self.tok_embeddings.weight = self.lm_head.weight
 

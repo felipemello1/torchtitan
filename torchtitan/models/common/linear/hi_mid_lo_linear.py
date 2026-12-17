@@ -98,6 +98,9 @@ class _HiMidLoLinearFunction(torch.autograd.Function):
         """
         weight_OD = weight.flatten(0, -2)
         ctx.weight_shape = weight.shape
+        # TODO: add an fp16 path (fp16 pieces in _split_into_bf16_pieces) so
+        # HiMidLoLinear composes with FP16ComputeFP32ResidualTransform instead of
+        # falling back to fp32 matmuls.
         ctx.use_bf16_gemm = (
             # aten::mm.dtype (bf16 inputs, fp32 output) is only implemented for CUDA/ROCm.
             input_TD.is_cuda

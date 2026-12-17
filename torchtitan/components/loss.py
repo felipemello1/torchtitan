@@ -1031,6 +1031,7 @@ class ChunkedLossWrapper(Loss[LossInput]):
         self.num_chunks = config.num_chunks
         self.loss_fn: Callable[..., LossResult] = config.loss_fn.build()
         self.lm_head: nn.Module | None = None
+        self.loss_scale: float = 1.0
 
     def set_lm_head(self, lm_head: nn.Module) -> None:
         """Set the lm_head module. Must be called before the first __call__."""
@@ -1188,7 +1189,12 @@ class ChunkedLossWrapper(Loss[LossInput]):
 
                     if run_backward:
                         with spmd.no_typecheck():
-                            chunk_loss.backward()
+                            scaled_chunk_loss = (
+                                chunk_loss
+                                if self.loss_scale == 1.0
+                                else chunk_loss * self.loss_scale
+                            )
+                            scaled_chunk_loss.backward()
                             if decoder_requires_grad:
                                 for h_chunk, grad_accumulator in zip(
                                     h_chunks, grad_accumulators, strict=True

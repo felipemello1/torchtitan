@@ -12,7 +12,7 @@ from .base import convert_config_type, ModelConfigTransform
 from .batch_invariance import BatchInvariantFlexTransform
 from .context_parallel import ContextParallelTransform
 from .disable_moe_load_balancing import DisableMoELoadBalancingTransform
-from .fp16_residual_precision import FP16ResidualPrecisionTransform
+from .fp16_compute_fp32_residual import FP16ComputeFP32ResidualTransform
 from .lm_head_fp32 import LMHeadFP32OutputTransform
 from .lora import LoRATransform
 from .quantization import (
@@ -35,7 +35,7 @@ __all__ = [
     "TokenDispatcherTransform",
     "BatchInvariantFlexTransform",
     "DisableMoELoadBalancingTransform",
-    "FP16ResidualPrecisionTransform",
+    "FP16ComputeFP32ResidualTransform",
     "LMHeadFP32OutputTransform",
     "LoRATransform",
     "MXFP8GroupedLinearTransform",
