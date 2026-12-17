@@ -135,12 +135,13 @@ to the generator.
 
 On NVIDIA B200 (SM100) and GB300 (SM103), setting
 `DebugConfig(batch_invariant=True, deterministic=True, batch_invariant_backend="invariant_kernel")`
-replaces `batch_invariant_ops`'s BF16 `mm` / `addmm` forward and
-`compute_logprobs` with
+replaces `batch_invariant_ops`'s BF16 `mm` / `addmm` forward, `compute_logprobs`,
+and Attention Gym's sequential batch-invariant GDN scan with
 [`invariant-kernel`](https://github.com/bytedance/Invariant-kernel)'s fixed-order
-SM100 Lean/QuACK/Triton kernels and `selected_logprobs` (for vocabularies with
-`V % 4 == 0`, avoiding full `[T, V]` log-softmax materialization) while running
-BF16 backward matmuls on native cuBLAS (the bitwise guarantee is forward-only).
+SM100 Lean/QuACK/Triton kernels, `selected_logprobs` (for vocabularies with
+`V % 4 == 0`), and Causal-WY (`C=64`) GDN (for `head_dim=128, conv_kernel_size=4,
+conv_channels % 256 == 0`), while running BF16 backward matmuls on native
+cuBLAS (the bitwise guarantee is forward-only).
 
 **Install (optional):**
 
@@ -164,6 +165,10 @@ unaffected.
 **Limitations and trade-offs:**
 
 - Only `VLLMEngine` is supported (`SGLangEngine` raises `ValueError`).
+- Models with Causal-WY GDN layers (Qwen3.5/3.6/3.8/4) automatically set
+  `enable_prefix_caching=False` and `mamba_cache_mode="none"`, capture FULL CUDA
+  graphs for decode steps only (`UNIFORM_BATCH`; mixed prefill+decode steps run
+  eager), and reject `session_kv_holder` / `kv_offload` with `ValueError`.
 - BF16 projections whose output width is not a multiple of 64 (for example
   Qwen3.5-0.8B/2B's GDN `in_proj`, `N = 8224`) fall back to `_fixed_matmul`,
   which is faster than `batch_invariant_ops` at decode (`M <= 64`) and 2-4x

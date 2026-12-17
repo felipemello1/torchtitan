@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, cast, Literal
 
-from renderers import Qwen3RendererConfig
+from renderers import Qwen35RendererConfig, Qwen3RendererConfig
 
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.checkpointer.torch_checkpointing import (
@@ -49,6 +49,7 @@ from torchtitan.models.muse_spark import (
 from torchtitan.models.muse_spark.renderer import MuseSparkRendererConfig
 from torchtitan.models.muse_spark.tokenizer import MuseSparkTokenizer
 from torchtitan.models.qwen3 import build_model_config
+from torchtitan.models.qwen3_5 import build_model_config as build_qwen3_5_model_config
 
 from torchtitan.observability.metrics import WandBLogger
 from torchtitan.rl.controller.controller import (
@@ -366,6 +367,18 @@ def rl_dapo_qwen3_4b_math_1k_batch_invariant_ik() -> Controller.Config:
         hf_assets_path="./assets/hf/Qwen3-4B-Base",
         dump_folder="outputs/rl/qwen3_4b_dapo_math_1k_bi_ik",
         renderer=from_renderers(Qwen3RendererConfig(enable_thinking=True)),
+        backend="invariant_kernel",
+    )
+
+
+def rl_dapo_qwen3_5_4b_math_1k_batch_invariant_ik() -> Controller.Config:
+    """4-GPU on-policy batch-invariant DAPO-Math for Qwen3.5-4B (``invariant_kernel``, SM100/SM103)."""
+    return _dapo_math_4gpu_batch_invariant_config(
+        model_builder=build_qwen3_5_model_config,
+        flavor="4B",
+        hf_assets_path="./assets/hf/Qwen3.5-4B-Base",
+        dump_folder="outputs/rl/qwen3_5_4b_dapo_math_1k_bi_ik",
+        renderer=from_renderers(Qwen35RendererConfig(enable_thinking=True)),
         backend="invariant_kernel",
     )
 

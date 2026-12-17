@@ -66,6 +66,7 @@ from torchtitan.distributed.batch_invariant import (
 )
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.common.attention import FlexInnerAttention
+from torchtitan.models.common.attention.gdn import model_uses_invariant_kernel_gdn
 from torchtitan.observability.logging import init_logger
 from torchtitan.rl.controller.controller import Controller
 from torchtitan.rl.generator.vllm.registry import (
@@ -278,6 +279,15 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         engine_kwargs["compilation_config"] = vllm_compilation_config
     if gen_config.debug.seed is not None:
         engine_kwargs["seed"] = gen_config.debug.seed
+    if gen_config.max_num_batched_tokens is not None:
+        engine_kwargs["max_num_batched_tokens"] = gen_config.max_num_batched_tokens
+    if model_uses_invariant_kernel_gdn(
+        gen_config.model,
+        tp_degree=gen_config.parallelism.tensor_parallel_degree,
+        dtype=TORCH_DTYPE_MAP[config.precision.param_dtype],
+    ):
+        engine_kwargs["enable_prefix_caching"] = False
+        engine_kwargs["mamba_cache_mode"] = "none"
 
     return LLMEngine.from_engine_args(EngineArgs(**engine_kwargs))
 

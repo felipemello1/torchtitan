@@ -24,6 +24,7 @@ from torchtitan_recipes.rl.alphabet_sort import (
     rl_grpo_qwen3_0_6b_varlen_batch_invariant,
 )
 from torchtitan_recipes.tests.rl.alphabet_sort import (
+    rl_grpo_qwen3_5_debug_varlen_batch_invariant,
     rl_grpo_qwen3_moe_debug_varlen_batch_invariant,
 )
 
@@ -306,6 +307,276 @@ class TestInvariantKernelLogprobs(unittest.TestCase):
                 logits_ik.grad.float(), logits_ref.grad.float(), atol=atol, rtol=atol
             )
             self.assertEqual(logits_ik.grad[0].abs().max().item(), 0.0)
+
+
+@unittest.skipUnless(
+    _HAS_BLACKWELL,
+    "Requires Blackwell (SM100/SM103) CUDA GPU",
+)
+class TestInvariantKernelGDN(unittest.TestCase):
+    """Verify Causal-WY GDN trainer kernel dispatch, empty-input handling, and gradients."""
+
+    @classmethod
+    def setUpClass(cls):
+        set_batch_invariance(True, backend="invariant_kernel")
+        assert is_invariant_kernel_enabled()
+
+    def test_inner_gdn_uses_causal_wy_and_handles_empty_input(self):
+        """InnerGDN executes invariant_kernel Causal-WY (not Attention Gym) and handles T=0."""
+        from torchtitan.models.common.attention.attention import VarlenAttentionMetadata
+        from torchtitan.models.common.attention.gdn import GDNKernel, InnerGDN
+        from torchtitan.models.common.attention.linear_attention import (
+            LinearAttentionMetadata,
+        )
+
+        torch.manual_seed(0)
+        hk, hv, d = 16, 32, 128
+        conv_dim = (2 * hk + hv) * d
+        seq_len = 135
+
+        mixed = torch.randn(
+            seq_len, conv_dim, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        a = torch.randn(
+            seq_len, hv, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        b = torch.randn(
+            seq_len, hv, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        conv_q = (
+            (torch.randn(hk * d, 1, 4, device="cuda", dtype=torch.bfloat16) * 0.1)
+            .detach()
+            .requires_grad_(True)
+        )
+        conv_k = (
+            (torch.randn(hk * d, 1, 4, device="cuda", dtype=torch.bfloat16) * 0.1)
+            .detach()
+            .requires_grad_(True)
+        )
+        conv_v = (
+            (torch.randn(hv * d, 1, 4, device="cuda", dtype=torch.bfloat16) * 0.1)
+            .detach()
+            .requires_grad_(True)
+        )
+        a_log = torch.randn(hv, device="cuda", dtype=torch.float32) * 0.1
+        dt_bias = torch.randn(hv, device="cuda", dtype=torch.float32) * 0.1
+
+        inner = (
+            InnerGDN.Config(conv_kernel_size=4, kernel=GDNKernel.Config())
+            .build()
+            .cuda()
+        )
+        cu = torch.tensor([0, 65, seq_len], dtype=torch.int32, device="cuda")
+        meta = LinearAttentionMetadata(
+            varlen=VarlenAttentionMetadata(
+                cu_seq_q=cu, cu_seq_k=cu, max_q=70, max_k=70
+            ),
+            num_conv_history_tokens=3,
+        )
+
+        with mock.patch.object(
+            ik_mod, "_causal_wy_gdn", wraps=ik_mod._causal_wy_gdn
+        ) as gdn_spy:
+            out = inner(
+                mixed,
+                a,
+                b,
+                conv_q,
+                conv_k,
+                conv_v,
+                a_log,
+                dt_bias,
+                key_head_dim=d,
+                value_head_dim=d,
+                attention_metadata=meta,
+            )
+            self.assertEqual(gdn_spy.call_count, 1)
+
+        out.float().square().mean().backward()
+        self.assertIsNotNone(mixed.grad)
+        self.assertTrue(torch.isfinite(mixed.grad).all())
+        self.assertIsNotNone(conv_q.grad)
+
+        # Empty microbatch T=0 returns empty [0, hv, d] cleanly.
+        empty_cu = torch.tensor([0, 0], dtype=torch.int32, device="cuda")
+        empty_meta = LinearAttentionMetadata(
+            varlen=VarlenAttentionMetadata(
+                cu_seq_q=empty_cu, cu_seq_k=empty_cu, max_q=0, max_k=0
+            ),
+            num_conv_history_tokens=3,
+        )
+        with torch.no_grad():
+            empty_out = inner(
+                mixed[:0].detach(),
+                a[:0].detach(),
+                b[:0].detach(),
+                conv_q.detach(),
+                conv_k.detach(),
+                conv_v.detach(),
+                a_log,
+                dt_bias,
+                key_head_dim=d,
+                value_head_dim=d,
+                attention_metadata=empty_meta,
+            )
+        self.assertEqual(tuple(empty_out.shape), (0, hv, d))
+
+
+def _qwen3_5_debug_tp2_ik_config():
+    config = _with_invariant_kernel_backend(
+        rl_grpo_qwen3_5_debug_varlen_batch_invariant()
+    )
+    return dataclasses.replace(
+        config,
+        trainer=dataclasses.replace(
+            config.trainer,
+            parallelism=dataclasses.replace(
+                config.trainer.parallelism, data_parallel_shard_degree=1
+            ),
+        ),
+    )
+
+
+@unittest.skipUnless(
+    _HAS_BLACKWELL,
+    "Requires Blackwell (SM100/SM103) CUDA GPU",
+)
+class TestBitwiseParityQwen35DebugInvariantKernel(
+    bitwise_parity.TestBitwiseParityQwen35DebugVarlen
+):
+    """2-GPU TP=2 random-weight Qwen3.5 Causal-WY GDN parity (FULL decode graphs + reload)."""
+
+    __test__ = True
+    config_fn = staticmethod(_qwen3_5_debug_tp2_ik_config)
+
+
+def _qwen3_5_1gpu_ik_config(
+    flavor: str,
+    hf_assets_path: str,
+    *,
+    max_num_batched_tokens: int | None = None,
+):
+    from torchtitan.models.qwen3_5 import (
+        build_model_config as build_qwen3_5_model_config,
+    )
+    from torchtitan_recipes.rl.model_configs import build_rl_model_configs
+
+    config = _with_invariant_kernel_backend(
+        rl_grpo_qwen3_5_debug_varlen_batch_invariant(seq_len=1024)
+    )
+    trainer_p = dataclasses.replace(
+        config.trainer.parallelism,
+        data_parallel_shard_degree=1,
+        tensor_parallel_degree=1,
+    )
+    gen_p = dataclasses.replace(
+        config.generator.parallelism,
+        data_parallel_degree=1,
+        tensor_parallel_degree=1,
+    )
+    trainer_model, generator_model = build_rl_model_configs(
+        build_qwen3_5_model_config,
+        flavor,
+        seq_len=1024,
+        attn_backend="varlen",
+        trainer_parallelism=trainer_p,
+        generator_parallelism=gen_p,
+    )
+    for model_config in (trainer_model, generator_model):
+        model_config.local_compile.regions = []
+    return dataclasses.replace(
+        config,
+        hf_assets_path=hf_assets_path,
+        trainer=dataclasses.replace(
+            config.trainer, model=trainer_model, parallelism=trainer_p
+        ),
+        generator=dataclasses.replace(
+            config.generator,
+            model=generator_model,
+            parallelism=gen_p,
+            max_num_batched_tokens=max_num_batched_tokens,
+        ),
+    )
+
+
+@unittest.skipUnless(
+    _HAS_BLACKWELL,
+    "Requires Blackwell (SM100/SM103) CUDA GPU",
+)
+class TestBitwiseParityQwen35ChunkedMixedInvariantKernel(
+    bitwise_parity.BitwiseParityTestBase
+):
+    """1-GPU Qwen3.5 debug parity exercising 1-token prompt, chunked prefill (C=64), and mixed steps."""
+
+    __test__ = True
+    config_fn = staticmethod(
+        lambda: _qwen3_5_1gpu_ik_config(
+            "debugmodel",
+            rl_grpo_qwen3_5_debug_varlen_batch_invariant(seq_len=1024).hf_assets_path,
+            max_num_batched_tokens=64,
+        )
+    )
+    attn_backend = "varlen"
+    sync_weights_from_trainer = True
+    BATCH_SIZE = 3
+    PROMPT_LENGTH = 64
+    MAX_GEN_TOKENS = 16
+
+    def test_chunked_prefill_one_token_and_mixed_decode_parity(self):
+        """Prompts of lengths 1, 63, and 135 under max_num_batched_tokens=64 match 2nd-pass prefill at 0-ULP."""
+        prompts = [
+            self.prompt_ids[0][:1],
+            self.prompt_ids[1][:63],
+            (self.prompt_ids[2] * 3)[:135],
+        ]
+        gen_ids, decode_lps = bitwise_parity.vllm_generate(
+            self.engine, prompts, max_tokens=16
+        )
+        prefill_2nd_lps = bitwise_parity.vllm_2nd_pass_prefill(
+            self.engine, prompts, gen_ids
+        )
+        for i in range(len(prompts)):
+            self._assert_logprobs_equal(
+                f"chunked/mixed seq {i} (len={len(prompts[i])})",
+                decode_lps[i],
+                prefill_2nd_lps[i],
+                "Decode",
+                "2ndPrefill",
+            )
+
+
+@unittest.skipUnless(
+    _HAS_BLACKWELL,
+    "Requires Blackwell (SM100/SM103) CUDA GPU",
+)
+class TestBitwiseParityQwen3508BInvariantKernel(bitwise_parity.BitwiseParityTestBase):
+    """1-GPU real-weight Qwen3.5-0.8B Causal-WY GDN trainer-vs-vLLM parity."""
+
+    __test__ = True
+    config_fn = staticmethod(
+        lambda: _qwen3_5_1gpu_ik_config("0.8B", "./assets/hf/Qwen3.5-0.8B-Base")
+    )
+    attn_backend = "varlen"
+    BATCH_SIZE = 3
+    PROMPT_LENGTH = 64
+    MAX_GEN_TOKENS = 20
+
+
+@unittest.skipUnless(
+    _HAS_BLACKWELL,
+    "Requires Blackwell (SM100/SM103) CUDA GPU",
+)
+class TestBitwiseParityQwen354BInvariantKernel(bitwise_parity.BitwiseParityTestBase):
+    """1-GPU real-weight Qwen3.5-4B Causal-WY GDN trainer-vs-vLLM parity."""
+
+    __test__ = True
+    config_fn = staticmethod(
+        lambda: _qwen3_5_1gpu_ik_config("4B", "./assets/hf/Qwen3.5-4B-Base")
+    )
+    attn_backend = "varlen"
+    BATCH_SIZE = 3
+    PROMPT_LENGTH = 64
+    MAX_GEN_TOKENS = 20
 
 
 @unittest.skipUnless(

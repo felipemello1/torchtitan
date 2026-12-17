@@ -93,12 +93,24 @@ jobs:
             tests/rl/unit_tests/cpu/test_rl_dist_moe_recipe.py \
             -v
 
-          # Separate process because batch-invariant backend selection is process-wide.
+          # Separate process per model architecture: batch-invariant backend and vLLM's
+          # registered TorchTitanCausalLM class are process-wide.
           RL_TEST_DUMP_FOLDER="$RUNNER_TEMP/artifacts-to-be-uploaded/rl" \
             torchrun --nproc-per-node=1 -m pytest \
             tests/rl/unit_tests/gpu/test_invariant_kernel_parity.py::TestInvariantKernelLinear \
             tests/rl/unit_tests/gpu/test_invariant_kernel_parity.py::TestInvariantKernelLogprobs \
+            tests/rl/unit_tests/gpu/test_invariant_kernel_parity.py::TestInvariantKernelGDN \
             tests/rl/unit_tests/gpu/test_invariant_kernel_parity.py::TestBitwiseParityQwen3DebugInvariantKernel \
+            -v
+
+          RL_TEST_DUMP_FOLDER="$RUNNER_TEMP/artifacts-to-be-uploaded/rl" \
+            torchrun --nproc-per-node=1 -m pytest \
+            tests/rl/unit_tests/gpu/test_invariant_kernel_parity.py::TestBitwiseParityQwen35ChunkedMixedInvariantKernel \
+            -v
+
+          RL_TEST_DUMP_FOLDER="$RUNNER_TEMP/artifacts-to-be-uploaded/rl" \
+            torchrun --nproc-per-node=2 -m pytest \
+            tests/rl/unit_tests/gpu/test_invariant_kernel_parity.py::TestBitwiseParityQwen35DebugInvariantKernel \
             -v
 
       # Runs even if the unit tests failed, so one failure does not hide the other.

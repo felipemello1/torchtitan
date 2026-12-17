@@ -12,6 +12,7 @@
 # S = state slots, W = convolution kernel width, G = key-head groups.
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import spmd_types as spmd
 import torch
@@ -20,6 +21,11 @@ import torch_remat as remat
 from torch import nn
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
+from torchtitan.distributed.invariant_kernel import (
+    can_use_invariant_kernel_gdn,
+    causal_wy_gdn_train_invariant_kernel,
+    is_invariant_kernel_enabled,
+)
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.base.module import Module
 
@@ -43,6 +49,9 @@ from .linear_attention import (
     LinearAttention,
     LinearAttentionMetadata,
 )
+
+if TYPE_CHECKING:
+    from torchtitan.models.common.decoder import Decoder
 
 # The Attention Gym kernels run on rank-local heads inside local SPMD regions.
 # ContextParallelInnerGDN handles cross-rank sequence dependencies
@@ -361,9 +370,9 @@ class GDNKernel(Module):
 class InnerGDN(InnerAttention):
     """Dense GDN computation behind the vLLM replacement boundary.
 
-    ``mixed_qkv_TC`` holds each rank's ``[q | k | v]`` columns. This dense path
-    convolves the three blocks separately; the vLLM replacement convolves them
-    in one paged call.
+    ``mixed_qkv_TC`` holds each rank's ``[q | k | v]`` columns. The Attention Gym
+    path convolves the three blocks separately; the ``invariant_kernel`` path and
+    the vLLM replacement convolve them in one packed call.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -427,6 +436,42 @@ class InnerGDN(InnerAttention):
                 dtype=torch.int32,
                 device=query_TC.device,
             )
+
+        # Invariant-kernel replaces Attention Gym's slow sequential batch-invariant
+        # GDN scan with packed CuTe conv1d + Causal-WY (C=64) forward and backward.
+        local_num_k_heads = conv_q_weight_C1W.shape[0] // key_head_dim
+        local_num_v_heads = conv_v_weight_C1W.shape[0] // value_head_dim
+        if (
+            is_invariant_kernel_enabled()
+            and mixed_qkv_TC.is_cuda
+            and cu_seqlens is not None
+            and can_use_invariant_kernel_gdn(
+                local_num_k_heads,
+                local_num_v_heads,
+                key_head_dim,
+                value_head_dim,
+                conv_q_weight_C1W.shape[-1],
+                dtype=mixed_qkv_TC.dtype,
+            )
+        ):
+            if mixed_qkv_TC.shape[0] == 0:
+                return mixed_qkv_TC.new_empty((0, local_num_v_heads, value_head_dim))
+            conv_weight_CW = torch.cat(
+                [conv_q_weight_C1W, conv_k_weight_C1W, conv_v_weight_C1W],
+                dim=0,
+            ).squeeze(1)
+            return causal_wy_gdn_train_invariant_kernel(
+                mixed_qkv_TC,
+                conv_weight_CW,
+                a_TH,
+                b_TH,
+                A_log_H,
+                dt_bias_H,
+                local_num_k_heads=local_num_k_heads,
+                local_num_v_heads=local_num_v_heads,
+                cu_seqlens=cu_seqlens,
+            )
+
         return self.run_stages(
             query_TC,
             key_TC,
@@ -709,3 +754,30 @@ class GDN(LinearAttention):
         output_THV = self.norm(output_THV, gate_THV)
         out_TD = output_THV.reshape(num_tokens, -1)
         return self.out_proj(out_TD)
+
+
+def model_uses_invariant_kernel_gdn(
+    model_config: "Decoder.Config",
+    *,
+    tp_degree: int,
+    dtype: torch.dtype,
+) -> bool:
+    """Return whether ``model_config`` has GDN layers eligible for ``invariant_kernel``."""
+    if not is_invariant_kernel_enabled():
+        return False
+    for layer in model_config.layers:
+        attn = getattr(layer, "attention", None)
+        if not isinstance(attn, GDN.Config):
+            continue
+        if attn.n_key_heads % tp_degree != 0 or attn.n_heads % tp_degree != 0:
+            continue
+        if can_use_invariant_kernel_gdn(
+            attn.n_key_heads // tp_degree,
+            attn.n_heads // tp_degree,
+            attn.key_head_dim,
+            attn.value_head_dim,
+            attn.conv_kernel_size,
+            dtype=dtype,
+        ):
+            return True
+    return False

@@ -26,10 +26,26 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec, UniformTypeKVCacheSpecs
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
+from torchtitan.distributed.invariant_kernel import (
+    can_use_invariant_kernel_gdn,
+    is_invariant_kernel_enabled,
+)
+
+# Current step's request-index mapping [num_reqs] in [0, max_num_seqs) (-1 for padding),
+# set by TorchTitanGPUModelRunner.prepare_inputs before attention metadata builds.
+# Shared process-wide: each worker process owns one engine.
+_current_idx_mapping: torch.Tensor | None = None
+
+
+def set_current_idx_mapping(idx_mapping: torch.Tensor | None) -> None:
+    """Record the step's dense request indices for ``CausalWyDecodeState`` tail rows."""
+    global _current_idx_mapping
+    _current_idx_mapping = idx_mapping
 
 
 class LinearAttentionExecutionPath(Enum):
@@ -52,6 +68,9 @@ class TorchTitanLinearAttentionMetadata(GDNAttentionMetadata):
     # a packed step, or a FULL capture or dummy build (stage_packed), whose own path
     # can be single-token. ``update_block_table`` stages them in the next group.
     packed_query_start_loc: torch.Tensor | None = None
+    # Dense 1-indexed request rows in ``[1, max_num_seqs]`` (``0`` for null padding),
+    # populated only when ``invariant_kernel`` is active.
+    tail_rows: torch.Tensor | None = None
 
 
 def get_linear_attention_metadata(
@@ -114,6 +133,33 @@ class TorchTitanLinearAttentionMetadataBuilder(
         cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
     ) -> AttentionCGSupport:
         parallel = vllm_config.parallel_config
+        # Causal-WY prefill reads host cu_seqlens, so capture FULL graphs only on
+        # uniform decode steps while leaving KDA layers untouched.
+        if is_invariant_kernel_enabled():
+            spec = (
+                kv_cache_spec.first_spec
+                if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs)
+                else kv_cache_spec
+            )
+            if (
+                isinstance(spec, MambaSpec)
+                and spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+            ):
+                (conv_hist, conv_dim), (
+                    local_num_v_heads,
+                    value_head_dim,
+                    key_head_dim,
+                ) = spec.shapes[:2]
+                local_num_k_heads = (conv_dim // key_head_dim - local_num_v_heads) // 2
+                if can_use_invariant_kernel_gdn(
+                    local_num_k_heads,
+                    local_num_v_heads,
+                    key_head_dim,
+                    value_head_dim,
+                    conv_hist + 1,
+                    dtype=vllm_config.model_config.dtype,
+                ):
+                    return AttentionCGSupport.UNIFORM_BATCH
         # DP>1 keeps FULL: TorchTitanCudaGraphManager.dispatch replays the mixed
         # graph for padded decode ranks. Not in batch-invariant mode: the packed kernels
         # with cached state don't match the decode kernels bitwise (measured for GDN;
@@ -171,6 +217,11 @@ class TorchTitanLinearAttentionMetadataBuilder(
         self.zero_state_block_column = torch.zeros(
             self.num_reqs_capacity, 1, device=device, dtype=torch.long
         )
+        self.tail_rows = (
+            torch.zeros(self.num_reqs_capacity + 1, device=device, dtype=torch.int64)
+            if is_invariant_kernel_enabled()
+            else None
+        )
 
     def build(
         self,
@@ -207,6 +258,8 @@ class TorchTitanLinearAttentionMetadataBuilder(
         else:
             state_block_column = self.zero_state_block_column[: m.num_reqs]
         self._stage_state_indices(m.block_table_tensor, state_block_column)
+        if self.tail_rows is not None:
+            self._stage_tail_rows(self.tail_rows, m.num_reqs)
         self.query_start_loc[: m.num_reqs + 1].copy_(
             m.query_start_loc[: m.num_reqs + 1]
         )
@@ -264,6 +317,15 @@ class TorchTitanLinearAttentionMetadataBuilder(
                 else self.has_initial_state[: capacity + 1]
             ),
             state_block_column=state_block_column,
+            tail_rows=(
+                None
+                if self.tail_rows is None
+                else (
+                    self.tail_rows[:capacity]
+                    if single_token
+                    else self.tail_rows[: capacity + 1]
+                )
+            ),
             **decode_split,
         )
 
@@ -320,6 +382,8 @@ class TorchTitanLinearAttentionMetadataBuilder(
         self._stage_state_indices(blk_table, metadata.state_block_column)
         extent = metadata.has_initial_state.shape[0]
         self.has_initial_state[:extent].copy_(metadata.has_initial_state)
+        if self.tail_rows is not None and metadata.tail_rows is not None:
+            self.tail_rows[:extent].copy_(metadata.tail_rows)
         # Stage the packed buffers whenever the first group did. A FULL dummy run of
         # one-token requests builds single-token metadata, but at DP>1 it can replay
         # a mixed graph, which reads them.
@@ -343,8 +407,25 @@ class TorchTitanLinearAttentionMetadataBuilder(
             non_spec_query_start_loc=query_start_loc,
             non_spec_state_indices_tensor=self.state_indices[:extent],
             has_initial_state=self.has_initial_state[:extent],
+            tail_rows=(None if self.tail_rows is None else self.tail_rows[:extent]),
             **decode_split,
         )
+
+    def _stage_tail_rows(self, tail_rows: torch.Tensor, num_reqs: int) -> None:
+        """Stage each request's row in the Causal-WY side buffers: request index + 1, 0 for padding.
+
+        Example, 3 real requests padded into a FULL bucket of 4:
+            idx_mapping [5, 0, 2]  ->  tail_rows [6, 1, 3, 0]
+        """
+        tail_rows.zero_()
+        if _current_idx_mapping is None or num_reqs == 0:
+            return
+        # Under FULL CUDA graph padding, num_reqs is the padded bucket size while
+        # _current_idx_mapping holds only the real requests; trailing rows stay 0.
+        actual_reqs = min(num_reqs, _current_idx_mapping.shape[0])
+        mapped = (_current_idx_mapping[:actual_reqs].to(torch.int64) + 1).clamp(min=0)
+        valid = self.state_indices[:actual_reqs] > 0
+        tail_rows[:actual_reqs].copy_(torch.where(valid, mapped, 0))
 
     def _stage_state_indices(
         self, block_table: torch.Tensor, state_block_column: torch.Tensor
@@ -362,6 +443,8 @@ class TorchTitanLinearAttentionMetadataBuilder(
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
     ) -> TorchTitanLinearAttentionMetadata:
+        if self.tail_rows is not None:
+            set_current_idx_mapping(None)
         # vLLM's FULL dummy runs build here too. At DP>1 a one-token dummy can replay
         # the mixed-batch graph at any padded size, so stage the packed buffers.
         metadata = self.build(0, common_attn_metadata, stage_packed=True)
@@ -369,6 +452,8 @@ class TorchTitanLinearAttentionMetadataBuilder(
         self.decode_state_indices.zero_()
         self.prefill_state_indices.zero_()
         self.has_initial_state.zero_()
+        if self.tail_rows is not None:
+            self.tail_rows.zero_()
         return metadata
 
 
