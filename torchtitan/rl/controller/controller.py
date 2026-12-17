@@ -596,6 +596,17 @@ class Controller(Configurable):
                     f"generator={self.generator.debug.batch_invariant_backend!r}."
                 )
 
+            if self.trainer.debug.batch_invariant_backend == "invariant_kernel":
+                trainer_ep = self.trainer.parallelism.expert_parallel_degree
+                generator_ep = self.generator.parallelism.expert_parallel_degree
+                if (trainer_ep == 1) != (generator_ep == 1):
+                    raise ValueError(
+                        "invariant_kernel runs routed experts on its own kernel only "
+                        "without expert parallelism, so trainer and generator must "
+                        "both use EP=1 or both use EP>1: got expert_parallel_degree "
+                        f"{trainer_ep} and {generator_ep}."
+                    )
+
             if self.trainer.debug.batch_invariant:
                 if not flash_attention_accepts_num_splits():
                     raise ValueError(

@@ -347,3 +347,25 @@ def test_is_in_backward_distinguishes_forward_remat_and_backward():
     y_remat.sum().backward()
     assert seen["forward"] == [False, False]
     assert seen["backward"] == [True]
+
+
+def test_controller_rejects_mixed_ep1_and_ep_gt1_for_invariant_kernel():
+    import dataclasses
+
+    from torchtitan_recipes.rl.dapo_math import (
+        rl_dapo_qwen3_4b_math_1k_batch_invariant_ik,
+    )
+
+    base = rl_dapo_qwen3_4b_math_1k_batch_invariant_ik()
+    with pytest.raises(ValueError, match="both use EP=1 or both use EP>1"):
+        dataclasses.replace(
+            base,
+            trainer=dataclasses.replace(
+                base.trainer,
+                parallelism=dataclasses.replace(
+                    base.trainer.parallelism,
+                    data_parallel_shard_degree=2,
+                    expert_parallel_degree=2,
+                ),
+            ),
+        )

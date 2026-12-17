@@ -100,12 +100,18 @@ jobs:
             tests/rl/unit_tests/gpu/test_invariant_kernel_parity.py::TestInvariantKernelLinear \
             tests/rl/unit_tests/gpu/test_invariant_kernel_parity.py::TestInvariantKernelLogprobs \
             tests/rl/unit_tests/gpu/test_invariant_kernel_parity.py::TestInvariantKernelGDN \
+            tests/rl/unit_tests/gpu/test_invariant_kernel_parity.py::TestInvariantKernelMoE \
             tests/rl/unit_tests/gpu/test_invariant_kernel_parity.py::TestBitwiseParityQwen3DebugInvariantKernel \
             -v
 
           RL_TEST_DUMP_FOLDER="$RUNNER_TEMP/artifacts-to-be-uploaded/rl" \
             torchrun --nproc-per-node=1 -m pytest \
             tests/rl/unit_tests/gpu/test_invariant_kernel_parity.py::TestBitwiseParityQwen35ChunkedMixedInvariantKernel \
+            -v
+
+          RL_TEST_DUMP_FOLDER="$RUNNER_TEMP/artifacts-to-be-uploaded/rl" \
+            torchrun --nproc-per-node=1 -m pytest \
+            tests/rl/unit_tests/gpu/test_invariant_kernel_parity.py::TestBitwiseParityQwen35MoEDebugInvariantKernel \
             -v
 
           RL_TEST_DUMP_FOLDER="$RUNNER_TEMP/artifacts-to-be-uploaded/rl" \

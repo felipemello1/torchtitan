@@ -169,6 +169,10 @@ unaffected.
   `enable_prefix_caching=False` and `mamba_cache_mode="none"`, capture FULL CUDA
   graphs for decode steps only (`UNIFORM_BATCH`; mixed prefill+decode steps run
   eager), and reject `session_kv_holder` / `kv_offload` with `ValueError`.
+- Routed SwiGLU MoE uses `invariant_kernel.ops.moe.swiglu_moe` when `EP == 1`
+  (`E <= 512`, `top_k in (8, 10)`, dims divisible by 8) and falls back
+  to the standard dispatcher for `EP > 1`; trainer and generator must both use
+  `EP == 1` or both use `EP > 1` so both sides run the same MoE kernel.
 - BF16 projections whose output width is not a multiple of 64 (for example
   Qwen3.5-0.8B/2B's GDN `in_proj`, `N = 8224`) fall back to `_fixed_matmul`,
   which is faster than `batch_invariant_ops` at decode (`M <= 64`) and 2-4x
