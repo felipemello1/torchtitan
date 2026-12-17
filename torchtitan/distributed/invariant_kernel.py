@@ -19,6 +19,7 @@ _SUPPORTED_BLACKWELL_CAPS = ((10, 0), (10, 3))
 _invariant_kernel_enabled: bool = False
 _run_sm100_spec_into: Any = None
 _fixed_matmul: Any = None
+_selected_logprobs: Any = None
 
 
 def is_invariant_kernel_enabled() -> bool:
@@ -28,7 +29,7 @@ def is_invariant_kernel_enabled() -> bool:
 
 def enable_invariant_kernel() -> None:
     """Validate Blackwell hardware, apply SM103 compatibility, and cache hot kernels."""
-    global _invariant_kernel_enabled, _run_sm100_spec_into, _fixed_matmul
+    global _invariant_kernel_enabled, _run_sm100_spec_into, _fixed_matmul, _selected_logprobs
     if _invariant_kernel_enabled:
         return
 
@@ -66,9 +67,13 @@ def enable_invariant_kernel() -> None:
     from invariant_kernel.kernels.common.linear.sm100_core import (  # pyrefly: ignore[missing-import]
         run_sm100_spec_into as run_spec_fn,
     )
+    from invariant_kernel.ops.logprob import (  # pyrefly: ignore[missing-import]
+        selected_logprobs as selected_logprobs_fn,
+    )
 
     _run_sm100_spec_into = run_spec_fn
     _fixed_matmul = fixed_matmul_fn
+    _selected_logprobs = selected_logprobs_fn
     _invariant_kernel_enabled = True
     logger.info(
         "Activated invariant_kernel batch-invariant backend on SM%d%d",
@@ -137,6 +142,26 @@ def bf16_addmm_invariant_kernel(
             f"got shape {tuple(bias.shape)}"
         )
     return bf16_mm_invariant_kernel(input_MK, weight_KN) + bias
+
+
+def selected_logprobs_invariant_kernel(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    ignore_index: int,
+) -> torch.Tensor:
+    """Compute batch-invariant per-token logprobs via ``invariant_kernel.ops.selected_logprobs``.
+
+    ``invariant_kernel`` selects a different kernel variant when logits are not
+    16-byte aligned; aligning here keeps trainer and generator on the same one.
+    """
+    if ignore_index not in (-1, -100):
+        raise ValueError(
+            f"selected_logprobs_invariant_kernel supports ignore_index in (-1, -100), got {ignore_index}"
+        )
+    aligned_logits = _ensure_contiguous_aligned(logits)
+    logprobs = _selected_logprobs(aligned_logits, labels)
+    return torch.where(labels == ignore_index, 0.0, logprobs)
 
 
 def _apply_sm103_compat() -> None:

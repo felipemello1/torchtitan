@@ -19,6 +19,10 @@ from torch.distributed.device_mesh import DeviceMesh
 
 from torchtitan.config import Function
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
+from torchtitan.distributed.invariant_kernel import (
+    is_invariant_kernel_enabled,
+    selected_logprobs_invariant_kernel,
+)
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_size
 
@@ -576,17 +580,28 @@ def compute_logprobs(
             dst=spmd.I,
         )
 
-    # Single bf16->fp32 upcast, reused by both logprobs and (optionally) entropy.
-    logits = logits.float()
-    logprobs = -F.cross_entropy(
-        logits,
-        labels,
-        reduction="none",
-        ignore_index=IGNORE_INDEX,
-    )
+    if (
+        is_invariant_kernel_enabled()
+        and logits.is_cuda
+        and logits.dtype in (torch.bfloat16, torch.float32)
+        and logits.shape[-1] % 4 == 0
+    ):
+        logprobs = selected_logprobs_invariant_kernel(
+            logits, labels, ignore_index=IGNORE_INDEX
+        )
+    else:
+        # Single bf16->fp32 upcast, reused by both logprobs and (optionally) entropy.
+        logits = logits.float()
+        logprobs = -F.cross_entropy(
+            logits,
+            labels,
+            reduction="none",
+            ignore_index=IGNORE_INDEX,
+        )
     if not return_entropy:
         return logprobs
     with torch.no_grad():
+        logits = logits.float()
         log_normalizer = torch.logsumexp(logits, dim=-1)
         # Match _VocabParallelEntropy's zero contribution for masked logits.
         weighted_logits = (torch.softmax(logits, dim=-1) * logits).nan_to_num_(
