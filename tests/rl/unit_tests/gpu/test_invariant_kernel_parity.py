@@ -210,6 +210,108 @@ class TestInvariantKernelLinear(unittest.TestCase):
     _HAS_BLACKWELL,
     "Requires Blackwell (SM100/SM103) CUDA GPU",
 )
+class TestInvariantKernelLogprobs(unittest.TestCase):
+    """Verify 0-ULP selected_logprobs parity between trainer and generator calls."""
+
+    @classmethod
+    def setUpClass(cls):
+        set_batch_invariance(True, backend="invariant_kernel")
+        assert is_invariant_kernel_enabled()
+
+    def test_trainer_vs_generator_logprobs_0ulp_across_grid_thresholds(self):
+        """Trainer (grad, return_entropy=True, T=0.8) matches generator (div_, no-grad) bit for bit."""
+        from torchtitan.components.loss import compute_logprobs, IGNORE_INDEX
+
+        torch.manual_seed(0)
+        with mock.patch.object(
+            ik_mod, "_selected_logprobs", wraps=ik_mod._selected_logprobs
+        ) as lp_spy:
+            for vocab_size in (151936, 248320):
+                for dtype in (torch.bfloat16, torch.float32):
+                    logits_full = torch.randn(
+                        4097, vocab_size, device="cuda", dtype=dtype
+                    )
+                    labels_full = torch.randint(
+                        0, vocab_size, (4097,), device="cuda", dtype=torch.int64
+                    )
+                    # Row 0: -inf masked kept-set row (top-k/top-p sampling).
+                    logits_full[0, :] = -torch.inf
+                    logits_full[0, labels_full[0]] = 1.5
+                    logits_full[0, (labels_full[0] + 1) % vocab_size] = 0.5
+                    # Row 2: ignored label sentinel.
+                    labels_full[2] = IGNORE_INDEX
+
+                    for rows in (1, 64, 65, 4096, 4097):
+                        logits = logits_full[:rows].clone().requires_grad_(True)
+                        labels = labels_full[:rows]
+                        temp = torch.full(
+                            (rows,), 0.8, device="cuda", dtype=torch.float32
+                        )
+
+                        trainer_lp, trainer_ent = compute_logprobs(
+                            logits,
+                            labels,
+                            vocab_parallel_group=None,
+                            return_entropy=True,
+                            temperature=temp,
+                        )
+                        with torch.no_grad():
+                            gen_logits = logits.detach().float().div(temp.unsqueeze(-1))
+                            gen_lp = compute_logprobs(
+                                gen_logits,
+                                labels,
+                                vocab_parallel_group=None,
+                                return_entropy=False,
+                            )
+                        self.assertTrue(
+                            torch.equal(trainer_lp.detach(), gen_lp),
+                            f"logprob mismatch at V={vocab_size}, dtype={dtype}, rows={rows}",
+                        )
+                        self.assertEqual(trainer_ent.shape, (rows,))
+                        if rows >= 3:
+                            self.assertEqual(trainer_lp[2].item(), 0.0)
+            self.assertGreater(lp_spy.call_count, 0)
+
+        # Truly unaligned contiguous logits (offset by 1 element -> data_ptr() % 16 != 0).
+        buf = torch.randn(1 + 65 * 151936, device="cuda", dtype=torch.bfloat16)
+        unaligned = buf[1:].view(65, 151936)
+        self.assertNotEqual(unaligned.data_ptr() % 16, 0)
+        labels_u = torch.randint(0, 151936, (65,), device="cuda", dtype=torch.int64)
+        lp_u = compute_logprobs(unaligned, labels_u, vocab_parallel_group=None)
+        lp_a = compute_logprobs(unaligned.clone(), labels_u, vocab_parallel_group=None)
+        self.assertTrue(torch.equal(lp_u, lp_a))
+
+    def test_selected_logprobs_backward_matches_cross_entropy(self):
+        """Autograd gradients match F.cross_entropy in FP32 and BF16 and zero ignored rows."""
+        from torchtitan.components.loss import compute_logprobs, IGNORE_INDEX
+
+        torch.manual_seed(2)
+        for dtype, atol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+            logits_base = torch.randn(32, 151936, device="cuda", dtype=dtype)
+            labels = torch.randint(0, 151936, (32,), device="cuda", dtype=torch.int64)
+            labels[0] = IGNORE_INDEX
+
+            logits_ik = logits_base.clone().requires_grad_(True)
+            lp_ik = compute_logprobs(logits_ik, labels, vocab_parallel_group=None)
+            lp_ik.sum().backward()
+
+            logits_ref = logits_base.clone().requires_grad_(True)
+            lp_ref = -torch.nn.functional.cross_entropy(
+                logits_ref.float(), labels, reduction="none", ignore_index=IGNORE_INDEX
+            )
+            lp_ref.sum().backward()
+
+            torch.testing.assert_close(lp_ik, lp_ref, atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(
+                logits_ik.grad.float(), logits_ref.grad.float(), atol=atol, rtol=atol
+            )
+            self.assertEqual(logits_ik.grad[0].abs().max().item(), 0.0)
+
+
+@unittest.skipUnless(
+    _HAS_BLACKWELL,
+    "Requires Blackwell (SM100/SM103) CUDA GPU",
+)
 class TestBitwiseParityQwen3DebugInvariantKernel(bitwise_parity.BitwiseParityTestBase):
     """1-GPU random-weight Qwen3 trainer-vs-vLLM parity with invariant_kernel backend (CI-safe)."""
 

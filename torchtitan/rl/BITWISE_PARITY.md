@@ -135,10 +135,12 @@ to the generator.
 
 On NVIDIA B200 (SM100) and GB300 (SM103), setting
 `DebugConfig(batch_invariant=True, deterministic=True, batch_invariant_backend="invariant_kernel")`
-replaces `batch_invariant_ops`'s BF16 `mm` / `addmm` forward with
+replaces `batch_invariant_ops`'s BF16 `mm` / `addmm` forward and
+`compute_logprobs` with
 [`invariant-kernel`](https://github.com/bytedance/Invariant-kernel)'s fixed-order
-SM100 Lean/QuACK/Triton kernels while running BF16 backward matmuls on native
-cuBLAS (the bitwise guarantee is forward-only).
+SM100 Lean/QuACK/Triton kernels and `selected_logprobs` (for vocabularies with
+`V % 4 == 0`, avoiding full `[T, V]` log-softmax materialization) while running
+BF16 backward matmuls on native cuBLAS (the bitwise guarantee is forward-only).
 
 **Install (optional):**
 
