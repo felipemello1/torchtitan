@@ -131,6 +131,45 @@ to the generator.
   reduce-scatter lacks a tree-based implementation, and the ring-based
   implementation is non-deterministic.
 
+## `invariant_kernel` backend (Blackwell SM100 / SM103)
+
+On NVIDIA B200 (SM100) and GB300 (SM103), setting
+`DebugConfig(batch_invariant=True, deterministic=True, batch_invariant_backend="invariant_kernel")`
+replaces `batch_invariant_ops`'s BF16 `mm` / `addmm` forward with
+[`invariant-kernel`](https://github.com/bytedance/Invariant-kernel)'s fixed-order
+SM100 Lean/QuACK/Triton kernels while running BF16 backward matmuls on native
+cuBLAS (the bitwise guarantee is forward-only).
+
+**Install (optional):**
+
+```bash
+pip install --no-deps "git+https://github.com/bytedance/Invariant-kernel.git@2849182"
+```
+
+The package registers `vllm.general_plugins` entry points that return early
+unless `VLLM_BATCH_INVARIANT` is set (TorchTitan does not set it), so runs with
+`batch_invariant=False` or `batch_invariant_backend="batch_invariant_ops"` are
+unaffected.
+
+**Hardware support:**
+
+- **B200 (SM100) and GB300 (SM103):** supported.
+- **H100 (SM90) and other GPUs:** fails closed with `RuntimeError`. The fast
+  CuTe kernels require Blackwell, and upstream gates its Triton kernels behind
+  SM100 as well. Keep the default `batch_invariant_backend="batch_invariant_ops"`
+  on H100.
+
+**Limitations and trade-offs:**
+
+- Only `VLLMEngine` is supported (`SGLangEngine` raises `ValueError`).
+- BF16 projections whose output width is not a multiple of 64 (for example
+  Qwen3.5-0.8B/2B's GDN `in_proj`, `N = 8224`) fall back to `_fixed_matmul`,
+  which is faster than `batch_invariant_ops` at decode (`M <= 64`) and 2-4x
+  slower at training sizes (`M >= 1024`).
+- Default RL recipes use `fp32_lm_head=True` (`HiMidLoLinear`), whose FP32
+  matmul stays on `batch_invariant_ops`; passing `fp32_lm_head=False` routes the
+  LM head through the BF16 Lean/QuACK kernels too.
+
 ## Usage
 
 Run a batch-invariant config via the RL entrypoint, e.g.:

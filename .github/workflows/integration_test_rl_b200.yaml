@@ -60,6 +60,10 @@ jobs:
           uv pip install \
             "git+https://github.com/meta-pytorch/dist_moe.git@main"
 
+          # invariant-kernel is optional; the B200 suite's invariant_kernel parity test needs it.
+          uv pip install --no-deps \
+            "git+https://github.com/bytedance/Invariant-kernel.git@2849182"
+
           python - <<'PY'
           import torch
 
@@ -87,6 +91,13 @@ jobs:
             tests/rl/unit_tests/gpu/test_generator_dist_moe_mxfp8.py \
             tests/rl/unit_tests/gpu/test_vllm_mla_backends.py \
             tests/rl/unit_tests/cpu/test_rl_dist_moe_recipe.py \
+            -v
+
+          # Separate process because batch-invariant backend selection is process-wide.
+          RL_TEST_DUMP_FOLDER="$RUNNER_TEMP/artifacts-to-be-uploaded/rl" \
+            torchrun --nproc-per-node=1 -m pytest \
+            tests/rl/unit_tests/gpu/test_invariant_kernel_parity.py::TestInvariantKernelLinear \
+            tests/rl/unit_tests/gpu/test_invariant_kernel_parity.py::TestBitwiseParityQwen3DebugInvariantKernel \
             -v
 
       # Runs even if the unit tests failed, so one failure does not hide the other.

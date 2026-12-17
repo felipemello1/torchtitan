@@ -31,6 +31,7 @@ from typing import Literal
 
 
 CommBackend = Literal["default", "fake", "real_pp_fake_spmd"]
+BatchInvariantBackend = Literal["batch_invariant_ops", "invariant_kernel"]
 
 
 @dataclass(kw_only=True, slots=True)
@@ -197,6 +198,11 @@ class DebugConfig:
     """Enable batch-invariant mode to use batch-invariant ops in model
     forward and deterministic NCCL collective reduction order"""
 
+    batch_invariant_backend: BatchInvariantBackend = "batch_invariant_ops"
+    """Kernel backend used when ``batch_invariant=True``:
+    ``"batch_invariant_ops"`` (Triton, any CUDA GPU) or
+    ``"invariant_kernel"`` (Blackwell SM100/SM103 fast forward kernels, cuBLAS backward)."""
+
     print_config: bool = False
     """Print the job configs to terminal"""
 
@@ -217,4 +223,13 @@ class DebugConfig:
                 "debug.distinct_seed_mesh_axes must not contain 'dp_replicate': "
                 "its ranks hold replicated parameters and would be initialized "
                 "differently."
+            )
+
+        if (
+            self.batch_invariant_backend != "batch_invariant_ops"
+            and not self.batch_invariant
+        ):
+            raise ValueError(
+                f"debug.batch_invariant_backend={self.batch_invariant_backend!r} "
+                "requires debug.batch_invariant=True."
             )

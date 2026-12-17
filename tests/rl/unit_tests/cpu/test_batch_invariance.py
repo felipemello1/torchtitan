@@ -253,3 +253,97 @@ def test_vllm_sampler_patch_covers_every_vllm_caller(monkeypatch):
         if vars(module).get(name) is original
     ]
     assert unpatched == []
+
+
+def test_debug_config_invariant_kernel_backend_requires_batch_invariant():
+    from torchtitan.config import DebugConfig
+
+    with pytest.raises(ValueError, match="requires debug.batch_invariant=True"):
+        DebugConfig(batch_invariant=False, batch_invariant_backend="invariant_kernel")
+
+
+def test_controller_rejects_mismatched_batch_invariant_backend():
+    import dataclasses
+
+    from torchtitan.config import DebugConfig
+    from torchtitan_recipes.rl.dapo_math import rl_dapo_qwen3_4b_math_1k_batch_invariant
+
+    base = rl_dapo_qwen3_4b_math_1k_batch_invariant()
+    with pytest.raises(ValueError, match="same debug.batch_invariant_backend"):
+        dataclasses.replace(
+            base,
+            trainer=dataclasses.replace(
+                base.trainer,
+                debug=DebugConfig(
+                    batch_invariant=True,
+                    deterministic=True,
+                    batch_invariant_backend="invariant_kernel",
+                ),
+            ),
+        )
+
+
+def test_enable_invariant_kernel_rejects_non_blackwell(monkeypatch):
+    import torchtitan.distributed.invariant_kernel as ik_mod
+
+    monkeypatch.setattr(ik_mod, "_invariant_kernel_enabled", False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (9, 0))
+
+    with pytest.raises(RuntimeError, match="SM100 \\(B200\\) or SM103 \\(GB300\\)"):
+        ik_mod.enable_invariant_kernel()
+
+
+def test_bf16_addmm_invariant_kernel_rejects_unsupported_args():
+    from torchtitan.distributed.invariant_kernel import bf16_addmm_invariant_kernel
+
+    a = torch.empty((4, 64), dtype=torch.bfloat16)
+    b = torch.empty((64, 64), dtype=torch.bfloat16)
+    bias_1d = torch.empty((64,), dtype=torch.bfloat16)
+    bias_2d = torch.empty((4, 64), dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="alpha=1 and beta=1"):
+        bf16_addmm_invariant_kernel(bias_1d, a, b, alpha=2.0)
+
+    with pytest.raises(ValueError, match="alpha=1 and beta=1"):
+        bf16_addmm_invariant_kernel(bias_1d, a, b, beta=0.0)
+
+    with pytest.raises(ValueError, match="1D bias"):
+        bf16_addmm_invariant_kernel(bias_2d, a, b)
+
+
+def test_is_in_backward_distinguishes_forward_remat_and_backward():
+    import torch_remat as remat
+
+    from torchtitan.distributed.batch_invariant import _is_in_backward
+
+    seen: dict[str, list[bool]] = {"forward": [], "backward": []}
+
+    class _ProbeFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            seen["forward"].append(_is_in_backward())
+            ctx.save_for_backward(x)
+            return x * x
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            (saved_x,) = ctx.saved_tensors
+            seen["backward"].append(_is_in_backward())
+            return grad_output * saved_x * 2
+
+    # Plain forward + backward
+    x = torch.randn(2, 4, requires_grad=True)
+    _ProbeFn.apply(x).sum().backward()
+    assert seen["forward"] == [False]
+    assert seen["backward"] == [True]
+
+    # Non-reentrant torch_remat replay of an autograd.Function (grad mode off in forward)
+    seen["forward"].clear()
+    seen["backward"].clear()
+    x_remat = torch.randn(2, 4, requires_grad=True)
+    y_remat = remat.checkpoint()(lambda t: _ProbeFn.apply(t + 1.0))(x_remat)
+    y_remat.sum().backward()
+    assert seen["forward"] == [False, False]
+    assert seen["backward"] == [True]

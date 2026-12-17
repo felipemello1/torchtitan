@@ -586,6 +586,16 @@ class Controller(Configurable):
                         "logprobs per token (e.g. 32)."
                     )
 
+            if (
+                self.trainer.debug.batch_invariant_backend
+                != self.generator.debug.batch_invariant_backend
+            ):
+                raise ValueError(
+                    "trainer and generator must use the same debug.batch_invariant_backend; "
+                    f"got trainer={self.trainer.debug.batch_invariant_backend!r}, "
+                    f"generator={self.generator.debug.batch_invariant_backend!r}."
+                )
+
             if self.trainer.debug.batch_invariant:
                 if not flash_attention_accepts_num_splits():
                     raise ValueError(

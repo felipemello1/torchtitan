@@ -7,13 +7,23 @@
 import logging
 import math
 import os
+from collections.abc import Callable
+from typing import Any
 
 import torch
+
+from torchtitan.config.configs import BatchInvariantBackend
+from torchtitan.distributed.invariant_kernel import (
+    bf16_addmm_invariant_kernel,
+    bf16_mm_invariant_kernel,
+    enable_invariant_kernel,
+)
 
 logger = logging.getLogger(__name__)
 
 
 _batch_invariant_enabled: bool = False
+_batch_invariant_backend: BatchInvariantBackend | None = None
 _batch_invariant_extra_lib: torch.library.Library | None = None
 
 
@@ -70,12 +80,57 @@ def _sum_dim_batch_invariant(
     return result.to(output_dtype)
 
 
-def set_batch_invariance(enable: bool) -> None:
+def _is_in_backward() -> bool:
+    """Return whether autograd is computing gradients, as opposed to forward or remat.
+
+    phase                       in engine   saved-tensor hooks   grad mode   result
+    forward                     no          any                  any         False
+    gradient computation        yes         no                   off         True
+    non-reentrant remat replay  yes         yes                  on / off    False
+    forward under enable_grad   yes         no                   on          False
+    """
+    # TODO: Both torch._C queries are private; switch to public ones once PyTorch exposes them.
+    return (
+        torch._C._current_graph_task_id() != -1
+        # pyrefly: ignore [implicit-import]
+        and torch._C._autograd._top_saved_tensors_default_hooks(True) is None
+        and not torch.is_grad_enabled()
+    )
+
+
+def _invariant_kernel_dispatcher(
+    native_kernel: torch._C._SafeKernelFunction,
+    fallback_kernel: torch._C._SafeKernelFunction,
+    bf16_forward: Callable[..., torch.Tensor],
+) -> Callable[..., torch.Tensor]:
+    """Route BF16 forward to ``bf16_forward``, BF16 backward to cuBLAS, and other dtypes to fallback."""
+
+    def kernel(
+        dispatch_keys: torch._C.DispatchKeySet,
+        *args: Any,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        tensors = [arg for arg in args if isinstance(arg, torch.Tensor)]
+        if any(tensor.dtype != torch.bfloat16 for tensor in tensors):
+            return fallback_kernel.call_boxed(dispatch_keys, *args, **kwargs)
+        if _is_in_backward():
+            return native_kernel.call_boxed(dispatch_keys, *args, **kwargs)
+        return bf16_forward(*args, **kwargs)
+
+    return kernel
+
+
+def set_batch_invariance(
+    enable: bool,
+    *,
+    backend: BatchInvariantBackend = "batch_invariant_ops",
+) -> None:
     """Enable batch-invariant mode for reproducible RL training.
 
-    Delegates ATen operator overrides to the ``batch_invariant_ops`` package
-    and extends them to ``sum.dim_IntList`` and ``bmm``, producing
-    bit-identical results for the same input regardless of batch composition.
+    Delegates base ATen overrides to ``batch_invariant_ops`` and extends them
+    to ``sum.dim_IntList`` and ``bmm``. When ``backend="invariant_kernel"`` on
+    Blackwell (SM100/SM103), BF16 forward ``mm`` and ``addmm`` use
+    ``invariant_kernel`` while BF16 backward runs on native cuBLAS.
 
     On top of that, this function applies torchtitan-specific settings:
     - NCCL env vars for deterministic inter-GPU collectives
@@ -83,8 +138,15 @@ def set_batch_invariance(enable: bool) -> None:
 
     Note: callers must set ``debug.deterministic=True`` separately.
     """
-    global _batch_invariant_enabled, _batch_invariant_extra_lib
-    if not enable or _batch_invariant_enabled:
+    global _batch_invariant_enabled, _batch_invariant_backend, _batch_invariant_extra_lib
+    if not enable:
+        return
+    if _batch_invariant_enabled:
+        if backend != _batch_invariant_backend:
+            raise RuntimeError(
+                "batch-invariant mode is already enabled with backend="
+                f"{_batch_invariant_backend!r}; cannot re-enable with {backend!r}"
+            )
         return
 
     # Register batch-invariant ATen overrides via upstream package
@@ -94,13 +156,23 @@ def set_batch_invariance(enable: bool) -> None:
         bmm_batch_invariant,
     )
 
-    _upstream_enable()
-    # batch_invariant_ops does not yet override sum or bmm. Compose sum from
-    # its fixed-schedule mean and reuse vLLM's fixed-schedule bmm kernel.
     accelerator = torch.accelerator.current_accelerator()
     if accelerator is None:
         raise RuntimeError("batch-invariant mode requires an accelerator")
     dispatch_key = accelerator.type.upper()
+
+    native_kernels: dict[str, torch._C._SafeKernelFunction] = {}
+    if backend == "invariant_kernel":
+        enable_invariant_kernel()
+        # Capture native cuBLAS kernels before batch_invariant_ops shadows them.
+        native_kernels = {
+            op: torch.library.get_kernel(op, dispatch_key)
+            for op in ("aten::mm", "aten::addmm")
+        }
+
+    _upstream_enable()
+    # batch_invariant_ops does not yet override sum or bmm. Compose sum from
+    # its fixed-schedule mean and reuse vLLM's fixed-schedule bmm kernel.
     _batch_invariant_extra_lib = torch.library.Library("aten", "IMPL")
     _batch_invariant_extra_lib.impl(
         "aten::sum.dim_IntList",
@@ -114,6 +186,23 @@ def set_batch_invariance(enable: bool) -> None:
         dispatch_key,
         allow_override=True,
     )
+
+    if backend == "invariant_kernel":
+        for op, bf16_forward in (
+            ("aten::mm", bf16_mm_invariant_kernel),
+            ("aten::addmm", bf16_addmm_invariant_kernel),
+        ):
+            _batch_invariant_extra_lib.impl(
+                op,
+                _invariant_kernel_dispatcher(
+                    native_kernels[op],
+                    torch.library.get_kernel(op, dispatch_key),
+                    bf16_forward,
+                ),
+                dispatch_key,
+                with_keyset=True,
+                allow_override=True,
+            )
 
     # Make the TP all-reduce, the only reducing collective in a batch-invariant
     # forward, sum each element in the same cross-rank order for any message
@@ -138,9 +227,11 @@ def set_batch_invariance(enable: bool) -> None:
     torch.backends.cudnn.allow_tf32 = False
 
     _batch_invariant_enabled = True
+    _batch_invariant_backend = backend
 
     logger.info(
-        "Batch-invariant mode enabled: mm, addmm, bmm, sum.dim_IntList, "
+        "Batch-invariant mode enabled (backend=%s): mm, addmm, bmm, sum.dim_IntList, "
         "_log_softmax, mean.dim overridden with fixed-schedule kernels; "
-        "reduced-precision reductions and TF32 disabled"
+        "reduced-precision reductions and TF32 disabled",
+        backend,
     )
