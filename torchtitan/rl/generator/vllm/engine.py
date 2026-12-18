@@ -448,9 +448,8 @@ class VLLMEngine(GenerationEngine):
         if max_num_batched_tokens is not None:
             engine_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
         engine_kwargs["watermark"] = self.config.watermark
-        # Smaller `priority` runs first and is preempted last; we pass `EngineRequest.group_id`
-        # (-1 for all validation), so older groups have higher priority (see its docstring).
-        # TODO: validation requests (priority -1) are admitted before training requests, also while a
+        # Smaller `priority` runs first and is preempted last (`EngineRequest.priority`).
+        # TODO: validation requests (priority < 0) are admitted before training requests, also while a
         # validation runs beside training. Measure the step-time cost of a validation; consider a priority
         # between training groups.
         engine_kwargs["scheduling_policy"] = "priority"
@@ -576,7 +575,7 @@ class VLLMEngine(GenerationEngine):
                     prompt=self._prompt_to_engine_input(request),
                     params=sampling_params,
                     arrival_time=request.arrival_time,
-                    priority=max(request.group_id, -1),
+                    priority=request.priority,
                 )
                 if self._session_kv_holder is not None:
                     self._session_kv_holder.track(

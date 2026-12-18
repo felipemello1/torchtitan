@@ -433,21 +433,28 @@ def _image_prompt() -> Prompt:
 
 @pytest.mark.parametrize("coordinate_kv_offload", [False, True])
 def test_admission_preserves_priority_arrival_time_and_shared_id(coordinate_kv_offload):
-    # Priority is the group id (3), not the pinned version (6); every validation id shares -1.
+    # Priority uses group_id (not min_policy_version); earlier validation groups sort ahead of
+    # later ones, and every validation group sorts ahead of training (0, 1, ...).
     engine = _vllm_engine()
     engine._coordinate_kv_offload = coordinate_kv_offload
     engine.add_requests(
         [
-            _engine_request("train", min_policy_version=6, group_id=3),
-            _engine_request("val_1", min_policy_version=6, group_id=-1),
+            _engine_request("train_0", min_policy_version=6, group_id=0),
+            _engine_request("train_3", min_policy_version=6, group_id=3),
             _engine_request("val_5", min_policy_version=6, group_id=-5),
+            _engine_request("val_1", min_policy_version=6, group_id=-1),
         ]
     )
 
     llm_engine = cast(_FakeLLMEngine, engine._engine)
     added_kwargs = [kwargs for _, kwargs in llm_engine.add_requests]
-    assert [kwargs["priority"] for kwargs in added_kwargs] == [3, -1, -1]
-    assert [kwargs["arrival_time"] for kwargs in added_kwargs] == [1.5] * 3
+    train_0_priority, train_3_priority, val_5_priority, val_1_priority = [
+        kwargs["priority"] for kwargs in added_kwargs
+    ]
+    assert train_0_priority == 0
+    assert train_3_priority == 3
+    assert val_1_priority < val_5_priority < 0
+    assert [kwargs["arrival_time"] for kwargs in added_kwargs] == [1.5] * 4
     for kwargs in added_kwargs:
         extra = kwargs["params"].extra_args
         if coordinate_kv_offload:
