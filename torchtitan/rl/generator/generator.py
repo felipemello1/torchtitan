@@ -468,8 +468,8 @@ class Generator(Configurable):
                 preprocesses the images).
             request_id: Unique id for this request, echoed on the `Completion`.
             group_id: Rollout group id. Requests of one group share a prefix cache
-                salt; `release_groups` drops it. Also sets the vLLM priority; see
-                `EngineRequest.group_id`.
+                salt; `release_groups` drops it. Also sets the engine priority; see
+                `EngineRequest.priority`.
             routing_session_id: Stable session key for in-mesh DP routing.
             sampling_config: This request's sampling, from the controller.
 

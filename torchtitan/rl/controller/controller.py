@@ -156,9 +156,9 @@ logger = logging.getLogger(__name__)
 class ValidationConfig:
     """Held-out validation: how many prompts each validation has (`steps`) and when validations run.
 
-    The trainer loop never awaits a validation. The generators serve validation requests first (vLLM
-    priority -1), so steps slow down while a validation runs. The weights change during a validation,
-    so one validation can sample several policies.
+    The trainer loop never awaits a validation. The generators serve validation requests before
+    training (`EngineRequest.priority`), so steps slow down while a validation runs. The weights
+    change during a validation, so one validation can sample several policies.
 
     A validation is logged at the step it ends; `validation/started_at_step` holds the step it started
     at. Example: freq=25, 100 steps, each validation takes 30 steps (1 char = 5 steps; `.` waits for the
@@ -710,8 +710,8 @@ class Controller(Configurable):
         self._has_pending_validation = False
         # Count down from -1, since training group ids count up from 0. A shared id would give two requests
         # the same id (`group=5/rollout=0/turn=0`), which crashes the generator's engine loop, and would give
-        # two groups one pinned policy version (their prefix-cache salt). Negative ids also get vLLM priority
-        # -1, so the generators serve validation requests before training requests.
+        # two groups one pinned policy version (their prefix-cache salt). Generators schedule negative ids
+        # ahead of training (`EngineRequest.priority`).
         self._validation_group_ids = itertools.count(start=-1, step=-1)
 
     async def close(self):

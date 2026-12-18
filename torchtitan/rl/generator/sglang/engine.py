@@ -453,8 +453,7 @@ class SGLangEngine(GenerationEngine):
             context_length=model.max_context_length + CONTEXT_LENGTH_MARGIN,
             attention_backend=TORCHTITAN_VARLEN_ATTENTION_BACKEND,
             page_size=page_size,
-            # Smaller `priority` runs first and is preempted last; EngineRequest.group_id
-            # (-1 for all validation) puts older groups first (see its docstring).
+            # Smaller `priority` runs first and is preempted last (`EngineRequest.priority`).
             # SGLang breaks ties by when a request entered its waiting queue, and
             # every TP rank enqueues in the same order, so all ranks schedule alike.
             enable_priority_scheduling=True,
@@ -646,7 +645,7 @@ class SGLangEngine(GenerationEngine):
                 return_sampling_mask=returns_kept_sets,
                 sampling_logprobs_mode="support" if returns_kept_sets else "selected",
                 stream=False,
-                priority=max(request.group_id, -1),
+                priority=request.priority,
                 cache_salt=cache_salt,
                 session_id=request.routing_session_id,
             )

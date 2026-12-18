@@ -95,6 +95,10 @@ class RequestSampling(SamplingConfig):
             )
 
 
+# Larger than the number of validation groups a run creates, so validation priorities stay below 0.
+_VALIDATION_PRIORITY_OFFSET = 1_000_000_000
+
+
 @dataclass(kw_only=True, slots=True)
 class EngineRequest:
     """One `generate` call's request for the engine, awaiting admission; what a `LoopDecision` broadcasts."""
@@ -104,15 +108,8 @@ class EngineRequest:
     """The prompt's tokens and images, with the image files' bytes (not pixels)."""
     sampling: RequestSampling
     group_id: int
-    """Rollout group id. Sets the vLLM priority: lower is admitted first and preempted last.
-    Training ids grow as groups start. Validation ids count down (-1, -2, ...),
-    so all validation gets priority -1: it runs in arrival order (not newest first), before training.
-
-        waiting, in arrival order:  g7 turn 1   g9 turn 1   g4 turn 2   val -1      val -2
-        priority:                   7           9           4           -1          -1
-        vLLM admits:                val -1      val -2      g4 turn 2   g7 turn 1   g9 turn 1
-                                                            ^ g4 started before g7
-    """
+    """Rollout group id. Training ids count up from 0; validation ids count down from -1.
+    Sets the engine scheduling order (`EngineRequest.priority`)."""
     routing_session_id: str
     arrival_time: float
     """Rank 0's `time.time()` in `generate`; vLLM breaks priority ties by it and measures TTFT from it.
@@ -121,6 +118,24 @@ class EngineRequest:
     """Oldest policy version this request's KV can come from; rank 0 sets it at admission.
     Without a KV reset on model state dict load it is the group's pinned version and salts the
     prefix cache."""
+
+    @property
+    def priority(self) -> int:
+        """Engine scheduling priority; smaller values are admitted first and preempted last.
+
+        Training group ids (0, 1, ...) keep their value. Validation group ids count down
+        (-1, -2, ...), so they are mapped below 0 with earlier groups first.
+
+        Example:
+
+            waiting, in arrival order:  g7 turn 1   g9 turn 1   g4 turn 2   val -5         val -1
+            priority:                   7           9           4           -999_999_995   -999_999_999
+            engine admits:              val -1      val -5      g4 turn 2   g7 turn 1      g9 turn 1
+                                        ^ val -1 started first  ^ g4 started before g7
+        """
+        if self.group_id >= 0:
+            return self.group_id
+        return -_VALIDATION_PRIORITY_OFFSET - self.group_id
 
 
 @dataclass(kw_only=True, slots=True)
