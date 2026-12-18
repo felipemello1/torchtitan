@@ -791,7 +791,8 @@ class VLLMEngine(GenerationEngine):
         # instead of aggregating across ``dp_size``.
         import math
 
-        from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+        from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
         from torchtitan.rl.generator.engine import KVCacheCapacity
 
@@ -800,19 +801,31 @@ class VLLMEngine(GenerationEngine):
         attention_block_sizes, blocks_per_state, num_running_states = [], 0, 0
         for kv_cache_group in kv_cache_config.kv_cache_groups:
             spec = kv_cache_group.kv_cache_spec
-            if isinstance(spec, FullAttentionSpec):
+            if isinstance(spec, AttentionSpec):
                 attention_block_sizes.append(spec.block_size)
-            elif isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align":
+            elif isinstance(spec, MambaSpec):
+                params = kv_cache_group.manager_config.params
+                if (
+                    not isinstance(params, MambaManager.Params)
+                    or not params.enable_prefix_caching
+                ):
+                    raise ValueError(
+                        f"Admission can't count vLLM's {type(spec).__name__} KV cache "
+                        f"group (layers {kv_cache_group.layer_names}); it counts full "
+                        "attention and prefix-cached Mamba"
+                    )
                 blocks_per_state += 1
                 num_request_blocks = (
-                    2 + spec.num_speculative_blocks + spec.num_prefill_checkpoint_blocks
+                    2
+                    + params.num_speculative_blocks
+                    + params.num_prefill_checkpoint_blocks
                 )
                 num_running_states = max(num_running_states, num_request_blocks + 1)
             else:
                 raise ValueError(
                     f"Admission can't count vLLM's {type(spec).__name__} KV cache group "
                     f"(layers {kv_cache_group.layer_names}); it counts full attention and "
-                    "align-mode Mamba"
+                    "prefix-cached Mamba"
                 )
         num_free_floor_blocks = scheduler.kv_cache_manager.watermark_blocks + sum(
             math.ceil(
