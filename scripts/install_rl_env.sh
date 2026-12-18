@@ -67,11 +67,17 @@ if [[ "$cuda" != cu13* ]]; then
   exit 1
 fi
 
+# Retry git-source installs: uv runs `git fetch` once, so a dropped GitHub
+# connection ("curl 92 ... early EOF") fails the install. HTTP downloads retry in uv.
+retry() {
+  "$@" || (sleep 10 && "$@") || (sleep 20 && "$@") || (sleep 40 && "$@")
+}
+
 cd "$(dirname "$0")/.."
 set -x
 
 if [[ "$skip_base" == "0" ]]; then
-  uv pip install -r requirements.txt -r torchtitan/rl/requirements.txt \
+  retry uv pip install -r requirements.txt -r torchtitan/rl/requirements.txt \
     --constraint "$nvcc_constraint"
 fi
 
@@ -113,7 +119,7 @@ if not all(
 PY
 
 # Not on PyPI; --no-deps keeps them from replacing the nightly torch.
-uv pip install --no-deps \
+retry uv pip install --no-deps \
   "git+https://github.com/meta-pytorch/torchstore.git@main" \
   "git+https://github.com/thinking-machines-lab/batch_invariant_ops.git@main"
 
@@ -173,7 +179,7 @@ if [[ "$install_sglang" == "1" ]]; then
   echo "torchaudio ; sys_platform == 'never'" >> "$overrides"
   # The engine does not use SGLang's Rust extensions: the radix tree falls back
   # to its Python implementation.
-  SGLANG_BUILD_RUST_EXTS=none uv pip install \
+  SGLANG_BUILD_RUST_EXTS=none retry uv pip install \
     "sglang @ git+https://github.com/sgl-project/sglang.git@${sglang_commit}#subdirectory=python" \
     --override "$overrides" --constraint "$nvcc_constraint" --prerelease allow
   rm "$overrides"
