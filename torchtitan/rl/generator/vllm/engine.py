@@ -800,18 +800,18 @@ class VLLMEngine(GenerationEngine):
         kv_cache_config = scheduler.kv_cache_config
         attention_block_sizes, blocks_per_state, num_running_states = [], 0, 0
         for kv_cache_group in kv_cache_config.kv_cache_groups:
-            spec = kv_cache_group.kv_cache_spec
-            if isinstance(spec, AttentionSpec):
-                attention_block_sizes.append(spec.block_size)
-            elif isinstance(spec, MambaSpec):
+            specs = tuple(kv_cache_group.kv_cache_specs.values())
+            if specs and all(isinstance(spec, AttentionSpec) for spec in specs):
+                attention_block_sizes.append(kv_cache_group.block_size)
+            elif specs and all(isinstance(spec, MambaSpec) for spec in specs):
                 params = kv_cache_group.manager_config.params
                 if (
                     not isinstance(params, MambaManager.Params)
                     or not params.enable_prefix_caching
                 ):
                     raise ValueError(
-                        f"Admission can't count vLLM's {type(spec).__name__} KV cache "
-                        f"group (layers {kv_cache_group.layer_names}); it counts full "
+                        f"Admission can't count vLLM's Mamba KV cache group "
+                        f"(layers {list(kv_cache_group.kv_cache_specs)}); it counts full "
                         "attention and prefix-cached Mamba"
                     )
                 blocks_per_state += 1
@@ -822,15 +822,14 @@ class VLLMEngine(GenerationEngine):
                 )
                 num_running_states = max(num_running_states, num_request_blocks + 1)
             else:
+                spec_types = [type(spec).__name__ for spec in specs]
                 raise ValueError(
-                    f"Admission can't count vLLM's {type(spec).__name__} KV cache group "
-                    f"(layers {kv_cache_group.layer_names}); it counts full attention and "
-                    "prefix-cached Mamba"
+                    f"Admission can't count vLLM's {spec_types} KV cache group "
+                    f"(layers {list(kv_cache_group.kv_cache_specs)}); it counts full "
+                    "attention and prefix-cached Mamba"
                 )
         num_free_floor_blocks = scheduler.kv_cache_manager.watermark_blocks + sum(
-            math.ceil(
-                scheduler.max_num_scheduled_tokens / group.kv_cache_spec.block_size
-            )
+            math.ceil(scheduler.max_num_scheduled_tokens / group.block_size)
             for group in kv_cache_config.kv_cache_groups
         )
         usable_blocks = kv_cache_config.num_blocks - 1 - num_free_floor_blocks
