@@ -318,6 +318,18 @@ class TrainingBatchBuilder(Configurable):
         When unset, the trainer uses the microbatch token capacity as the
         CUDA-graph-safe metadata bound without imposing a tighter packing cap.
         """
+        tail_pad_segment_length: int | None = None
+        """Start a new padding segment every this many tokens (capped at
+        ``max_context_length``).
+
+        At 65,536 context with 512, this cuts varlen attention work on tail
+        padding by ~128x vs one 65,536-token padding segment (sum of squared
+        segment lengths) without changing real-token metadata. GDN uses packed
+        ``cu_seqlens``, so very small values add many padding segments.
+        Incompatible with ``max_num_documents``, whose fixed CUDA-graph
+        metadata reserves ``ceil(num_tokens / max_context_length)`` padding
+        segments.
+        """
         rdma_min_tensor_bytes: int | None = 1024
         """Send microbatch tensors of at least this many bytes as RDMA buffers (`RDMAMicrobatch`),
         not in the RPC message:
@@ -337,6 +349,22 @@ class TrainingBatchBuilder(Configurable):
                 raise ValueError("per_sample_pad_multiple must be positive")
             if self.max_num_documents is not None and self.max_num_documents <= 0:
                 raise ValueError("max_num_documents must be positive")
+            if (
+                self.tail_pad_segment_length is not None
+                and self.tail_pad_segment_length < 1
+            ):
+                raise ValueError(
+                    "tail_pad_segment_length must be positive, got "
+                    f"{self.tail_pad_segment_length}"
+                )
+            if (
+                self.tail_pad_segment_length is not None
+                and self.max_num_documents is not None
+            ):
+                raise ValueError(
+                    "tail_pad_segment_length cannot be set with max_num_documents "
+                    f"(got {self.tail_pad_segment_length} and {self.max_num_documents})"
+                )
             if (
                 self.rdma_min_tensor_bytes is not None
                 and self.rdma_min_tensor_bytes < 1
@@ -380,6 +408,11 @@ class TrainingBatchBuilder(Configurable):
         self._replays_kept_sets = replays_kept_sets
         self._per_sample_pad_multiple = config.per_sample_pad_multiple
         self._max_num_documents = config.max_num_documents
+        self._pad_segment_length = (
+            self.seq_len
+            if config.tail_pad_segment_length is None
+            else min(self.seq_len, config.tail_pad_segment_length)
+        )
         self._num_mtp_layers = config.num_mtp_layers
         self._build_mrope_positions = build_mrope_positions
         self._num_prompts_per_train_step = num_prompts_per_train_step
@@ -763,8 +796,8 @@ class TrainingBatchBuilder(Configurable):
         """Estimate document and tail-padding attention as squared lengths.
 
         ``packed_attention_cost`` of the bin's samples: padding positions reset
-        at ``seq_len``, so even an empty bin costs
-        ``(T // seq_len) * seq_len**2 + (T % seq_len)**2``.
+        every ``_pad_segment_length`` (``p``), so even an empty bin costs
+        ``(T // p) * p**2 + (T % p)**2``.
         """
         # TODO(rl): Account for hybrid sliding-window or linear-attention layers, and for
         #   vision encoder work (distinct images per bin), which image affinity concentrates.
@@ -772,6 +805,7 @@ class TrainingBatchBuilder(Configurable):
             [self.num_tokens_to_pack(sample) for sample in training_samples],
             num_tokens=self._num_tokens_per_microbatch,
             max_context_length=self.seq_len,
+            tail_pad_segment_length=self._pad_segment_length,
         )
 
     def _pack_with_lpt(
@@ -781,15 +815,17 @@ class TrainingBatchBuilder(Configurable):
         target_num_bins: int,
     ) -> list[list[TrainingSample]] | None:
         """Put longest samples first into a feasible bin that already holds one of their
-        images, else into the highest-workload feasible bin.
+        images, else into the bin that best balances attention workload.
 
         Image affinity lets the trainer encode the images of a GRPO group in fewer
         microbatches (step 1 in `_pack_image_inputs`'s example).
-        Adding a sample cannot increase padding-aware attention work. Break
-        workload ties by fewer packed tokens to spread full-length documents
-        whose work exactly replaces one padding segment.
-        Return None if token or document capacity blocks a sample; the caller
-        then discards this partial assignment and uses the FFD fallback.
+        Samples up to ``_pad_segment_length`` never increase padding-aware attention work,
+        so they go to the highest-workload bin; longer samples raise workload above chunked
+        padding, so they go to the lowest-workload bin. Break ties by fewer packed tokens
+        to spread documents of exactly ``_pad_segment_length`` tokens, whose work exactly
+        replaces one padding segment.
+        Return None if token or document capacity blocks a sample; the caller then
+        discards this partial assignment and uses the FFD fallback.
         """
         num_tokens_per_bin = self._num_tokens_per_microbatch
         bins: list[list[TrainingSample]] = [[] for _ in range(target_num_bins)]
@@ -800,6 +836,7 @@ class TrainingBatchBuilder(Configurable):
         for sample in ordered_samples:
             num_tokens = self.num_tokens_to_pack(sample)
             image_hashes = {image.hash_value for image in sample.images}
+            sign = -1 if num_tokens > self._pad_segment_length else 1
             destination = max(
                 (
                     index
@@ -810,11 +847,11 @@ class TrainingBatchBuilder(Configurable):
                         or len(bin_) < self._max_num_documents
                     )
                 ),
-                # False for every bin when a sample has no images, so text samples pick
-                # the same bin as before.
+                # False for every bin when a sample has no images, so text samples
+                # balance by workload and token count only.
                 key=lambda index: (
                     not image_hashes.isdisjoint(bin_image_hashes[index]),
-                    bin_workloads[index],
+                    sign * bin_workloads[index],
                     -bin_num_tokens[index],
                 ),
                 default=None,
@@ -986,6 +1023,7 @@ class TrainingBatchBuilder(Configurable):
             fill_values=pad_values,
             dtypes=_DTYPES,
             pin_memory=False,
+            tail_pad_segment_length=self._pad_segment_length,
         )
         generator_logprobs = packed["generator_logprobs"]
         loss_mask = packed["loss_mask"]

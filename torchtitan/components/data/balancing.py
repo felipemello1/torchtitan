@@ -125,16 +125,32 @@ def _positions_segment_lengths(positions: torch.Tensor) -> list[int]:
 
 
 def packed_attention_cost(
-    document_lengths: Sequence[int], *, num_tokens: int, max_context_length: int
+    document_lengths: Sequence[int],
+    *,
+    num_tokens: int,
+    max_context_length: int,
+    tail_pad_segment_length: int | None = None,
 ) -> int:
     """Attention cost of documents packed into ``num_tokens``, then padding.
 
     The sum of squared attention segment lengths, with the segments built from
-    lengths: the documents plus a padding tail cut every ``max_context_length``.
+    lengths: the documents plus a padding tail cut every
+    ``min(max_context_length, tail_pad_segment_length)`` (or
+    ``max_context_length`` when ``tail_pad_segment_length`` is ``None``).
     For packing decisions made before a microbatch exists (RL's training batch builder).
     """
+    if tail_pad_segment_length is not None and tail_pad_segment_length < 1:
+        raise ValueError(
+            "tail_pad_segment_length must be positive, got "
+            f"{tail_pad_segment_length}"
+        )
+    pad_segment_length = (
+        max_context_length
+        if tail_pad_segment_length is None
+        else min(max_context_length, tail_pad_segment_length)
+    )
     tail = _padding_segment_lengths(
-        num_tokens - sum(document_lengths), max_context_length
+        num_tokens - sum(document_lengths), pad_segment_length
     )
     return _attention_cost([*document_lengths, *tail])
 
