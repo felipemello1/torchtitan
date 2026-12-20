@@ -131,13 +131,11 @@ def packed_attention_cost(
     max_context_length: int,
     tail_pad_segment_length: int | None = None,
 ) -> int:
-    """Attention cost of documents packed into ``num_tokens``, then padding.
+    """Sum of squared attention segment lengths for packed docs plus tail padding.
 
-    The sum of squared attention segment lengths, with the segments built from
-    lengths: the documents plus a padding tail cut every
-    ``min(max_context_length, tail_pad_segment_length)`` (or
-    ``max_context_length`` when ``tail_pad_segment_length`` is ``None``).
-    For packing decisions made before a microbatch exists (RL's training batch builder).
+    Example (num_tokens=1024, max_context_length=1024, docs=[256]):
+        tail_pad_segment_length=None  -> segments [256, 768]           -> 655,360
+        tail_pad_segment_length=256   -> segments [256, 256, 256, 256] -> 262,144
     """
     if tail_pad_segment_length is not None and tail_pad_segment_length < 1:
         raise ValueError(

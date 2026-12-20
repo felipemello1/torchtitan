@@ -814,18 +814,14 @@ class TrainingBatchBuilder(Configurable):
         *,
         target_num_bins: int,
     ) -> list[list[TrainingSample]] | None:
-        """Put longest samples first into a feasible bin that already holds one of their
-        images, else into the bin that best balances attention workload.
+        """Pack longest samples first into ``target_num_bins`` bins, or return ``None``.
 
-        Image affinity lets the trainer encode the images of a GRPO group in fewer
-        microbatches (step 1 in `_pack_image_inputs`'s example).
-        Samples up to ``_pad_segment_length`` never increase padding-aware attention work,
-        so they go to the highest-workload bin; longer samples raise workload above chunked
-        padding, so they go to the lowest-workload bin. Break ties by fewer packed tokens
-        to spread documents of exactly ``_pad_segment_length`` tokens, whose work exactly
-        replaces one padding segment.
-        Return None if token or document capacity blocks a sample; the caller then
-        discards this partial assignment and uses the FFD fallback.
+        Prefers a feasible bin that already shares an image (step 1 in
+        ``_pack_image_inputs``), then balances attention workload with tie-break
+        by fewer packed tokens:
+
+            num_tokens > _pad_segment_length   -> lowest-workload bin (adds work)
+            num_tokens <= _pad_segment_length  -> highest-workload bin (reduces work)
         """
         num_tokens_per_bin = self._num_tokens_per_microbatch
         bins: list[list[TrainingSample]] = [[] for _ in range(target_num_bins)]
