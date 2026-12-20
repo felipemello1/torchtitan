@@ -37,6 +37,38 @@ class FullyShardConfig(StorageShardingConfig):
     """PyTorch's FSDP2 ``fully_shard``, configured by the fields of
     ``StorageShardingConfig``."""
 
+    def validate_model(
+        self,
+        model_config,
+        *,
+        parallelism,
+        training,
+        debug,
+    ) -> None:
+        del model_config, training, debug
+        if not self.defer_gradient_reduction:
+            return
+        if parallelism.pipeline_parallel_degree > 1 and (
+            self.defer_gradient_reduction_scope != "all"
+            or self.reshard_after_backward_when_deferring
+        ):
+            raise ValueError(
+                "parallelism.storage_sharding.defer_gradient_reduction_scope="
+                f"{self.defer_gradient_reduction_scope!r} and "
+                "reshard_after_backward_when_deferring="
+                f"{self.reshard_after_backward_when_deferring} are not supported "
+                "with pipeline_parallel_degree > 1"
+            )
+        if (
+            self.defer_gradient_reduction_scope == "routed_experts"
+            and parallelism.expert_parallel_degree <= 1
+        ):
+            raise ValueError(
+                "parallelism.storage_sharding.defer_gradient_reduction_scope="
+                "'routed_experts' requires expert_parallel_degree > 1 so routed "
+                "experts live in dedicated FSDP parameter groups"
+            )
+
     def apply_to_decoder(
         self,
         model: Decoder,

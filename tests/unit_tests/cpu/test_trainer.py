@@ -451,7 +451,7 @@ def test_forward_backward_runs_whole_accumulation(
     )
     engine.config = SimpleNamespace(
         parallelism=SimpleNamespace(
-            storage_sharding=SimpleNamespace(
+            storage_sharding=FullyShardConfig(
                 defer_gradient_reduction=False,
                 reshard_after_forward="default",
             ),
@@ -669,7 +669,7 @@ def test_training_engine_configures_gradient_accumulation_accelerator_graph(
                 ),
                 parallelism=SimpleNamespace(
                     enable_sequence_parallel=False,
-                    storage_sharding=SimpleNamespace(
+                    storage_sharding=FullyShardConfig(
                         defer_gradient_reduction=True,
                         reshard_after_forward="never",
                     ),
@@ -731,7 +731,7 @@ def test_training_engine_replays_one_accelerator_graph_per_microbatch_group() ->
                     disable_accelerator_graphs=False,
                 ),
                 parallelism=SimpleNamespace(
-                    storage_sharding=SimpleNamespace(defer_gradient_reduction=False),
+                    storage_sharding=FullyShardConfig(defer_gradient_reduction=False),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -790,7 +790,7 @@ def test_training_engine_skips_gradient_accumulation_graph_when_unsupported() ->
                 ),
                 parallelism=SimpleNamespace(
                     enable_sequence_parallel=False,
-                    storage_sharding=SimpleNamespace(defer_gradient_reduction=False),
+                    storage_sharding=FullyShardConfig(defer_gradient_reduction=False),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -1211,7 +1211,7 @@ def test_engine_prepares_pp_metadata_before_accelerator_graph(
             preprocess_microbatch_groups_lazily=False,
         ),
         parallelism=SimpleNamespace(
-            storage_sharding=SimpleNamespace(defer_gradient_reduction=False)
+            storage_sharding=FullyShardConfig(defer_gradient_reduction=False)
         ),
         debug=SimpleNamespace(spmd_typechecking=False),
     )
@@ -1270,7 +1270,7 @@ def test_engine_replay_checks_whole_accumulation() -> None:
             num_tokens_per_microbatch_per_dp_rank=1,
         ),
         parallelism=SimpleNamespace(
-            storage_sharding=SimpleNamespace(
+            storage_sharding=FullyShardConfig(
                 defer_gradient_reduction=False,
                 reshard_after_forward="default",
             ),
@@ -1340,7 +1340,7 @@ def test_replay_failure_propagates_from_engine():
             disable_accelerator_graphs=True, preprocess_microbatch_groups_lazily=False
         ),
         parallelism=SimpleNamespace(
-            storage_sharding=SimpleNamespace(
+            storage_sharding=FullyShardConfig(
                 defer_gradient_reduction=False,
                 reshard_after_forward="default",
             ),
@@ -1515,7 +1515,7 @@ def test_accelerator_graph_accumulation_supports_eager_gradient_reduction() -> N
                 ),
                 sdc_replayer=None,
                 parallelism=SimpleNamespace(
-                    storage_sharding=SimpleNamespace(
+                    storage_sharding=FullyShardConfig(
                         defer_gradient_reduction=False,
                         reshard_after_forward="never",
                     ),
@@ -1542,6 +1542,8 @@ def test_accelerator_graph_accumulation_supports_eager_gradient_reduction() -> N
         [(), ()],
         torch.tensor(2),
         defer_fsdp_gradient_reduction=False,
+        defer_fsdp_gradient_reduction_scope="all",
+        reshard_after_backward_when_deferring=False,
     )
 
 
@@ -1563,7 +1565,7 @@ def test_initialize_forward_backward_uses_eager_fsdp_reduction_config(
                     preprocess_microbatch_groups_lazily=lazily,
                 ),
                 parallelism=SimpleNamespace(
-                    storage_sharding=SimpleNamespace(
+                    storage_sharding=FullyShardConfig(
                         defer_gradient_reduction=configured_defer,
                         reshard_after_forward="default",
                     ),

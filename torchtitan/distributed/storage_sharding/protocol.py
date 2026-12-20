@@ -40,11 +40,18 @@ if TYPE_CHECKING:
     from torchtitan.models.base.model import BaseModel
     from torchtitan.models.common.decoder import Decoder
 
-__all__ = ["StorageShardingConfig", "SymmMemScope"]
+__all__ = [
+    "DeferGradientReductionScope",
+    "StorageShardingConfig",
+    "SymmMemScope",
+]
 
 
 SymmMemScope: TypeAlias = Literal["all", "dense", None]
 _SYMM_MEM_SCOPES = get_args(SymmMemScope)
+
+DeferGradientReductionScope: TypeAlias = Literal["all", "routed_experts"]
+_DEFER_GRADIENT_REDUCTION_SCOPES = get_args(DeferGradientReductionScope)
 
 
 @dataclass(kw_only=True, slots=True)
@@ -72,6 +79,26 @@ class StorageShardingConfig(ABC):
 
     defer_gradient_reduction: bool = False
     """Defer FSDP gradient reduction until the last accumulation step."""
+
+    defer_gradient_reduction_scope: DeferGradientReductionScope = "all"
+    """Which FSDP parameter groups defer gradient reduction.
+
+    Requires ``defer_gradient_reduction=True``. ``"routed_experts"`` also
+    requires ``expert_parallel_degree > 1`` so routed experts live in their own
+    FSDP groups.
+
+    Example (MoE with EP > 1):
+        "all"             defers dense and routed-expert gradient reductions
+        "routed_experts"  defers routed-expert groups only; dense reduces per MB
+    """
+
+    reshard_after_backward_when_deferring: bool = False
+    """Reshard weights after each non-final backward when deferring reductions.
+
+    Requires ``defer_gradient_reduction=True``. Trades extra pre-backward
+    all-gathers for freeing unsharded parameter copies between microbatches
+    while unsharded gradients stay accumulated until the final microbatch.
+    """
 
     enable_cpu_offloading: bool = False
     """
@@ -104,6 +131,21 @@ class StorageShardingConfig(ABC):
     """
 
     def __post_init__(self) -> None:
+        if self.defer_gradient_reduction_scope not in _DEFER_GRADIENT_REDUCTION_SCOPES:
+            raise ValueError(
+                "parallelism.storage_sharding.defer_gradient_reduction_scope must be "
+                f"one of: {list(_DEFER_GRADIENT_REDUCTION_SCOPES)} "
+                f"(got {self.defer_gradient_reduction_scope!r})"
+            )
+        if not self.defer_gradient_reduction and (
+            self.defer_gradient_reduction_scope != "all"
+            or self.reshard_after_backward_when_deferring
+        ):
+            raise ValueError(
+                "parallelism.storage_sharding.defer_gradient_reduction_scope and "
+                "reshard_after_backward_when_deferring require "
+                "defer_gradient_reduction=True"
+            )
         if self.symm_mem_scope not in _SYMM_MEM_SCOPES:
             raise ValueError(
                 "parallelism.storage_sharding.symm_mem_scope must be one of: "

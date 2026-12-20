@@ -47,8 +47,14 @@ from torchtitan.distributed.activation_remat import (
 )
 from torchtitan.distributed.batch_invariant import set_batch_invariance
 from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype_
+from torchtitan.distributed.fsdp_lifecycle import (
+    configure_fsdp_deferred_gradient_reduction,
+)
 from torchtitan.distributed.pipeline_parallel import (
     prepare_pipeline_schedule_for_accelerator_graph,
+)
+from torchtitan.distributed.storage_sharding.protocol import (
+    DeferGradientReductionScope,
 )
 from torchtitan.models.base import BaseModel
 from torchtitan.models.base.model import FlopsEstimator
@@ -610,10 +616,15 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 (1,), -1.0, device=self.device
             )
 
+        storage_sharding = self.config.parallelism.storage_sharding
         eager_forward_backward_fn = partial(
             self._forward_backward_body,
-            defer_fsdp_gradient_reduction=(
-                self.config.parallelism.storage_sharding.defer_gradient_reduction
+            defer_fsdp_gradient_reduction=storage_sharding.defer_gradient_reduction,
+            defer_fsdp_gradient_reduction_scope=(
+                storage_sharding.defer_gradient_reduction_scope
+            ),
+            reshard_after_backward_when_deferring=(
+                storage_sharding.reshard_after_backward_when_deferring
             ),
         )
         self._run_forward_backward = eager_forward_backward_fn
@@ -836,6 +847,8 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         global_loss_token_counts: torch.Tensor,
         *,
         defer_fsdp_gradient_reduction: bool,
+        defer_fsdp_gradient_reduction_scope: DeferGradientReductionScope = "all",
+        reshard_after_backward_when_deferring: bool = False,
         preprocess_microbatch_groups_lazily: bool = False,
     ) -> LossAndMetrics:
         """Run all microbatch groups in one graphable call."""
@@ -881,10 +894,12 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 )
             else:
                 if defer_fsdp_gradient_reduction:
-                    fsdp_root = cast(FSDPModule, self.model_parts[0])
-                    fsdp_root.set_is_last_backward(is_last_accumulation_step)
-                    fsdp_root.set_reshard_after_backward(is_last_accumulation_step)
-                    fsdp_root.set_requires_gradient_sync(is_last_accumulation_step)
+                    configure_fsdp_deferred_gradient_reduction(
+                        cast(FSDPModule, self.model_parts[0]),
+                        is_last_backward=is_last_accumulation_step,
+                        reshard_after_backward=reshard_after_backward_when_deferring,
+                        scope=defer_fsdp_gradient_reduction_scope,
+                    )
                 inputs, labels, model_kwargs, loss_kwargs = prepared_inputs
                 loss = self._non_pp_forward_backward_microbatch(
                     inputs=inputs,

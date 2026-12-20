@@ -16,6 +16,11 @@ from torch.distributed.fsdp import FSDPModule
 from torch.distributed.fsdp._fully_shard._fsdp_common import FSDPMeshInfo
 from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 
+from torchtitan.distributed.storage_sharding.protocol import (
+    DeferGradientReductionScope,
+)
+from torchtitan.models.common.moe.moe import RoutedExperts
+
 
 class _GroupPolicy(NamedTuple):
     group: FSDPParamGroup
@@ -155,3 +160,61 @@ def fsdp_partial_backwards(
                 # Reshard releases weights; the autograd leaf retains gradients
                 # until outer backward or caller finalization reduces them.
                 policy.group.reshard()
+
+
+def configure_fsdp_deferred_gradient_reduction(
+    model: FSDPModule,
+    *,
+    is_last_backward: bool,
+    reshard_after_backward: bool,
+    scope: DeferGradientReductionScope = "all",
+) -> None:
+    """Configure FSDP2 per-microbatch gradient reduction and reshard policy.
+
+    Example (non-final microbatch, ``is_last_backward=False``):
+        scope="all", reshard=False             -> all groups defer; weights stay unsharded
+        scope="all", reshard=True              -> all groups defer; weights reshard after bwd
+        scope="routed_experts", reshard=True   -> routed groups defer; dense reduces; weights reshard
+    """
+    model.set_is_last_backward(is_last_backward)
+    model.set_reshard_after_backward(
+        True if reshard_after_backward else is_last_backward
+    )
+    if scope == "all":
+        model.set_requires_gradient_sync(is_last_backward)
+        return
+
+    # TODO: Use a public FSDP2 per-group gradient-sync API once upstream adds one.
+    # https://github.com/pytorch/pytorch/issues/203177
+    state = model._get_fsdp_state()
+    state._lazy_init()
+    cached = getattr(model, "_cached_routed_expert_fsdp_groups", None)
+    if cached is None:
+        routed_params = {
+            param
+            for submodule in cast(nn.Module, model).modules()
+            if isinstance(submodule, RoutedExperts)
+            for param in submodule.parameters()
+        }
+        all_groups = [
+            group
+            for owner in state._state_ctx.all_states
+            for group in owner._fsdp_param_groups
+        ]
+        routed_groups = frozenset(
+            group
+            for group in all_groups
+            if group.fsdp_params
+            and all(fp.sharded_param in routed_params for fp in group.fsdp_params)
+        )
+        if not routed_groups:
+            raise ValueError(
+                "defer_gradient_reduction_scope='routed_experts' matched no "
+                "dedicated RoutedExperts FSDP parameter groups"
+            )
+        cached = (all_groups, routed_groups)
+        setattr(model, "_cached_routed_expert_fsdp_groups", cached)
+
+    all_groups, routed_groups = cached
+    for group in all_groups:
+        group.reduce_grads = is_last_backward if group in routed_groups else True
