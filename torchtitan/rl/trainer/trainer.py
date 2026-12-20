@@ -173,7 +173,7 @@ class Trainer(Configurable):
         if (
             config.static_eplb_plan_path is not None
             and config.checkpointer is not None
-            and getattr(config.checkpointer, "model_param_checkpoint_type_map", None)
+            and config.checkpointer.model_param_checkpoint_type_map is not None
         ):
             raise ValueError(
                 "static_eplb_plan_path cannot be combined with "
