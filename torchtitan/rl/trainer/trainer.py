@@ -24,6 +24,7 @@ from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.models.base.model import BaseModel
 from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
+from torchtitan.models.common.moe.eplb import apply_static_eplb_permutation
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
@@ -94,6 +95,13 @@ class Trainer(Configurable):
         model: BaseModel.Config
         """Trainer model config, built for ``parallelism``."""
 
+        static_eplb_plan_path: str | None = None
+        """Optional path to a ``torch.save`` static EPLB plan holding
+        ``phys_to_logical`` (``[num_layers, num_experts]``). Permutes every
+        expert-indexed tensor of each MoE (router gate, ``expert_bias_E``,
+        routed experts) once on a fresh start (step 0) before initial weight
+        sync. Incompatible with ``model_param_checkpoint_type_map``."""
+
     def __init__(
         self,
         config: Config,
@@ -161,6 +169,41 @@ class Trainer(Configurable):
         )
 
         engine.load_checkpoint()
+        # Reject mixed BASE (unpermuted) + folder (permuted) resume layouts.
+        if (
+            config.static_eplb_plan_path is not None
+            and config.checkpointer is not None
+            and config.checkpointer.model_param_checkpoint_type_map is not None
+        ):
+            raise ValueError(
+                "static_eplb_plan_path cannot be combined with "
+                "checkpointer.model_param_checkpoint_type_map because BASE "
+                "parameters would resume unpermuted alongside permuted experts"
+            )
+        # Only permute on a fresh base-checkpoint start: a resumed checkpoint
+        # already stores permuted weights and aligned optimizer states.
+        if config.static_eplb_plan_path is not None and engine.num_completed_steps == 0:
+            plan = torch.load(
+                config.static_eplb_plan_path, map_location="cpu", weights_only=True
+            )
+            if isinstance(plan, dict):
+                if "phys_to_logical" not in plan:
+                    raise ValueError(
+                        f"Static EPLB plan at {config.static_eplb_plan_path!r} "
+                        "must contain 'phys_to_logical'"
+                    )
+                phys_to_logical = plan["phys_to_logical"]
+            elif isinstance(plan, torch.Tensor):
+                phys_to_logical = plan
+            else:
+                raise ValueError(
+                    f"Static EPLB plan at {config.static_eplb_plan_path!r} must be a "
+                    f"tensor or dict, got {type(plan).__name__}"
+                )
+            apply_static_eplb_permutation(engine.model_parts, phys_to_logical)
+            if engine.device.type != "cpu":
+                # Ensure in-place DTensor copies complete before initial weight sync.
+                torch.accelerator.synchronize(engine.device)
         if engine.device.type == "cpu":
             self._push_model_state_dict_stream = None
         else:
@@ -217,7 +260,11 @@ class Trainer(Configurable):
         the final teardown. Destroying it from this endpoint can race with mesh
         shutdown and hang at process exit.
         """
-        self.engine.close()
+        try:
+            if self._model_state_dict_transport is not None:
+                await self._model_state_dict_transport.close()
+        finally:
+            self.engine.close()
         logger.debug("Trainer close requested; ProcMesh.stop owns PG teardown.")
 
     async def sync_log_step(self, step: int, relative_step: int | None = None) -> None:
@@ -473,18 +520,18 @@ class Trainer(Configurable):
 
         With a ``ModelStateDictTransport``, the push instead stages the tensors in
         its pinned staging buffer, which generators read directly; the same
-        ordering applies, and the next push overwrites the staging buffer.
-        Staging enqueues its copies on the push stream from this thread; only
-        the wait for them is off the event loop.
+        ordering applies, and the next push overwrites the staging buffer. With
+        ``ModelStateDictDeltaTransport``, later pushes also stage the words that
+        changed since the preceding push, which generators read instead and apply
+        when they load. The transport stages on the push stream and waits off the
+        event loop.
         """
         transport = self._model_state_dict_transport
         if transport is not None:
-            stream = self._push_model_state_dict_stream
-            with stream if stream is not None else nullcontext():
-                transport.stage(self._trainable_model_state_dict())
-            # Generators read the staging buffer outside stream order.
-            if stream is not None:
-                await asyncio.to_thread(stream.synchronize)
+            await transport.prepare_transfer(
+                self._trainable_model_state_dict(),
+                stream=self._push_model_state_dict_stream,
+            )
             return
         model_state_dict = self._trainable_model_state_dict()
         await asyncio.to_thread(
