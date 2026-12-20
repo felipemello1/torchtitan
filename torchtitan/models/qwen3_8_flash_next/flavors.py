@@ -18,6 +18,7 @@ from torchtitan.config import derive
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common import (
+    ColumnParallelLinear,
     Conv1d,
     GELU,
     Identity,
@@ -52,7 +53,7 @@ from torchtitan.models.qwen3_5.flavors import (
     make_qwen35_vision_encoder_config,
 )
 from torchtitan.models.qwen3_5.model import OffsetRMSNorm
-from torchtitan.models.qwen3_5.moe import SigmoidGatedFeedForward
+from torchtitan.models.qwen3_5.moe import ScalarGateLinear, SigmoidGatedFeedForward
 from torchtitan.models.qwen3_5.sharding import (
     attention_sharding_config,
     gated_rms_norm_sharding_config,
@@ -217,13 +218,14 @@ def _ple_config(
 
 
 def _shared_experts_config(*, dim, hidden_dim, layer_id, enable_sp):
+    w13_cls = ColumnParallelLinear.Config if enable_sp else Linear.Config
     return SigmoidGatedFeedForward.Config(
-        w13=Linear.Config(
+        w13=w13_cls(
             in_features=dim,
             out_features=hidden_dim,
             num_linears=2,
             param_init=fused_gate_up_param_init(_LINEAR_INIT, _LINEAR_INIT),
-            sharding_config=sigmoid_gated_w13_sharding_config(),
+            sharding_config=sigmoid_gated_w13_sharding_config(enable_sp=enable_sp),
         ),
         w2=make_shared_expert_down_proj_config(
             in_features=hidden_dim,
@@ -231,11 +233,11 @@ def _shared_experts_config(*, dim, hidden_dim, layer_id, enable_sp):
             param_init=_depth_init(layer_id),
             enable_sp=enable_sp,
         ),
-        gate=Linear.Config(
+        gate=ScalarGateLinear.Config(
             in_features=dim,
             out_features=1,
             param_init=_LINEAR_INIT,
-            sharding_config=sigmoid_gate_sharding_config(),
+            sharding_config=sigmoid_gate_sharding_config(enable_sp=enable_sp),
         ),
         sharding_config=shared_experts_sharding_config(enable_sp=enable_sp),
     )

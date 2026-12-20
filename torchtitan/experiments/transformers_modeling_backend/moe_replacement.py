@@ -522,30 +522,35 @@ def _build_moe_config(params: dict, *, enable_sp: bool, enable_ep: bool) -> MoE.
         if shared_info["has_sigmoid_gate"]:
             # Import only for the Qwen3.5 topology so unrelated HF models do
             # not load Qwen3.5's optional model dependencies.
-            from torchtitan.models.qwen3_5.moe import SigmoidGatedFeedForward
+            from torchtitan.models.common.linear import ColumnParallelLinear
+            from torchtitan.models.qwen3_5.moe import (
+                ScalarGateLinear,
+                SigmoidGatedFeedForward,
+            )
             from torchtitan.models.qwen3_5.sharding import (
                 sigmoid_gate_sharding_config,
                 sigmoid_gated_w13_sharding_config,
             )
 
+            w13_cls = ColumnParallelLinear.Config if enable_sp else Linear.Config
             shared_experts = SigmoidGatedFeedForward.Config(
-                # The enclosing MoE gathers once because w13 and the sigmoid
-                # gate consume the same input.
-                w13=Linear.Config(
+                w13=w13_cls(
                     in_features=shared_info["dim"],
                     out_features=shared_info["hidden_dim"],
                     num_linears=2,
                     param_init=fused_gate_up_param_init(_LINEAR_INIT, _LINEAR_INIT),
-                    sharding_config=sigmoid_gated_w13_sharding_config(),
+                    sharding_config=sigmoid_gated_w13_sharding_config(
+                        enable_sp=enable_sp
+                    ),
                 ),
                 w2=ffn_config.w2,
                 activation_fn=ffn_config.activation_fn,
-                gate=Linear.Config(
+                gate=ScalarGateLinear.Config(
                     in_features=shared_info["dim"],
                     out_features=1,
                     bias=False,
                     param_init=_LINEAR_INIT,
-                    sharding_config=sigmoid_gate_sharding_config(),
+                    sharding_config=sigmoid_gate_sharding_config(enable_sp=enable_sp),
                 ),
                 sharding_config=shared_experts_sharding_config(enable_sp=enable_sp),
             )

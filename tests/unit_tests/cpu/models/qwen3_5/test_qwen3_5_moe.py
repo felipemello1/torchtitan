@@ -10,12 +10,16 @@ from unittest.mock import ANY, call, patch
 import spmd_types as spmd
 import torch
 
-from torchtitan.models.common.linear import Linear, RowParallelLinear
-from torchtitan.models.qwen3_5.moe import SigmoidGatedFeedForward
+from torchtitan.models.common.linear import (
+    ColumnParallelLinear,
+    Linear,
+    RowParallelLinear,
+)
+from torchtitan.models.qwen3_5.moe import ScalarGateLinear, SigmoidGatedFeedForward
 
 
 class TestSigmoidGatedFeedForward(unittest.TestCase):
-    def test_shared_input_is_gathered_once_before_the_projection_regions(self):
+    def test_sp_runs_gate_on_shard_and_gathers_in_w13(self):
         x_TD = torch.randn(4, 4)
         tp_group = object()
 
@@ -35,7 +39,7 @@ class TestSigmoidGatedFeedForward(unittest.TestCase):
             ),
             (
                 True,
-                ["linear", "linear", "linear", "tp_reduce"],
+                ["tp_gather", "linear", "linear", "linear", "tp_reduce"],
                 [
                     call(
                         x_TD,
@@ -54,15 +58,22 @@ class TestSigmoidGatedFeedForward(unittest.TestCase):
                 ],
             ),
         ):
+            w13_config = (
+                ColumnParallelLinear.Config(
+                    in_features=4, out_features=8, num_linears=2
+                )
+                if sp_enabled
+                else Linear.Config(in_features=4, out_features=8, num_linears=2)
+            )
             w2_config = (
                 RowParallelLinear.Config(in_features=8, out_features=4)
                 if sp_enabled
                 else Linear.Config(in_features=8, out_features=4)
             )
             shared_expert = SigmoidGatedFeedForward.Config(
-                w13=Linear.Config(in_features=4, out_features=8, num_linears=2),
+                w13=w13_config,
                 w2=w2_config,
-                gate=Linear.Config(in_features=4, out_features=1),
+                gate=ScalarGateLinear.Config(in_features=4, out_features=1),
             ).build()
             with (
                 self.subTest(sp_enabled=sp_enabled),

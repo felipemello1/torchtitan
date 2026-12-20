@@ -21,7 +21,7 @@ from torchtitan.distributed.spmd_types import (
     spmd_sparse_mesh,
 )
 from torchtitan.models.common.feed_forward import DenseFeedForward
-from torchtitan.models.common.linear import ColumnParallelLinear, Linear
+from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.linear.inplace_wgrad_accum import (
     reject_inplace_wgrad_accum,
 )
@@ -124,19 +124,7 @@ class SigmoidGatedFeedForward(DenseFeedForward):
             # Gate runs directly on the local S(0) shard (1/TP rows, no R->S(0)
             # slice). ColumnParallelLinear w13 owns its own all-gather (or async
             # all-gather matmul under AsyncTensorParallelTransform).
-            gate_out_T1 = self.gate(x_TD)
-            if isinstance(self.w13, ColumnParallelLinear):
-                gate_up_T2F = self.w13(x_TD)
-            else:
-                x_gathered = spmd.redistribute(
-                    x_TD,
-                    tp_group,
-                    src=spmd.S(0),
-                    dst=spmd.R,
-                    backward_options={"op_dtype": x_TD.dtype},
-                )
-                gate_up_T2F = self.w13(x_gathered)
-            return gate_up_T2F, gate_out_T1
+            return self.w13(x_TD), self.gate(x_TD)
 
         if ep_enabled and tp_group is not None:
             x_TD = spmd.redistribute(
