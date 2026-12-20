@@ -30,9 +30,9 @@ from torchtitan.components.data.padding import (
     pack_microbatch_fields,
 )
 from torchtitan.components.data.types import TokenizedTrainingMicrobatch
-from torchtitan.models.common.mtp import get_mtp_token_counts
 
 from torchtitan.config import Configurable
+from torchtitan.models.common.mtp import get_mtp_token_counts
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import PromptImage, RolloutGroup
@@ -41,10 +41,7 @@ from torchtitan.rl.trainer.training_sample_builder import (
     TrainingSampleBuilder,
     TrainingSampleGroup,
 )
-from torchtitan.rl.transport.rdma_microbatch import (
-    RDMAMicrobatch,
-    RegisterRDMAMicrobatch,
-)
+from torchtitan.rl.transport.rdma_microbatch import RDMAMicrobatch
 from torchtitan.tools.utils import round_up
 
 logger = logging.getLogger(__name__)
@@ -294,16 +291,13 @@ class TrainingBatchBuilder(Configurable):
             temperature=1.0,
             num_topk_logprobs=0,
             replays_kept_sets=False,
-            register_rdma_microbatch=MonarchRDMAMicrobatch.register,
         )
         pending, _ = training_batch_builder.add_training_samples(training_sample_group=group0)
         batch, _ = training_batch_builder.add_training_samples(training_sample_group=group1)
         # pending is None; batch.microbatch_groups: [num_groups][1][2 ranks];
         # each RDMAMicrobatch reads back a TrainingMicrobatch with input: [256 tokens]
 
-    Unless `rdma_min_tensor_bytes` is None, it returns `RDMAMicrobatch`es registered with
-    `register_rdma_microbatch`, the actor system's RDMA registration (e.g.
-    `MonarchRDMAMicrobatch.register`), which is then required.
+    With `rdma_min_tensor_bytes` set, it returns `RDMAMicrobatch`es read over NIXL.
 
     With `vision_processor` (`Controller.Config.vision_processor`, the one the renderer and
     the generator use), it packs the samples' images as model inputs: each image token's row
@@ -324,16 +318,26 @@ class TrainingBatchBuilder(Configurable):
         When unset, the trainer uses the microbatch token capacity as the
         CUDA-graph-safe metadata bound without imposing a tighter packing cap.
         """
+        tail_pad_segment_length: int | None = None
+        """Start a new padding segment every this many tokens (capped at
+        ``max_context_length``).
+
+        At 65,536 context with 512, this cuts varlen attention work on tail
+        padding by ~128x vs one 65,536-token padding segment (sum of squared
+        segment lengths) without changing real-token metadata. GDN uses packed
+        ``cu_seqlens``, so very small values add many padding segments.
+        Incompatible with ``max_num_documents``, whose fixed CUDA-graph
+        metadata reserves ``ceil(num_tokens / max_context_length)`` padding
+        segments.
+        """
         rdma_min_tensor_bytes: int | None = 1024
-        """Send microbatch tensors of at least this many bytes as RDMA buffers (the actor system's
-        `RDMAMicrobatch`), not in the RPC message:
+        """Send microbatch tensors of at least this many bytes as RDMA buffers (`RDMAMicrobatch`),
+        not in the RPC message:
             None: every tensor in the message.
-            1024 (default): tensors >= 1 KiB stay in the builder actor and are read over RDMA;
-            token counts (8 B) and empty tensors go in the message.
-        1 KiB because registering a buffer costs far more than sending a few bytes.
-        Monarch uses ibverbs where the host has it, else TCP. With neither, spawning the builder
-        actor raises. A host that lists ibverbs devices it can't use fails at the first batch: set
-        None, or MONARCH_RDMA_DISABLE_IBVERBS=1 (TCP in every process, weight sync included)."""
+            1024 (default): tensors >= 1 KiB stay in the builder actor; token counts (8 B) and empty
+            tensors go in the message.
+        1 KiB because a read costs far more than sending a few bytes. Requires NIXL
+        (`scripts/install_rl_env.sh`)."""
         training_sample_builder: TrainingSampleBuilder.Config = field(
             default_factory=TrainingSampleBuilder.Config
         )
@@ -346,11 +350,27 @@ class TrainingBatchBuilder(Configurable):
             if self.max_num_documents is not None and self.max_num_documents <= 0:
                 raise ValueError("max_num_documents must be positive")
             if (
+                self.tail_pad_segment_length is not None
+                and self.tail_pad_segment_length < 1
+            ):
+                raise ValueError(
+                    "tail_pad_segment_length must be positive, got "
+                    f"{self.tail_pad_segment_length}"
+                )
+            if (
+                self.tail_pad_segment_length is not None
+                and self.max_num_documents is not None
+            ):
+                raise ValueError(
+                    "tail_pad_segment_length cannot be set with max_num_documents "
+                    f"(got {self.tail_pad_segment_length} and {self.max_num_documents})"
+                )
+            if (
                 self.rdma_min_tensor_bytes is not None
                 and self.rdma_min_tensor_bytes < 1
             ):
                 raise ValueError(
-                    "rdma_min_tensor_bytes must be None or >= 1 (RDMABuffer rejects empty tensors), "
+                    "rdma_min_tensor_bytes must be None or >= 1 (transports reject empty tensors), "
                     f"got {self.rdma_min_tensor_bytes}"
                 )
 
@@ -367,22 +387,12 @@ class TrainingBatchBuilder(Configurable):
         temperature: float,
         num_topk_logprobs: int,
         replays_kept_sets: bool,
-        register_rdma_microbatch: RegisterRDMAMicrobatch | None = None,
         vision_processor: VisionProcessor.Config | None = None,
         build_mrope_positions: bool = False,
     ) -> None:
         """``build_mrope_positions``: give microbatches with images 3D M-RoPE positions
         (``mrope_positions``), for a trainer model whose image tokens take them
         (`MultimodalModel.Config.uses_mrope_positions`); the controller sets it."""
-        if (
-            config.rdma_min_tensor_bytes is not None
-            and register_rdma_microbatch is None
-        ):
-            raise ValueError(
-                f"rdma_min_tensor_bytes={config.rdma_min_tensor_bytes} needs register_rdma_microbatch, "
-                "which only an actor system provides. Set rdma_min_tensor_bytes=None for an "
-                "in-process training batch builder."
-            )
         self._training_sample_builder = config.training_sample_builder.build()
         self.seq_len = max_context_length
         if num_tokens_per_microbatch_per_dp_rank < max_context_length:
@@ -398,6 +408,11 @@ class TrainingBatchBuilder(Configurable):
         self._replays_kept_sets = replays_kept_sets
         self._per_sample_pad_multiple = config.per_sample_pad_multiple
         self._max_num_documents = config.max_num_documents
+        self._pad_segment_length = (
+            self.seq_len
+            if config.tail_pad_segment_length is None
+            else min(self.seq_len, config.tail_pad_segment_length)
+        )
         self._num_mtp_layers = config.num_mtp_layers
         self._build_mrope_positions = build_mrope_positions
         self._num_prompts_per_train_step = num_prompts_per_train_step
@@ -407,8 +422,9 @@ class TrainingBatchBuilder(Configurable):
         self._groups_for_next_batch: list[TrainingSampleGroup] = []
         self._num_consecutive_zero_output_groups = 0
         self._rdma_min_tensor_bytes = config.rdma_min_tensor_bytes
-        self._register_rdma_microbatch = register_rdma_microbatch
-        # Batches that trainer ranks may still read, oldest first; each buffer keeps its tensor alive until drop().
+        if self._rdma_min_tensor_bytes is not None:
+            RDMAMicrobatch.start_owner()
+        # Batches that trainer ranks may still read, oldest first; their pool ranges are reused only after drop().
         self._batches_being_read: deque[list[list[list[RDMAMicrobatch]]]] = deque()
         self._num_batches_registered = 0
         self._vision_processor = (
@@ -484,7 +500,6 @@ class TrainingBatchBuilder(Configurable):
                 temperature=1.0,
                 num_topk_logprobs=0,
                 replays_kept_sets=False,
-                register_rdma_microbatch=MonarchRDMAMicrobatch.register,
             )
             training_batch_builder.add_training_samples(training_sample_group=group0)  # -> (None, True)
             training_batch_builder.add_training_samples(training_sample_group=group1)  # -> (TrainingBatch, True)
@@ -529,7 +544,6 @@ class TrainingBatchBuilder(Configurable):
         batch = self._pack_one_training_batch()
         if self._rdma_min_tensor_bytes is None:
             return batch, group_is_trainable
-        assert self._register_rdma_microbatch is not None
 
         # Trainer ranks read these tensors from this process. Microbatch indices
         # count rows across groups, in training order.
@@ -537,7 +551,7 @@ class TrainingBatchBuilder(Configurable):
         rdma_microbatch_groups = [
             [
                 [
-                    self._register_rdma_microbatch(
+                    RDMAMicrobatch.register(
                         microbatch,
                         min_bytes=self._rdma_min_tensor_bytes,
                         batch_index=self._num_batches_registered,
@@ -558,9 +572,10 @@ class TrainingBatchBuilder(Configurable):
         )
 
     async def maybe_release_oldest_batch(self) -> None:
-        """Free the oldest batch's RDMA buffers; a no-op when `rdma_min_tensor_bytes` is None.
+        """Return the oldest batch's pool ranges for reuse; a no-op when `rdma_min_tensor_bytes` is None.
 
-        Call once per trained batch, in training order, after `forward_backward` returns or raises.
+        Call once per trained batch, in training order, only after every rank's `forward_backward` returned:
+        reused ranges would give in-flight reads newer data.
         """
         if self._rdma_min_tensor_bytes is None:
             return
@@ -781,8 +796,8 @@ class TrainingBatchBuilder(Configurable):
         """Estimate document and tail-padding attention as squared lengths.
 
         ``packed_attention_cost`` of the bin's samples: padding positions reset
-        at ``seq_len``, so even an empty bin costs
-        ``(T // seq_len) * seq_len**2 + (T % seq_len)**2``.
+        every ``_pad_segment_length`` (``p``), so even an empty bin costs
+        ``(T // p) * p**2 + (T % p)**2``.
         """
         # TODO(rl): Account for hybrid sliding-window or linear-attention layers, and for
         #   vision encoder work (distinct images per bin), which image affinity concentrates.
@@ -790,6 +805,7 @@ class TrainingBatchBuilder(Configurable):
             [self.num_tokens_to_pack(sample) for sample in training_samples],
             num_tokens=self._num_tokens_per_microbatch,
             max_context_length=self.seq_len,
+            tail_pad_segment_length=self._pad_segment_length,
         )
 
     def _pack_with_lpt(
@@ -798,16 +814,14 @@ class TrainingBatchBuilder(Configurable):
         *,
         target_num_bins: int,
     ) -> list[list[TrainingSample]] | None:
-        """Put longest samples first into a feasible bin that already holds one of their
-        images, else into the highest-workload feasible bin.
+        """Pack longest samples first into ``target_num_bins`` bins, or return ``None``.
 
-        Image affinity lets the trainer encode the images of a GRPO group in fewer
-        microbatches (step 1 in `_pack_image_inputs`'s example).
-        Adding a sample cannot increase padding-aware attention work. Break
-        workload ties by fewer packed tokens to spread full-length documents
-        whose work exactly replaces one padding segment.
-        Return None if token or document capacity blocks a sample; the caller
-        then discards this partial assignment and uses the FFD fallback.
+        Prefers a feasible bin that already shares an image (step 1 in
+        ``_pack_image_inputs``), then balances attention workload with tie-break
+        by fewer packed tokens:
+
+            num_tokens > _pad_segment_length   -> lowest-workload bin (adds work)
+            num_tokens <= _pad_segment_length  -> highest-workload bin (reduces work)
         """
         num_tokens_per_bin = self._num_tokens_per_microbatch
         bins: list[list[TrainingSample]] = [[] for _ in range(target_num_bins)]
@@ -818,6 +832,7 @@ class TrainingBatchBuilder(Configurable):
         for sample in ordered_samples:
             num_tokens = self.num_tokens_to_pack(sample)
             image_hashes = {image.hash_value for image in sample.images}
+            sign = -1 if num_tokens > self._pad_segment_length else 1
             destination = max(
                 (
                     index
@@ -828,11 +843,11 @@ class TrainingBatchBuilder(Configurable):
                         or len(bin_) < self._max_num_documents
                     )
                 ),
-                # False for every bin when a sample has no images, so text samples pick
-                # the same bin as before.
+                # False for every bin when a sample has no images, so text samples
+                # balance by workload and token count only.
                 key=lambda index: (
                     not image_hashes.isdisjoint(bin_image_hashes[index]),
-                    bin_workloads[index],
+                    sign * bin_workloads[index],
                     -bin_num_tokens[index],
                 ),
                 default=None,
@@ -1004,6 +1019,7 @@ class TrainingBatchBuilder(Configurable):
             fill_values=pad_values,
             dtypes=_DTYPES,
             pin_memory=False,
+            tail_pad_segment_length=self._pad_segment_length,
         )
         generator_logprobs = packed["generator_logprobs"]
         loss_mask = packed["loss_mask"]

@@ -55,15 +55,17 @@ def pack_microbatch_fields(
     fill_values: Mapping[str, int | float | bool],
     dtypes: Mapping[str, torch.dtype],
     pin_memory: bool,
+    tail_pad_segment_length: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """Concatenate each per-token field's segments into one ``num_tokens`` tensor, padding the
     tail.
 
     ``parts`` maps ``positions``, ``padding_mask`` and every key of ``fill_values`` to its
     segments, in microbatch order. The tail takes ``fill_values``, ``padding_mask`` True, and
-    positions ``0, 1, ...`` modulo ``max_context_length``, one padding segment per
-    ``max_context_length`` tokens. Each field is written once, into a buffer of its final
-    size (page-locked with ``pin_memory``).
+    positions ``0, 1, ...`` modulo ``pad_segment_length`` (``max_context_length`` when
+    ``tail_pad_segment_length`` is ``None``, else
+    ``min(max_context_length, tail_pad_segment_length)``). Each field is written once, into
+    a buffer of its final size (page-locked with ``pin_memory``).
 
     Example (num_tokens 6, max_context_length 8, fill_values {"input_ids": 0, "labels": -100}):
 
@@ -71,7 +73,13 @@ def pack_microbatch_fields(
               padding_mask [[False, False], [False]]
         -> input_ids [5, 6, 7, 0, 0, 0], labels [6, -100, 8, -100, -100, -100],
            positions [0, 1, 0, 0, 1, 2], padding_mask [F, F, F, T, T, T]
+        with tail_pad_segment_length=2 -> positions [0, 1, 0, 0, 1, 0]
     """
+    if tail_pad_segment_length is not None and tail_pad_segment_length < 1:
+        raise ValueError(
+            "tail_pad_segment_length must be positive, got "
+            f"{tail_pad_segment_length}"
+        )
     num_real = sum(len(segment) for segment in parts["positions"])
     if num_real > num_tokens:
         raise ValueError(f"{num_real} tokens exceed the {num_tokens}-token microbatch")
@@ -92,6 +100,11 @@ def pack_microbatch_fields(
             )
         packed[key] = buffer
     if num_real < num_tokens:
+        pad_segment_length = (
+            max_context_length
+            if tail_pad_segment_length is None
+            else min(max_context_length, tail_pad_segment_length)
+        )
         torch.arange(num_tokens - num_real, out=packed["positions"][num_real:])
-        packed["positions"][num_real:].remainder_(max_context_length)
+        packed["positions"][num_real:].remainder_(pad_segment_length)
     return packed

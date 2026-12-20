@@ -15,6 +15,7 @@ import pytest
 import torch
 from PIL import Image
 from renderers import PlaceholderRange
+from torchtitan.components.data.balancing import packed_attention_cost
 from torchtitan.components.data.multimodal.mrope import get_mrope_positions
 from torchtitan.components.data.multimodal.vision_processor import (
     PixelBudgetResize,
@@ -697,3 +698,73 @@ def test_microbatch_ships_topk_rows_for_loss_tokens_only() -> None:
     # The loss drops a token with a non-finite generator logprob, so its row is not checked.
     second.logprobs[3] = np.nan
     training_batch_builder._pack_training_samples([first, second])
+
+
+def _make_chunked_builder(tail_pad_segment_length: int) -> TrainingBatchBuilder:
+    return TrainingBatchBuilder.Config(
+        tail_pad_segment_length=tail_pad_segment_length,
+        rdma_min_tensor_bytes=None,
+    ).build(
+        num_tokens_per_microbatch_per_dp_rank=32,
+        max_context_length=32,
+        num_prompts_per_train_step=1,
+        dp_degree=2,
+        pad_id=0,
+        temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
+    )
+
+
+def test_tail_pad_segment_length_wraps_padding_positions() -> None:
+    """Chunking tail padding splits varlen padding segments without altering real tokens."""
+    with pytest.raises(ValueError, match="cannot be set with max_num_documents"):
+        TrainingBatchBuilder.Config(max_num_documents=4, tail_pad_segment_length=8)
+
+    assert (
+        packed_attention_cost(
+            [10], num_tokens=30, max_context_length=20, tail_pad_segment_length=4
+        )
+        == 10**2 + 5 * (4**2)
+    )
+    # Chunk lengths above max_context_length are capped at max_context_length.
+    assert packed_attention_cost(
+        [10], num_tokens=30, max_context_length=20, tail_pad_segment_length=64
+    ) == packed_attention_cost([10], num_tokens=30, max_context_length=20)
+
+    builder = _make_chunked_builder(4)
+    packed = builder._pack_training_samples(_make_samples([12]))
+    assert packed.positions[:12].tolist() == list(range(12))
+    assert packed.positions[12:].tolist() == [0, 1, 2, 3] * 5
+    assert not packed.padding_mask[:12].any()
+    assert packed.padding_mask[12:].all()
+
+    meta = create_varlen_metadata_for_document(
+        packed.positions, padding_mask=packed.padding_mask
+    )
+    assert meta.cu_seq_q.tolist() == [0, 12, 16, 20, 24, 28, 32]
+    assert meta.max_q == 12
+
+
+def test_tail_pad_segment_length_lpt_balances_long_short_and_mixed() -> None:
+    """LPT sends long samples to lightest bins and short samples to heaviest bins."""
+    builder = _make_chunked_builder(4)
+
+    # All long (> 4): [12] -> 224, [10, 8, 6] -> 232.
+    long_bins = builder._pack_with_lpt(_make_samples([12, 10, 8, 6]), target_num_bins=2)
+    assert long_bins is not None and all(long_bins)
+    assert sorted(builder._attention_workload(b) for b in long_bins) == [224, 232]
+
+    # All short (<= 4): each sample goes to the heaviest bin, splitting 4 and 4.
+    short_bins = builder._pack_with_lpt(_make_samples([2] * 8), target_num_bins=2)
+    assert short_bins is not None and all(short_bins)
+    assert sorted(builder._attention_workload(b) for b in short_bins) == [112, 112]
+
+    # Mixed (long + short): short samples relieve the heavier bin; leaving the
+    # second bin empty is intended (max 208 vs 224) and supported downstream.
+    mixed_bins = builder._pack_with_lpt(
+        _make_samples([12, 2, 2, 2, 2]), target_num_bins=2
+    )
+    assert mixed_bins is not None
+    assert sorted(len(b) for b in mixed_bins) == [0, 5]
+    assert sorted(builder._attention_workload(b) for b in mixed_bins) == [128, 208]
