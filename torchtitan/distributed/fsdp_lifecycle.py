@@ -16,6 +16,10 @@ from torch.distributed.fsdp import FSDPModule
 from torch.distributed.fsdp._fully_shard._fsdp_common import FSDPMeshInfo
 from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 
+from torchtitan.distributed.storage_sharding.protocol import (
+    DeferGradientReductionScope,
+)
+
 
 class _GroupPolicy(NamedTuple):
     group: FSDPParamGroup
@@ -155,3 +159,95 @@ def fsdp_partial_backwards(
                 # Reshard releases weights; the autograd leaf retains gradients
                 # until outer backward or caller finalization reduces them.
                 policy.group.reshard()
+
+
+def _resolve_routed_expert_fsdp_groups(
+    model: FSDPModule,
+) -> tuple[list[FSDPParamGroup], frozenset[FSDPParamGroup]]:
+    """Return all FSDP parameter groups and the subset owning only ``RoutedExperts``."""
+    # Local import avoids distributed -> models circular import at module load time.
+    from torchtitan.models.common.moe.moe import RoutedExperts
+
+    state = model._get_fsdp_state()
+    state._lazy_init()
+    # Match by owning module (ParamModuleInfo.module) rather than parameter object
+    # identity so resolution is independent of sharded vs unsharded residency.
+    routed_modules = {
+        sub
+        for module in cast(nn.Module, model).modules()
+        if isinstance(module, RoutedExperts)
+        for sub in module.modules()
+    }
+    all_groups = [
+        group
+        for owner in state._state_ctx.all_states
+        for group in owner._fsdp_param_groups
+    ]
+    routed_groups: list[FSDPParamGroup] = []
+    for group in all_groups:
+        in_routed = [
+            fp._module_info.module in routed_modules for fp in group.fsdp_params
+        ]
+        if any(in_routed) and not all(in_routed):
+            routed_fqn = next(
+                fp._param_fqn
+                for fp, flag in zip(group.fsdp_params, in_routed, strict=True)
+                if flag
+            )
+            dense_fqn = next(
+                fp._param_fqn
+                for fp, flag in zip(group.fsdp_params, in_routed, strict=True)
+                if not flag
+            )
+            raise ValueError(
+                "defer_gradient_reduction_scope='routed_experts' requires "
+                "dedicated RoutedExperts FSDP groups, but found mixed group "
+                f"with routed={routed_fqn!r} and non-routed={dense_fqn!r}"
+            )
+        if any(in_routed):
+            routed_groups.append(group)
+    if not routed_groups:
+        raise ValueError(
+            "defer_gradient_reduction_scope='routed_experts' matched no "
+            "dedicated RoutedExperts FSDP parameter groups"
+        )
+    return all_groups, frozenset(routed_groups)
+
+
+def configure_fsdp_deferred_gradient_reduction(
+    model: FSDPModule,
+    *,
+    is_last_backward: bool,
+    reshard_after_backward_when_deferring: bool,
+    scope: DeferGradientReductionScope = "all",
+) -> None:
+    """Configure FSDP2 per-microbatch gradient reduction and reshard policy.
+
+    Example:
+        non-final, scope="all", reshard=False            -> all defer; keep weights
+        non-final, scope="all", reshard=True             -> all defer; reshard weights
+        non-final, scope="routed_experts", reshard=False -> routed defer; keep weights
+        non-final, scope="routed_experts", reshard=True  -> routed defer; reshard weights
+        final (is_last_backward=True)                    -> all reduce; reshard weights
+    """
+    model.set_is_last_backward(is_last_backward)
+    model.set_reshard_after_backward(
+        reshard_after_backward_when_deferring or is_last_backward
+    )
+    if scope == "all":
+        model.set_requires_gradient_sync(is_last_backward)
+        return
+
+    # TODO: Use a public FSDP2 per-group gradient-sync API once upstream adds one.
+    # https://github.com/pytorch/pytorch/issues/203177
+    # FSDP parameter groups are fixed once _lazy_init() completes.
+    cached: tuple[list[FSDPParamGroup], frozenset[FSDPParamGroup]] | None = getattr(
+        model, "_cached_routed_expert_fsdp_groups", None
+    )
+    if cached is None:
+        cached = _resolve_routed_expert_fsdp_groups(model)
+        model._cached_routed_expert_fsdp_groups = cached  # type: ignore[attr-defined]
+
+    all_groups, routed_groups = cached
+    for group in all_groups:
+        group.reduce_grads = is_last_backward if group in routed_groups else True

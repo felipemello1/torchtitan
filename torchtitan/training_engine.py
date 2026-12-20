@@ -47,8 +47,14 @@ from torchtitan.distributed.activation_remat import (
 )
 from torchtitan.distributed.batch_invariant import set_batch_invariance
 from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype_
+from torchtitan.distributed.fsdp_lifecycle import (
+    configure_fsdp_deferred_gradient_reduction,
+)
 from torchtitan.distributed.pipeline_parallel import (
     prepare_pipeline_schedule_for_accelerator_graph,
+)
+from torchtitan.distributed.storage_sharding.protocol import (
+    DeferGradientReductionScope,
 )
 from torchtitan.models.base import BaseModel
 from torchtitan.models.base.model import FlopsEstimator
@@ -176,16 +182,16 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 )
 
             if (
-                self.parallelism.fsdp_enable_cpu_offloading
+                self.parallelism.storage_sharding.enable_cpu_offloading
                 and "dp_shard" not in self.debug.distinct_seed_mesh_axes
             ):
                 raise ValueError(
-                    "parallelism.fsdp_enable_cpu_offloading requires 'dp_shard' in "
-                    "debug.distinct_seed_mesh_axes; otherwise every FSDP shard "
-                    "is initialized with the same CPU RNG stream."
+                    "parallelism.storage_sharding.enable_cpu_offloading requires "
+                    "'dp_shard' in debug.distinct_seed_mesh_axes; otherwise every "
+                    "FSDP shard is initialized with the same CPU RNG stream."
                 )
 
-            if self.parallelism.fsdp_enable_cpu_offloading and (
+            if self.parallelism.storage_sharding.enable_cpu_offloading and (
                 self.parallelism.tensor_parallel_degree > 1
                 or self.parallelism.context_parallel_degree > 1
             ):
@@ -195,9 +201,21 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 # encoders are FSDP-sharded over dp_shard only, so Replicate(cp)),
                 # so no choice of distinct axes initializes both correctly.
                 raise ValueError(
-                    "parallelism.fsdp_enable_cpu_offloading does not support "
-                    "tensor_parallel_degree > 1 or context_parallel_degree > 1: "
+                    "parallelism.storage_sharding.enable_cpu_offloading does not "
+                    "support tensor_parallel_degree > 1 or context_parallel_degree > 1: "
                     "TP and CP ranks would initialize identical parameter shards."
+                )
+
+            if (
+                self.comm.process_group_options
+                and self.parallelism.storage_sharding.enable_cpu_offloading
+            ):
+                # The world group is then "<device>:<backend>,cpu:gloo"; an axis
+                # override names one backend and would drop gloo for that axis's
+                # CPU collectives.
+                raise ValueError(
+                    "comm.process_group_options is not supported with "
+                    "parallelism.storage_sharding.enable_cpu_offloading"
                 )
 
             if self.parallelism.num_pp_microbatches <= 0:
@@ -220,10 +238,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                     raise ValueError(
                         "Per-group accelerator graphs do not support SDC replay."
                     )
-                if self.parallelism.fsdp_defer_gradient_reduction:
+                if self.parallelism.storage_sharding.defer_gradient_reduction:
                     raise ValueError(
                         "Per-group accelerator graphs require "
-                        "parallelism.fsdp_defer_gradient_reduction=False."
+                        "parallelism.storage_sharding.defer_gradient_reduction=False."
                     )
             if self.training.preprocess_microbatch_groups_lazily:
                 if not self.training.disable_accelerator_graphs:
@@ -270,6 +288,16 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                         "are enabled: set sdc_replayer.num_replays=1 or "
                         "training.disable_accelerator_graphs=True."
                     )
+            # The storage config's model checks run in
+            # validate_model_training_config (config/validation.py), which
+            # doesn't receive the loss, checkpointer or optimizers, so its
+            # trainer checks run here.
+            self.parallelism.storage_sharding.validate_trainer(
+                loss=self.loss,
+                checkpointer=self.checkpointer,
+                optim=self.optim,
+                trainer=type(self)._owner,
+            )
 
     config: Config
     device: torch.device
@@ -353,12 +381,15 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         with sl.log_trace_span("torch_distributed_init"):
             topology = dist_utils.init_distributed(
                 config.comm,
-                enable_cpu_backend=config.parallelism.fsdp_enable_cpu_offloading,
+                enable_cpu_backend=config.parallelism.storage_sharding.enable_cpu_offloading,
                 base_folder=self.output_dir,
                 pipeline_parallel_degree=config.parallelism.pipeline_parallel_degree,
             )
         self.parallelism_context = ParallelismContext.from_config(
-            config.parallelism, topology, dump_folder=self.output_dir
+            config.parallelism,
+            topology,
+            dump_folder=self.output_dir,
+            process_group_options=config.comm.process_group_options,
         )
         # DeviceMesh subgroups do not inherit the world group's timeout.
         dist_utils.set_pg_timeouts(
@@ -409,7 +440,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         if create_seed_checkpoint:
             init_device = "cpu"
             buffer_device = None
-        elif self.config.parallelism.fsdp_enable_cpu_offloading:
+        elif self.config.parallelism.storage_sharding.enable_cpu_offloading:
             init_device = "cpu"
             buffer_device = torch.device(self.device.type)
         else:
@@ -478,7 +509,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
 
         # Under create_seed_checkpoint the params are plain tensors, not DTensors.
         init_dtensor_params_on_cpu = (
-            self.config.parallelism.fsdp_enable_cpu_offloading
+            self.config.parallelism.storage_sharding.enable_cpu_offloading
             and not create_seed_checkpoint
         )
         with self.parallelism_context.activate_spmd():
@@ -585,10 +616,15 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 (1,), -1.0, device=self.device
             )
 
+        storage_sharding = self.config.parallelism.storage_sharding
         eager_forward_backward_fn = partial(
             self._forward_backward_body,
-            defer_fsdp_gradient_reduction=(
-                self.config.parallelism.fsdp_defer_gradient_reduction
+            defer_fsdp_gradient_reduction=storage_sharding.defer_gradient_reduction,
+            defer_fsdp_gradient_reduction_scope=(
+                storage_sharding.defer_gradient_reduction_scope
+            ),
+            reshard_after_backward_when_deferring=(
+                storage_sharding.reshard_after_backward_when_deferring
             ),
         )
         self._run_forward_backward = eager_forward_backward_fn
@@ -811,6 +847,8 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         global_loss_token_counts: torch.Tensor,
         *,
         defer_fsdp_gradient_reduction: bool,
+        defer_fsdp_gradient_reduction_scope: DeferGradientReductionScope = "all",
+        reshard_after_backward_when_deferring: bool = False,
         preprocess_microbatch_groups_lazily: bool = False,
     ) -> LossAndMetrics:
         """Run all microbatch groups in one graphable call."""
@@ -856,10 +894,14 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 )
             else:
                 if defer_fsdp_gradient_reduction:
-                    fsdp_root = cast(FSDPModule, self.model_parts[0])
-                    fsdp_root.set_is_last_backward(is_last_accumulation_step)
-                    fsdp_root.set_reshard_after_backward(is_last_accumulation_step)
-                    fsdp_root.set_requires_gradient_sync(is_last_accumulation_step)
+                    configure_fsdp_deferred_gradient_reduction(
+                        cast(FSDPModule, self.model_parts[0]),
+                        is_last_backward=is_last_accumulation_step,
+                        reshard_after_backward_when_deferring=(
+                            reshard_after_backward_when_deferring
+                        ),
+                        scope=defer_fsdp_gradient_reduction_scope,
+                    )
                 inputs, labels, model_kwargs, loss_kwargs = prepared_inputs
                 loss = self._non_pp_forward_backward_microbatch(
                     inputs=inputs,
