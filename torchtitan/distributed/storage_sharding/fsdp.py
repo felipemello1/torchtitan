@@ -47,6 +47,7 @@ class FullyShardConfig(StorageShardingConfig):
         training: TrainingConfig,
         debug: DebugConfig,
     ) -> None:
+        # Explicit base call: zero-arg super() raises TypeError on slots=True dataclasses.
         StorageShardingConfig.validate_model(
             self,
             model_config,

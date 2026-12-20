@@ -89,7 +89,7 @@ class StorageShardingConfig(ABC):
 
     Example (MoE with EP > 1):
         "all"             defers dense and routed-expert gradient reductions
-        "routed_experts"  defers routed-expert groups only; dense reduces per MB
+        "routed_experts"  defers routed-expert groups only; dense reduces per microbatch
     """
 
     reshard_after_backward_when_deferring: bool = False
@@ -144,7 +144,10 @@ class StorageShardingConfig(ABC):
             raise ValueError(
                 "parallelism.storage_sharding.defer_gradient_reduction_scope and "
                 "reshard_after_backward_when_deferring require "
-                "defer_gradient_reduction=True"
+                "defer_gradient_reduction=True (got "
+                f"defer_gradient_reduction_scope={self.defer_gradient_reduction_scope!r}, "
+                "reshard_after_backward_when_deferring="
+                f"{self.reshard_after_backward_when_deferring})"
             )
         if self.symm_mem_scope not in _SYMM_MEM_SCOPES:
             raise ValueError(

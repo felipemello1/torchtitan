@@ -165,6 +165,7 @@ def _resolve_routed_expert_fsdp_groups(
     model: FSDPModule,
 ) -> tuple[list[FSDPParamGroup], frozenset[FSDPParamGroup]]:
     """Return all FSDP parameter groups and the subset owning only ``RoutedExperts``."""
+    # Local import avoids distributed -> models circular import at module load time.
     from torchtitan.models.common.moe.moe import RoutedExperts
 
     state = model._get_fsdp_state()
@@ -188,13 +189,22 @@ def _resolve_routed_expert_fsdp_groups(
             fp._module_info.module in routed_modules for fp in group.fsdp_params
         ]
         if any(in_routed) and not all(in_routed):
-            mixed_fqns = [fp._param_fqn for fp in group.fsdp_params]
+            routed_fqn = next(
+                fp._param_fqn
+                for fp, flag in zip(group.fsdp_params, in_routed, strict=True)
+                if flag
+            )
+            dense_fqn = next(
+                fp._param_fqn
+                for fp, flag in zip(group.fsdp_params, in_routed, strict=True)
+                if not flag
+            )
             raise ValueError(
                 "defer_gradient_reduction_scope='routed_experts' requires "
                 "dedicated RoutedExperts FSDP groups, but found mixed group "
-                f"containing {mixed_fqns[:4]}"
+                f"with routed={routed_fqn!r} and non-routed={dense_fqn!r}"
             )
-        if in_routed and all(in_routed):
+        if any(in_routed):
             routed_groups.append(group)
     if not routed_groups:
         raise ValueError(
