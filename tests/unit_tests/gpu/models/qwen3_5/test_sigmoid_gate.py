@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from torchtitan.distributed.local_compile import LocalCompileConfig
-from torchtitan.models.qwen3_5.moe import _ScalarGateLinear, sigmoid_gate
+from torchtitan.models.qwen3_5.moe import ScalarGateLinear, sigmoid_gate
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
@@ -79,10 +79,16 @@ class TestSigmoidGateLocalCompile(unittest.TestCase):
         y_ref = F.linear(x_ref, w_ref)
         dx_ref, dw_ref = torch.autograd.grad(y_ref, (x_ref, w_ref), dy)
 
+        gate = (
+            ScalarGateLinear.Config(in_features=256, out_features=1)
+            .build()
+            .to(device="cuda", dtype=torch.bfloat16)
+        )
+        with torch.no_grad():
+            gate.weight.copy_(w)
         x_fast = x.clone().requires_grad_()
-        w_fast = w.clone().requires_grad_()
-        y_fast = _ScalarGateLinear.apply(x_fast, w_fast, None)
-        dx_fast, dw_fast = torch.autograd.grad(y_fast, (x_fast, w_fast), dy)
+        y_fast = gate(x_fast)
+        dx_fast, dw_fast = torch.autograd.grad(y_fast, (x_fast, gate.weight), dy)
 
         self.assertTrue(torch.equal(y_fast, y_ref))
         self.assertTrue(torch.equal(dx_fast, dx_ref))

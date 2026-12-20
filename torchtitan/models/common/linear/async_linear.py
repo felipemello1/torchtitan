@@ -60,9 +60,10 @@ class AsyncAllGatherLinear(torch.autograd.Function):
         dbias         [N / R]  = dy_shard_n.sum(0), already complete because
                                 dy_shard_n holds the full sequence
 
-    Saving the gathered ``x`` for wgrad would cost ``R`` times the activation
-    memory, so forward saves ``x_shard_k`` instead -- the same number of elements
-    the input already had -- and backward re-gathers it along K.
+    By default forward saves ``x_shard_k`` (same memory as input) and backward
+    re-gathers it along K. With ``save_gathered_input=True``, forward instead
+    saves ``x_full`` (TP× input memory per layer, or 1 layer under block remat)
+    and backward computes wgrad locally with no third collective.
 
     Why backward transposes it first. wgrad needs ``x`` gathered along K, i.e.
     ``[K, M]`` from a local ``[M, K / R]``. ``fused_all_gather_matmul`` can only
@@ -105,7 +106,7 @@ class AsyncAllGatherLinear(torch.autograd.Function):
         bias_shard_n: torch.Tensor | None,
         group: dist.ProcessGroup,
         group_name: str,
-        save_gathered_input: bool = False,
+        save_gathered_input: bool,
     ) -> torch.Tensor:
         ensure_symm_mem_ops()
         if not x_shard_m.is_contiguous():
@@ -122,19 +123,15 @@ class AsyncAllGatherLinear(torch.autograd.Function):
             y_shard_n = y_shard_n + bias_shard_n
 
         if save_gathered_input:
-            # Keep the full gathered x for wgrad, avoiding the backward K-gather.
-            # Under block remat only one layer's x_full is live at a time.
             ctx.save_for_backward(x_full, w_shard_n)
         else:
             rank = group.rank()
             world_size = group.size()
-            # Keep only a K-shard of the gathered x for wgrad: same memory as the
-            # input, and backward all-gathers it back along K.
             x_shard_k = torch.chunk(x_full, world_size, dim=1)[rank].contiguous()
             ctx.save_for_backward(x_shard_k, w_shard_n)
         ctx.group_name = group_name
         ctx.has_bias = bias_shard_n is not None
-        ctx.saved_full_input = save_gathered_input
+        ctx.save_gathered_input = save_gathered_input
         return y_shard_n
 
     @staticmethod
@@ -151,7 +148,7 @@ class AsyncAllGatherLinear(torch.autograd.Function):
             ctx.group_name,
         )
 
-        if ctx.saved_full_input:
+        if ctx.save_gathered_input:
             grad_w_shard_n = torch.mm(grad_y_shard_n.T, saved_x)
         else:
             # Gather X_k.T along K for the weight gradient. Keep return_A enabled:
@@ -301,7 +298,8 @@ class AsyncColumnParallelLinear(ColumnParallelLinear):
     class Config(ColumnParallelLinear.Config):
         inplace_wgrad_accum: bool = False
         save_gathered_input: bool = False
-        """Save the full gathered input for wgrad to skip the backward K-gather."""
+        """Save the full gathered input for wgrad to skip the backward K-gather.
+        Costs TPx input activation memory per layer unless blocks are recomputed."""
 
         def __post_init__(self) -> None:
             reject_inplace_wgrad_accum(

@@ -46,6 +46,9 @@ class AsyncTensorParallelTransform(ModelConfigTransform):
     disable_inplace_wgrad_accum: bool = False
     """Turn off ``inplace_wgrad_accum`` on the converted projections instead of
     raising for them."""
+    save_gathered_input: bool = False
+    """Pass ``save_gathered_input=True`` to converted ``AsyncColumnParallelLinear``
+    modules to skip the backward K-all-gather (1 layer live under block remat)."""
 
     def transform(self, model: Module.Config) -> Module.Config:
         if not self.enable_sequence_parallel:
@@ -78,6 +81,11 @@ class AsyncTensorParallelTransform(ModelConfigTransform):
         for _fqn, config, parent, attr, replacement in conversions:
             # Copy every field, including sharding_config, except
             # inplace_wgrad_accum, which convert_config_type() cannot drop.
+            extra_kwargs = (
+                {"save_gathered_input": self.save_gathered_input}
+                if replacement is AsyncColumnParallelLinear
+                else {}
+            )
             converted = cast(
                 ColumnParallelLinear.Config | RowParallelLinear.Config,
                 replacement.Config(
@@ -86,7 +94,8 @@ class AsyncTensorParallelTransform(ModelConfigTransform):
                         for f in fields(config)
                         # Checked above; the async projections reject it.
                         if f.name != "inplace_wgrad_accum"
-                    }
+                    },
+                    **extra_kwargs,
                 ),
             )
             if parent is None:

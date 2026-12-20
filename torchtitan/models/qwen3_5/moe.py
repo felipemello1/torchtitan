@@ -10,7 +10,6 @@ from dataclasses import dataclass
 
 import spmd_types as spmd
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 import torch_remat as remat
 
@@ -22,8 +21,10 @@ from torchtitan.distributed.spmd_types import (
     spmd_sparse_mesh,
 )
 from torchtitan.models.common.feed_forward import DenseFeedForward
-from torchtitan.models.common.linear import Linear
-from torchtitan.models.common.linear.async_linear import AsyncColumnParallelLinear
+from torchtitan.models.common.linear import ColumnParallelLinear, Linear
+from torchtitan.models.common.linear.inplace_wgrad_accum import (
+    reject_inplace_wgrad_accum,
+)
 
 
 @local_compile("shared_expert_gate_dgrad", is_batch_invariant=True, is_bitwise=True)
@@ -32,46 +33,72 @@ def _scalar_gate_dgrad(dy_T1: torch.Tensor, w_1D: torch.Tensor) -> torch.Tensor:
     return dy_T1 * w_1D
 
 
-class _ScalarGateLinear(torch.autograd.Function):
-    """N=1 linear on an SP shard avoiding align-1 backward GEMM fallback.
+class _ScalarGateLinearFn(torch.autograd.Function):
+    """N=1 linear avoiding align-1 backward GEMM fallback.
 
-    Backward ``[T, 1] @ [1, D]`` otherwise falls back to a slow align-1 CUTLASS
-    GEMM. Computing ``dy * w`` as a compiled broadcast multiply is bitwise equal
-    and skips gathering ``x`` across TP for the scalar gate.
+    Shapes (with sequence shard ``T`` and hidden dim ``D``):
+
+        x_TD   [T, D]   local SP token shard (S(0)@TP) or replicated (R@TP)
+        w_1D   [1, D]   replicated gate weight (R@TP)
+        y_T1   [T, 1]   F.linear(x_TD, w_1D)
+        dx_TD  [T, D]   compiled dy_T1 * w_1D  (skips align-1 [T, 1] @ [1, D] GEMM)
+        dw_1D  [1, D]   dy_T1.T @ x_TD  (partial on TP; FSDP2 reduces R@TP grads)
     """
 
     @staticmethod
     def spmd_typecheck(
         result: torch.Tensor,
         *,
-        x_shard_m: torch.Tensor,
-        weight: torch.Tensor,
-        group: dist.ProcessGroup | None,
+        x_TD: torch.Tensor,
+        w_1D: torch.Tensor,
     ) -> None:
-        if group is not None:
-            spmd.assert_type(x_shard_m, {group: spmd.S(0)})
-            spmd.assert_type(weight, {group: spmd.R})
-            spmd.assert_local_type_like(result, x_shard_m, {group: spmd.S(0)})
+        expected = spmd.rules.einsum("tk,nk->tn", x_TD, w_1D, linear_in=(0, 1))
+        spmd.assert_local_type_like(result, expected)
 
     @staticmethod
     def forward(  # pyrefly: ignore[bad-override]
         ctx,
-        x_shard_m: torch.Tensor,
-        weight: torch.Tensor,
-        group: dist.ProcessGroup | None,
+        x_TD: torch.Tensor,
+        w_1D: torch.Tensor,
     ) -> torch.Tensor:
-        ctx.save_for_backward(x_shard_m, weight)
-        ctx.group = group
-        return F.linear(x_shard_m, weight)
+        ctx.save_for_backward(x_TD, w_1D)
+        return F.linear(x_TD, w_1D)
 
     @staticmethod
-    def backward(ctx, dy_shard_m: torch.Tensor):  # pyrefly: ignore[bad-override]
-        x_shard_m, weight = ctx.saved_tensors
-        dx_shard_m = _scalar_gate_dgrad(dy_shard_m, weight)
-        dw = torch.mm(dy_shard_m.T, x_shard_m)
-        if ctx.group is not None and ctx.group.size() > 1:
-            dist.all_reduce(dw, op=dist.ReduceOp.SUM, group=ctx.group)
-        return dx_shard_m, dw, None
+    def backward(ctx, dy_T1: torch.Tensor):  # pyrefly: ignore[bad-override]
+        x_TD, w_1D = ctx.saved_tensors
+        dx_TD = _scalar_gate_dgrad(dy_T1, w_1D)
+        # Partial across TP when x_TD is S(0)@TP; FSDP2 all-reduces R@TP grads.
+        dw_1D = torch.mm(dy_T1.T, x_TD)
+        return dx_TD, dw_1D
+
+
+class ScalarGateLinear(Linear):
+    """Bias-free ``out_features=1`` linear avoiding align-1 backward GEMMs."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Linear.Config):
+        inplace_wgrad_accum: bool = False
+
+        def __post_init__(self) -> None:
+            if self.out_features != 1 or self.num_linears != 1 or self.bias:
+                raise ValueError(
+                    "ScalarGateLinear requires out_features=1, num_linears=1, "
+                    f"bias=False; got out_features={self.out_features}, "
+                    f"num_linears={self.num_linears}, bias={self.bias}"
+                )
+            reject_inplace_wgrad_accum(
+                self, "ScalarGateLinear computes wgrad in its custom backward"
+            )
+
+    def _linear(
+        self,
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        del bias
+        return _ScalarGateLinearFn.apply(input, weight)
 
 
 class SigmoidGatedFeedForward(DenseFeedForward):
@@ -85,29 +112,20 @@ class SigmoidGatedFeedForward(DenseFeedForward):
         super().__init__(config)
         self.gate = config.gate.build()
 
-    def _gather_shared_input_and_compute_projections(
+    def _compute_input_projections(
         self, x_TD: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute the scalar gate on the SP shard, then compute ``w13``."""
+        """Compute ``w13`` and the scalar gate; keep gate on ``S(0)`` under SP."""
         ep_enabled = spmd_sparse_mesh() is not None
         sp_enabled = spmd_dense_sp_enabled()
         tp_group = spmd_mesh_group(MeshAxisName.TP)
 
-        if (
-            ep_enabled
-            and sp_enabled
-            and tp_group is not None
-            and self.gate.bias is None
-            and self.gate.weight.shape[0] == 1
-        ):
-            # Gate on the local S(0) shard: halves gate tokens, avoids the
-            # R -> S(0) slice, and lets w13 run AsyncColumnParallelLinear.
-            gate_out_T1 = remat.region(
-                _ScalarGateLinear.apply,
-                self.gate.remat_region_name("linear"),
-                recompute=self.gate.remat_should_recompute("linear"),
-            )(x_TD, self.gate.weight, tp_group)
-            if isinstance(self.w13, AsyncColumnParallelLinear):
+        if ep_enabled and sp_enabled and tp_group is not None:
+            # Gate runs directly on the local S(0) shard (1/TP rows, no R->S(0)
+            # slice). ColumnParallelLinear w13 owns its own all-gather (or async
+            # all-gather matmul under AsyncTensorParallelTransform).
+            gate_out_T1 = self.gate(x_TD)
+            if isinstance(self.w13, ColumnParallelLinear):
                 gate_up_T2F = self.w13(x_TD)
             else:
                 x_gathered = spmd.redistribute(
@@ -121,39 +139,18 @@ class SigmoidGatedFeedForward(DenseFeedForward):
             return gate_up_T2F, gate_out_T1
 
         if ep_enabled and tp_group is not None:
-            src = spmd.S(0) if sp_enabled else spmd.I
             x_TD = spmd.redistribute(
                 x_TD,
                 tp_group,
-                src=src,
+                src=spmd.I,
                 dst=spmd.R,
                 backward_options={"op_dtype": x_TD.dtype},
             )
-
-        gate_up_T2F = self.w13(x_TD)
-        if self.gate.bias is None and self.gate.weight.shape[0] == 1:
-            gate_out_T1 = remat.region(
-                _ScalarGateLinear.apply,
-                self.gate.remat_region_name("linear"),
-                recompute=self.gate.remat_should_recompute("linear"),
-            )(x_TD, self.gate.weight, None)
-        else:
-            gate_out_T1 = self.gate(x_TD)
-        if ep_enabled and sp_enabled and tp_group is not None:
-            # The R -> S(0) slice reads the gate projection output with bare ops.
-            remat.recompute_needs_tensor(gate_out_T1)
-            gate_out_T1 = spmd.redistribute(
-                gate_out_T1,
-                tp_group,
-                src=spmd.R,
-                dst=spmd.S(0),
-                backward_options={"op_dtype": gate_out_T1.dtype},
-            )
-        return gate_up_T2F, gate_out_T1
+        return self.w13(x_TD), self.gate(x_TD)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # w13, gate, and w2 declare their own remat regions.
-        gate_up_T2F, gate_out_T1 = self._gather_shared_input_and_compute_projections(x)
+        gate_up_T2F, gate_out_T1 = self._compute_input_projections(x)
         remat.recompute_needs_tensor(gate_up_T2F)
         out_TD = self.w2(self.activation_fn(gate_up_T2F))
         remat.recompute_needs_tensor(out_TD, gate_out_T1)
@@ -166,4 +163,4 @@ def sigmoid_gate(gate_T1: torch.Tensor, out_TD: torch.Tensor) -> torch.Tensor:
     return torch.sigmoid(gate_T1) * out_TD
 
 
-__all__ = ["SigmoidGatedFeedForward"]
+__all__ = ["ScalarGateLinear", "SigmoidGatedFeedForward"]
