@@ -897,7 +897,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                     configure_fsdp_deferred_gradient_reduction(
                         cast(FSDPModule, self.model_parts[0]),
                         is_last_backward=is_last_accumulation_step,
-                        reshard_after_backward=reshard_after_backward_when_deferring,
+                        reshard_after_backward_when_deferring=(
+                            reshard_after_backward_when_deferring
+                        ),
                         scope=defer_fsdp_gradient_reduction_scope,
                     )
                 inputs, labels, model_kwargs, loss_kwargs = prepared_inputs

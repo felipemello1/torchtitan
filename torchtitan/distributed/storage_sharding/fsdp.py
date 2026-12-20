@@ -24,7 +24,9 @@ from torchtitan.distributed.storage_sharding.protocol import StorageShardingConf
 if TYPE_CHECKING:
     from torch.distributed.fsdp import DataParallelMeshDims
 
-    from torchtitan.config import PrecisionConfig
+    from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.base.model import BaseModel
     from torchtitan.models.common.decoder import Decoder
 
 logger = logging.getLogger(__name__)
@@ -39,26 +41,34 @@ class FullyShardConfig(StorageShardingConfig):
 
     def validate_model(
         self,
-        model_config,
+        model_config: BaseModel.Config,
         *,
-        parallelism,
-        training,
-        debug,
+        parallelism: ParallelismConfig,
+        training: TrainingConfig,
+        debug: DebugConfig,
     ) -> None:
-        del model_config, training, debug
+        StorageShardingConfig.validate_model(
+            self,
+            model_config,
+            parallelism=parallelism,
+            training=training,
+            debug=debug,
+        )
         if not self.defer_gradient_reduction:
             return
-        if parallelism.pipeline_parallel_degree > 1 and (
-            self.defer_gradient_reduction_scope != "all"
-            or self.reshard_after_backward_when_deferring
-        ):
-            raise ValueError(
-                "parallelism.storage_sharding.defer_gradient_reduction_scope="
-                f"{self.defer_gradient_reduction_scope!r} and "
-                "reshard_after_backward_when_deferring="
-                f"{self.reshard_after_backward_when_deferring} are not supported "
-                "with pipeline_parallel_degree > 1"
-            )
+        if parallelism.pipeline_parallel_degree > 1:
+            if self.defer_gradient_reduction_scope != "all":
+                raise ValueError(
+                    "parallelism.storage_sharding.defer_gradient_reduction_scope="
+                    f"{self.defer_gradient_reduction_scope!r} is not supported "
+                    "with pipeline_parallel_degree > 1"
+                )
+            if self.reshard_after_backward_when_deferring:
+                raise ValueError(
+                    "parallelism.storage_sharding."
+                    "reshard_after_backward_when_deferring=True is not supported "
+                    "with pipeline_parallel_degree > 1"
+                )
         if (
             self.defer_gradient_reduction_scope == "routed_experts"
             and parallelism.expert_parallel_degree <= 1
