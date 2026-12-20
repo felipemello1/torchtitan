@@ -744,6 +744,7 @@ def test_generation_server_forwards_token_request() -> None:
             group_id,
             routing_session_id=None,
             sampling_config=None,
+            turn_index=0,
         ):
             received.append(
                 {
@@ -752,6 +753,7 @@ def test_generation_server_forwards_token_request() -> None:
                     "group_id": group_id,
                     "routing_session_id": routing_session_id,
                     "sampling_config": sampling_config,
+                    "turn_index": turn_index,
                 }
             )
             request_index = int(request_id.rsplit("=", 1)[1])
@@ -996,7 +998,9 @@ def test_generation_server_rejects_aborted_generation() -> None:
             group_id,
             routing_session_id=None,
             sampling_config=None,
+            turn_index=0,
         ):
+            del turn_index
             return Completion(
                 min_policy_version=7,
                 max_policy_version=7,
