@@ -6,10 +6,15 @@
 
 """Static expert-parallel load balancing (EPLB) via startup weight permutation.
 
-When router weights are frozen (or slowly varying), permuting ``router.gate``,
-``routed_experts.w13``, and ``routed_experts.w2`` identically along expert
+When router weights are frozen (or slowly varying), permuting every
+expert-indexed tensor in each :class:`MoE` module identically along expert
 dimension 0 preserves the exact MoE function ``f(x)`` while balancing routed
 tokens across EP ranks with zero runtime overhead.
+
+Notes:
+- Balance holds for ``ep_size`` and any divisor of ``ep_size`` (e.g. a plan
+  built for ``EP=16`` also balances ``EP=4`` inference replicas).
+- Checkpoints and exports saved after permutation remain in the permuted layout.
 """
 
 from __future__ import annotations
@@ -23,26 +28,25 @@ import torch
 import torch.nn as nn
 from torch.distributed.tensor import DTensor, distribute_tensor
 
+from torchtitan.models.common.moe.moe import MoE
+
 logger = logging.getLogger(__name__)
 
-_EXPERT_PARAM_RE = re.compile(
-    r"(?:^|\.)layers\.(\d+)\.feed_forward\."
-    r"(router\.gate\.weight|routed_experts\.w13\.weight|routed_experts\.w2\.weight)$"
-)
+_LAYER_IDX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
 
 def compute_static_eplb_plan(
     expert_counts: torch.Tensor, *, ep_size: int
-) -> dict[str, torch.Tensor]:
-    """Build a static LPT expert-to-rank permutation from ``[L, E]`` token counts.
+) -> torch.Tensor:
+    """Build a static longest-processing-time-first (LPT) permutation ``[L, E]``.
 
     Args:
         expert_counts: ``[num_layers, num_experts]`` routed token counts.
         ep_size: Number of expert-parallel ranks (must divide ``num_experts``).
 
     Returns:
-        Dict holding ``logical_to_phys`` and ``phys_to_logical`` int64 tensors
-        of shape ``[num_layers, num_experts]``.
+        ``phys_to_logical`` int64 tensor of shape ``[num_layers, num_experts]``
+        where physical slot ``p`` receives old logical expert ``phys_to_logical[l, p]``.
 
     Example:
         # 1 layer, 4 experts, ep_size=2; counts = [[100, 90, 10, 5]]
@@ -51,7 +55,8 @@ def compute_static_eplb_plan(
     """
     if expert_counts.ndim != 2:
         raise ValueError(
-            f"expert_counts must be 2-D [num_layers, num_experts], got {tuple(expert_counts.shape)}"
+            "expert_counts must be 2-D [num_layers, num_experts], "
+            f"got {tuple(expert_counts.shape)}"
         )
     num_layers, num_experts = expert_counts.shape
     if ep_size <= 0 or num_experts % ep_size != 0:
@@ -60,7 +65,6 @@ def compute_static_eplb_plan(
         )
 
     per_rank = num_experts // ep_size
-    logical_to_phys = torch.empty((num_layers, num_experts), dtype=torch.int64)
     phys_to_logical = torch.empty((num_layers, num_experts), dtype=torch.int64)
 
     for layer in range(num_layers):
@@ -70,39 +74,84 @@ def compute_static_eplb_plan(
         rank_experts: list[list[int]] = [[] for _ in range(ep_size)]
         for logical_expert in order:
             target_rank = min(
-                (r for r in range(ep_size) if len(rank_experts[r]) < per_rank),
-                key=lambda r: rank_loads[r],
+                (rank for rank in range(ep_size) if len(rank_experts[rank]) < per_rank),
+                key=lambda rank: rank_loads[rank],
             )
             rank_experts[target_rank].append(logical_expert)
             rank_loads[target_rank] += counts[logical_expert]
 
         for rank in range(ep_size):
             for slot, logical_expert in enumerate(rank_experts[rank]):
-                phys_expert = rank * per_rank + slot
-                logical_to_phys[layer, logical_expert] = phys_expert
-                phys_to_logical[layer, phys_expert] = logical_expert
+                phys_to_logical[layer, rank * per_rank + slot] = logical_expert
 
-    return {
-        "logical_to_phys": logical_to_phys,
-        "phys_to_logical": phys_to_logical,
-    }
+    return phys_to_logical
+
+
+def _validate_permutation(perm: torch.Tensor, *, num_experts: int, layer: int) -> None:
+    if perm.ndim != 1 or perm.shape[0] != num_experts:
+        raise ValueError(
+            f"Layer {layer} EPLB permutation must have shape ({num_experts},), "
+            f"got {tuple(perm.shape)}"
+        )
+    expected = torch.arange(num_experts, dtype=torch.int64, device=perm.device)
+    if not torch.equal(perm.to(torch.int64).sort().values, expected):
+        raise ValueError(
+            f"Layer {layer} EPLB permutation is not a bijection of 0..{num_experts - 1}"
+        )
+
+
+def _permute_dim0_inplace(
+    tensor: torch.Tensor,
+    perm: torch.Tensor,
+    *,
+    num_experts: int,
+    name: str,
+) -> None:
+    if isinstance(tensor, DTensor):
+        if tensor.shape[0] != num_experts:
+            raise ValueError(
+                f"Expected dim 0 == {num_experts} for {name}, got {tuple(tensor.shape)}"
+            )
+        full = tensor.full_tensor()
+        permuted = full.index_select(0, perm.to(device=full.device))
+        redistributed = distribute_tensor(
+            permuted, tensor.device_mesh, tensor.placements
+        )
+        tensor.to_local().copy_(redistributed.to_local())
+        del full, permuted, redistributed
+        return
+
+    if tensor.shape[0] != num_experts:
+        raise ValueError(
+            f"Plain tensor {name} has dim 0 == {tensor.shape[0]}, expected "
+            f"{num_experts} (local-sharded non-DTensor storage like FlexShard is "
+            "not supported by static EPLB)"
+        )
+    tensor.copy_(tensor.index_select(0, perm.to(device=tensor.device)))
 
 
 def apply_static_eplb_permutation(
     model_parts: Iterable[nn.Module], phys_to_logical: torch.Tensor
 ) -> int:
-    """Permute ``router.gate``, ``routed_experts.w13``, and ``w2`` in-place.
+    """Permute every expert-indexed tensor in each :class:`MoE` module in-place.
 
-    Call once right after checkpoint load and before initial weight sync so
-    both trainer and inference replicas share the balanced physical layout.
+    Call once right after a fresh base checkpoint load and before initial weight
+    sync. Safe under pipeline parallelism (permutes only layers present on this
+    rank) and hybrid models with dense layers.
 
     Args:
         model_parts: Sharded or local model modules.
-        phys_to_logical: ``[num_layers, num_experts]`` permutation where
+        phys_to_logical: ``[num_layers, num_experts]`` bijection where
             ``new[p] = old[phys_to_logical[layer, p]]``.
 
     Returns:
-        Number of parameters permuted (``3 * num_layers`` for dense MoE stacks).
+        Number of MoE layers permuted on this rank.
+
+    Example:
+        # layer 0, phys_to_logical[0] = [2, 0, 3, 1]
+        # new router.gate.weight[0] = old router.gate.weight[2]
+        # new routed_experts.w13.weight[0] = old routed_experts.w13.weight[2]
+        # new expert_bias_E[0] = old expert_bias_E[2]
     """
     if phys_to_logical.ndim != 2:
         raise ValueError(
@@ -110,39 +159,90 @@ def apply_static_eplb_permutation(
             f"got {tuple(phys_to_logical.shape)}"
         )
 
-    t0 = time.perf_counter()
-    permuted_count = 0
+    start_s = time.perf_counter()
+    num_plan_layers = phys_to_logical.shape[0]
+    layers_permuted = 0
+
     with torch.no_grad():
         for model_part in model_parts:
-            for name, param in model_part.named_parameters():
-                match = _EXPERT_PARAM_RE.search(name)
-                if match is None:
+            for module_name, module in model_part.named_modules():
+                if not isinstance(module, MoE):
                     continue
-                layer_idx = int(match.group(1))
-                perm = phys_to_logical[layer_idx]
-                if isinstance(param, DTensor):
-                    full = param.full_tensor()
-                    perm_dev = perm.to(device=full.device)
-                    permuted = full.index_select(0, perm_dev).contiguous()
-                    new_dt = distribute_tensor(
-                        permuted, param.device_mesh, param.placements
+                if getattr(module.router, "num_expert_groups", None):
+                    raise ValueError(
+                        f"Static EPLB does not support group-limited routing on "
+                        f"{module_name!r} (moving experts across groups alters routing)"
                     )
-                    param.to_local().copy_(new_dt.to_local())
-                    del full, permuted, new_dt
-                else:
-                    perm_dev = perm.to(device=param.device)
-                    param.copy_(param.index_select(0, perm_dev))
-                permuted_count += 1
+                match = _LAYER_IDX_RE.search(module_name)
+                if match is None:
+                    raise ValueError(
+                        f"Could not infer global layer index from MoE module name "
+                        f"{module_name!r}"
+                    )
+                layer_idx = int(match.group(1))
+                if layer_idx >= num_plan_layers:
+                    raise ValueError(
+                        f"MoE layer index {layer_idx} exceeds plan rows "
+                        f"({num_plan_layers})"
+                    )
+                num_experts = module.num_experts
+                perm = phys_to_logical[layer_idx]
+                _validate_permutation(perm, num_experts=num_experts, layer=layer_idx)
 
-    expected = 3 * phys_to_logical.shape[0]
-    if permuted_count != expected:
+                # Router gate weight and optional bias.
+                _permute_dim0_inplace(
+                    module.router.gate.weight,
+                    perm,
+                    num_experts=num_experts,
+                    name=f"{module_name}.router.gate.weight",
+                )
+                if module.router.gate.bias is not None:
+                    _permute_dim0_inplace(
+                        module.router.gate.bias,
+                        perm,
+                        num_experts=num_experts,
+                        name=f"{module_name}.router.gate.bias",
+                    )
+
+                # Auxiliary-loss-free load-balancing expert bias buffer.
+                if module.expert_bias_E is not None:
+                    _permute_dim0_inplace(
+                        module.expert_bias_E,
+                        perm,
+                        num_experts=num_experts,
+                        name=f"{module_name}.expert_bias_E",
+                    )
+
+                # All routed_experts params and persistent buffers (w13, w2, biases, LoRA).
+                for pname, param in module.routed_experts.named_parameters():
+                    _permute_dim0_inplace(
+                        param,
+                        perm,
+                        num_experts=num_experts,
+                        name=f"{module_name}.routed_experts.{pname}",
+                    )
+                for bname, buf in module.routed_experts.named_buffers():
+                    if (
+                        buf is not None
+                        and buf.ndim >= 1
+                        and buf.shape[0] == num_experts
+                    ):
+                        _permute_dim0_inplace(
+                            buf,
+                            perm,
+                            num_experts=num_experts,
+                            name=f"{module_name}.routed_experts.{bname}",
+                        )
+
+                layers_permuted += 1
+
+    if layers_permuted == 0:
         raise RuntimeError(
-            f"Static EPLB permuted {permuted_count} params, expected {expected} "
-            "(router.gate.weight + routed_experts.w13.weight + routed_experts.w2.weight)"
+            "apply_static_eplb_permutation found 0 MoE modules in model_parts"
         )
     logger.info(
-        "Applied static EPLB permutation to %d parameters in %.2fs",
-        permuted_count,
-        time.perf_counter() - t0,
+        "Applied static EPLB permutation to %d MoE layer(s) in %.2fs",
+        layers_permuted,
+        time.perf_counter() - start_s,
     )
-    return permuted_count
+    return layers_permuted

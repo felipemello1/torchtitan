@@ -168,10 +168,29 @@ class Trainer(Configurable):
         )
 
         engine.load_checkpoint()
-        if config.static_eplb_plan_path is not None:
-            plan = torch.load(config.static_eplb_plan_path, map_location="cpu")
-            apply_static_eplb_permutation(engine.model_parts, plan["phys_to_logical"])
+        # Only permute on a fresh base-checkpoint start: a resumed checkpoint
+        # already stores permuted weights and aligned optimizer states.
+        if config.static_eplb_plan_path is not None and engine.num_completed_steps == 0:
+            plan = torch.load(
+                config.static_eplb_plan_path, map_location="cpu", weights_only=True
+            )
+            if isinstance(plan, dict):
+                if "phys_to_logical" not in plan:
+                    raise ValueError(
+                        f"Static EPLB plan at {config.static_eplb_plan_path!r} "
+                        "must contain 'phys_to_logical'"
+                    )
+                phys_to_logical = plan["phys_to_logical"]
+            elif isinstance(plan, torch.Tensor):
+                phys_to_logical = plan
+            else:
+                raise ValueError(
+                    f"Static EPLB plan at {config.static_eplb_plan_path!r} must be a "
+                    f"tensor or dict, got {type(plan).__name__}"
+                )
+            apply_static_eplb_permutation(engine.model_parts, phys_to_logical)
             if engine.device.type != "cpu":
+                # Ensure in-place DTensor copies complete before initial weight sync.
                 torch.accelerator.synchronize(engine.device)
         if engine.device.type == "cpu":
             self._push_model_state_dict_stream = None

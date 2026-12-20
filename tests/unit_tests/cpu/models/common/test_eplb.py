@@ -7,22 +7,57 @@
 import pytest
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
+from torchtitan.models.common.activation import Softmax
+from torchtitan.models.common.linear import GroupedLinear, Linear
 from torchtitan.models.common.moe.eplb import (
     apply_static_eplb_permutation,
     compute_static_eplb_plan,
 )
+from torchtitan.models.common.moe.moe import (
+    MoE,
+    RoutedExperts,
+    TokenChoiceTopKRouter,
+)
+from torchtitan.models.common.moe.token_dispatcher import LocalTokenDispatcher
+
+
+def _build_real_moe(
+    *, dim: int = 32, hidden_dim: int = 16, num_experts: int = 8, top_k: int = 2
+) -> MoE:
+    cfg = MoE.Config(
+        num_experts=num_experts,
+        load_balance_coeff=1e-3,
+        router=TokenChoiceTopKRouter.Config(
+            gate=Linear.Config(in_features=dim, out_features=num_experts, bias=True),
+            num_experts=num_experts,
+            top_k=top_k,
+            score_func=Softmax.Config(),
+        ),
+        routed_experts=RoutedExperts.Config(
+            w13=GroupedLinear.Config(
+                in_features=dim,
+                out_features=hidden_dim,
+                group_size=num_experts,
+                num_linears=2,
+            ),
+            w2=GroupedLinear.Config(
+                in_features=hidden_dim,
+                out_features=dim,
+                group_size=num_experts,
+            ),
+            token_dispatcher=LocalTokenDispatcher.Config(
+                num_experts=num_experts, top_k=top_k
+            ),
+        ),
+    )
+    return cfg.build()
 
 
 def test_compute_static_eplb_plan_balances_skewed_experts() -> None:
     counts = torch.tensor([[100, 90, 80, 70, 10, 5, 5, 0]], dtype=torch.int64)
-    plan = compute_static_eplb_plan(counts, ep_size=4)
-    p2l = plan["phys_to_logical"]
-    l2p = plan["logical_to_phys"]
-
-    # Round-trip bijection check.
-    assert torch.equal(torch.gather(l2p, 1, p2l), torch.arange(8).unsqueeze(0))
+    p2l = compute_static_eplb_plan(counts, ep_size=4)
+    assert torch.equal(p2l.sort(dim=1).values, torch.arange(8).unsqueeze(0))
 
     # Skew drops from 190 / 90 = 2.11x to <= 1.12x across 4 EP ranks.
     balanced = torch.gather(counts, 1, p2l).view(1, 4, 2).sum(dim=2).float()
@@ -30,60 +65,48 @@ def test_compute_static_eplb_plan_balances_skewed_experts() -> None:
     assert skew < 1.15
 
 
-def test_apply_static_eplb_permutation_preserves_moe_output_bitwise() -> None:
+def test_apply_static_eplb_preserves_real_moe_output_with_expert_bias() -> None:
     torch.manual_seed(0)
-    num_tokens, dim, num_experts, top_k, ffn_dim = 12, 32, 8, 2, 16
-
-    class _TinyMoE(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.router = nn.Module()
-            self.router.gate = nn.Linear(dim, num_experts, bias=False)
-            self.routed_experts = nn.Module()
-            self.routed_experts.w13 = nn.Module()
-            self.routed_experts.w13.weight = nn.Parameter(
-                torch.randn(num_experts, 2 * ffn_dim, dim)
-            )
-            self.routed_experts.w2 = nn.Module()
-            self.routed_experts.w2.weight = nn.Parameter(
-                torch.randn(num_experts, dim, ffn_dim)
-            )
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            probs = torch.softmax(self.router.gate(x), dim=-1)
-            scores, ids = torch.topk(probs, top_k, dim=-1)
-            out = torch.zeros_like(x)
-            for t in range(x.shape[0]):
-                for k in range(top_k):
-                    e = ids[t, k].item()
-                    g, u = F.linear(
-                        x[t : t + 1], self.routed_experts.w13.weight[e]
-                    ).chunk(2, dim=-1)
-                    h = F.silu(g) * u
-                    out[t] += scores[t, k] * F.linear(
-                        h, self.routed_experts.w2.weight[e]
-                    ).squeeze(0)
-            return out
-
     model = nn.Module()
-    layer0 = nn.Module()
-    layer0.feed_forward = _TinyMoE()
-    model.layers = nn.ModuleList([layer0])
+    dense_layer = nn.Module()
+    dense_layer.feed_forward = nn.Linear(32, 32)
+    moe_layer = nn.Module()
+    moe_layer.feed_forward = _build_real_moe(dim=32, hidden_dim=16, num_experts=8)
+    assert moe_layer.feed_forward.expert_bias_E is not None
+    # Non-zero expert_bias_E and gate.bias catch any partial permutation.
+    with torch.no_grad():
+        moe_layer.feed_forward.expert_bias_E.copy_(torch.linspace(-0.5, 0.5, 8))
+        moe_layer.feed_forward.router.gate.bias.copy_(torch.linspace(-0.3, 0.3, 8))
+    # Layer 0 is dense; layer 1 is MoE (verifies dense layers are skipped cleanly).
+    model.layers = nn.ModuleList([dense_layer, moe_layer])
 
-    x = torch.randn(num_tokens, dim)
-    before = layer0.feed_forward(x).clone()
+    x = torch.randn(12, 32)
+    before = moe_layer.feed_forward(x).clone()
 
-    counts = torch.tensor([[50, 40, 10, 5, 3, 2, 1, 0]], dtype=torch.int64)
+    counts = torch.tensor(
+        [[1, 1, 1, 1, 1, 1, 1, 1], [50, 40, 10, 5, 3, 2, 1, 0]], dtype=torch.int64
+    )
     plan = compute_static_eplb_plan(counts, ep_size=4)
-    count = apply_static_eplb_permutation([model], plan["phys_to_logical"])
-    assert count == 3
+    permuted_layers = apply_static_eplb_permutation([model], plan)
+    assert permuted_layers == 1
 
-    after = layer0.feed_forward(x)
+    after = moe_layer.feed_forward(x)
     torch.testing.assert_close(after, before, rtol=1e-5, atol=1e-5)
 
 
-def test_apply_static_eplb_permutation_raises_on_count_mismatch() -> None:
-    empty = nn.Linear(4, 4)
-    p2l = torch.arange(8).unsqueeze(0)
-    with pytest.raises(RuntimeError, match="expected 3"):
-        apply_static_eplb_permutation([empty], p2l)
+def test_apply_static_eplb_rejects_invalid_permutation_and_grouped_router() -> None:
+    model = nn.Module()
+    layer = nn.Module()
+    layer.feed_forward = _build_real_moe(dim=16, hidden_dim=8, num_experts=8)
+    model.layers = nn.ModuleList([layer])
+
+    # Duplicate expert id is not a bijection.
+    bad_plan = torch.tensor([[0, 0, 2, 3, 4, 5, 6, 7]], dtype=torch.int64)
+    with pytest.raises(ValueError, match="bijection"):
+        apply_static_eplb_permutation([model], bad_plan)
+
+    # Group-limited router (e.g. DeepSeek-V3) must be rejected.
+    layer.feed_forward.router.num_expert_groups = 2
+    good_plan = torch.arange(8, dtype=torch.int64).unsqueeze(0)
+    with pytest.raises(ValueError, match="group-limited"):
+        apply_static_eplb_permutation([model], good_plan)
