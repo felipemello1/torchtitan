@@ -111,30 +111,22 @@ def add_extra_vllm_engine_args(
     engine_kwargs.update(extra_engine_args)
 
 
-def _request_priority(group_id: int, request_id: str, *, laggard_first: bool) -> int:
+def _request_priority(group_id: int, turn_index: int, *, laggard_first: bool) -> int:
     """Compute vLLM scheduling priority (smaller runs first, preempted last).
 
-    Validation requests (``group_id < 0``) always get priority ``-1``.
-    When ``laggard_first=True``, training requests encode ``group_id * 100 + turn_idx``
-    (capped at 99) so older groups still strictly beat newer groups, while lagging
-    rollouts at earlier turns beat front-runners inside the same group.
+    Example:
+        # laggard_first=True
+        # val group_id=-7, turn_index=10   -> -1  (validation runs first)
+        # train group_id=0, turn_index=5   -> 5   (laggard ahead of turn 25)
+        # train group_id=0, turn_index=25  -> 25
+        # train group_id=0, turn_index=150 -> 99  (clamped below group 1)
+        # train group_id=1, turn_index=0   -> 100 (older group beats newer)
     """
-    base = max(group_id, -1)
-    if not laggard_first or base < 0:
-        return base
-    marker = "/request="
-    pos = request_id.rfind(marker)
-    turn_idx = 0
-    if pos >= 0:
-        digits: list[str] = []
-        for ch in request_id[pos + len(marker) :]:
-            if ch.isdigit():
-                digits.append(ch)
-            else:
-                break
-        if digits:
-            turn_idx = min(int("".join(digits)), 99)
-    return base * 100 + turn_idx
+    clamped_group = max(group_id, -1)
+    if not laggard_first or clamped_group < 0:
+        return clamped_group
+    clamped_turn = min(max(turn_index, 0), 99)
+    return clamped_group * 100 + clamped_turn
 
 
 def _validate_platform(
@@ -245,9 +237,9 @@ class VLLMEngine(GenerationEngine):
         cache release hints when sessions end. None disables both behaviors."""
 
         laggard_first_priority: bool = False
-        """Within each training rollout group, prioritize lagging turns (lower turn
-        index parsed from ``<session>/request=<turn>``) ahead of front-runners via
-        ``priority = group_id * 100 + min(turn_idx, 99)``. Older groups still strictly
+        """Within each training rollout group, prioritize lagging turns (lower
+        ``EngineRequest.turn_index``) ahead of front-runners via
+        ``group_id * 100 + min(turn_index, 99)``. Older groups still strictly
         beat newer groups, and validation stays at priority ``-1``."""
 
         @property
@@ -480,8 +472,9 @@ class VLLMEngine(GenerationEngine):
         if max_num_batched_tokens is not None:
             engine_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
         engine_kwargs["watermark"] = self.config.watermark
-        # Smaller `priority` runs first and is preempted last; we pass `EngineRequest.group_id`
-        # (-1 for all validation), so older groups have higher priority (see its docstring).
+        # Smaller `priority` runs first and is preempted last; `_request_priority`
+        # maps `EngineRequest.group_id` (and `turn_index` when laggard-first is on;
+        # -1 for all validation) so older groups have higher priority.
         # TODO: validation requests (priority -1) are admitted before training requests, also while a
         # validation runs beside training. Measure the step-time cost of a validation; consider a priority
         # between training groups.
@@ -610,7 +603,7 @@ class VLLMEngine(GenerationEngine):
                     arrival_time=request.arrival_time,
                     priority=_request_priority(
                         request.group_id,
-                        request.request_id,
+                        request.turn_index,
                         laggard_first=self.config.laggard_first_priority,
                     ),
                 )

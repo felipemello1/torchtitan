@@ -788,6 +788,7 @@ class Controller(Configurable):
             group_id: int,
             routing_session_id: str | None = None,
             sampling_config: RequestSampling,
+            turn_index: int = 0,
         ) -> Completion | None:
             # TODO: a cancelled caller releases while the generator still runs its call,
             #   and a caller that dies never releases. Moot today: nothing cancels a
@@ -802,6 +803,7 @@ class Controller(Configurable):
                     group_id=group_id,
                     routing_session_id=routing_session_id,
                     sampling_config=sampling_config,
+                    turn_index=turn_index,
                 )
             finally:
                 generator_router.release_reservation.broadcast(request_id)

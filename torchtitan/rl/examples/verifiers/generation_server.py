@@ -307,6 +307,7 @@ class GenerationServer(Configurable):
                 group_id=group_id,
                 routing_session_id=session_id,
                 sampling_config=sampling,
+                turn_index=request_index,
             )
         )
         session_calls = self.calls_in_flight.setdefault(session_id, set())

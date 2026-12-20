@@ -169,18 +169,18 @@ class Generator(Configurable):
         """
 
         debug: DebugConfig = field(default_factory=DebugConfig)
+        """Debug and determinism settings."""
 
         gil_switch_interval_s: float | None = None
-        """If set, call ``sys.setswitchinterval`` after engine initialization so the
+        """Process-wide ``sys.setswitchinterval`` applied after engine startup so the
         engine-loop thread yields the GIL faster to the actor's asyncio loop."""
 
         gc_freeze_after_init: bool = False
-        """If True, run ``gc.collect()`` and ``gc.freeze()`` after engine startup so
-        long-lived model and engine objects are excluded from GC sweeps."""
+        """Process-wide ``gc.collect()`` + ``gc.freeze()`` after engine startup so
+        long-lived model and engine objects are excluded from cyclic GC sweeps."""
 
         gc_gen0_threshold: int | None = None
-        """If set, raise the gen-0 cyclic GC threshold after engine startup."""
-        """Debug and determinism settings."""
+        """Process-wide gen-0 cyclic GC threshold applied after engine startup."""
 
         max_engine_steps_between_decisions: int = 16
         """Controls how many `engine.step()` calls the `engine_loop` performs before processing a new decision.
@@ -216,6 +216,19 @@ class Generator(Configurable):
         generator rank."""
 
         def __post_init__(self):
+            if (
+                self.gil_switch_interval_s is not None
+                and self.gil_switch_interval_s <= 0
+            ):
+                raise ValueError(
+                    "gil_switch_interval_s must be positive, "
+                    f"got {self.gil_switch_interval_s}"
+                )
+            if self.gc_gen0_threshold is not None and self.gc_gen0_threshold <= 0:
+                raise ValueError(
+                    "gc_gen0_threshold must be positive, "
+                    f"got {self.gc_gen0_threshold}"
+                )
             # The generator runs full expert parallelism: the engine forms the EP
             # group from all DP*TP ranks, so expert_parallel_degree must equal
             # data_parallel_degree * tensor_parallel_degree (or 1 to disable EP).
@@ -419,23 +432,13 @@ class Generator(Configurable):
 
     @staticmethod
     def _apply_interpreter_tuning(config: Config) -> None:
-        """Apply optional Python GIL/GC tuning once long-lived engine objects exist."""
+        """Apply optional process-wide Python GIL/GC tuning after engine startup."""
         if config.gil_switch_interval_s is not None:
-            if config.gil_switch_interval_s <= 0:
-                raise ValueError(
-                    "gil_switch_interval_s must be positive, "
-                    f"got {config.gil_switch_interval_s}"
-                )
             sys.setswitchinterval(config.gil_switch_interval_s)
         if config.gc_freeze_after_init:
             gc.collect()
             gc.freeze()
         if config.gc_gen0_threshold is not None:
-            if config.gc_gen0_threshold <= 0:
-                raise ValueError(
-                    "gc_gen0_threshold must be positive, "
-                    f"got {config.gc_gen0_threshold}"
-                )
             _, gen1, gen2 = gc.get_threshold()
             gc.set_threshold(config.gc_gen0_threshold, gen1, gen2)
 
@@ -488,6 +491,7 @@ class Generator(Configurable):
         group_id: int,
         routing_session_id: str,
         sampling_config: RequestSampling,
+        turn_index: int = 0,
     ) -> Completion:
         """Generates one completion for one prompt.
 
@@ -527,6 +531,7 @@ class Generator(Configurable):
                 group_id=group_id,
                 routing_session_id=routing_session_id,
                 arrival_time=time.time(),
+                turn_index=turn_index,
             )
         )
 

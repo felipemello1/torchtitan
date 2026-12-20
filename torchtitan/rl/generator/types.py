@@ -104,9 +104,11 @@ class EngineRequest:
     """The prompt's tokens and images, with the image files' bytes (not pixels)."""
     sampling: RequestSampling
     group_id: int
-    """Rollout group id. Sets the vLLM priority: lower is admitted first and preempted last.
-    Training ids grow as groups start. Validation ids count down (-1, -2, ...),
-    so all validation gets priority -1: it runs in arrival order (not newest first), before training.
+    """Rollout group id. Sets the vLLM priority (together with ``turn_index`` when
+    ``VLLMEngine.Config.laggard_first_priority`` is True): lower is admitted first
+    and preempted last. Training ids grow as groups start. Validation ids count down
+    (-1, -2, ...), so all validation gets priority -1: it runs in arrival order
+    (not newest first), before training.
 
         waiting, in arrival order:  g7 turn 1   g9 turn 1   g4 turn 2   val -1      val -2
         priority:                   7           9           4           -1          -1
@@ -117,6 +119,8 @@ class EngineRequest:
     arrival_time: float
     """Rank 0's `time.time()` in `generate`; vLLM breaks priority ties by it and measures TTFT from it.
     All TP ranks pass this one value, so they order ties the same way even if their clocks differ."""
+    turn_index: int = 0
+    """Zero-based turn index within the rollout; used by laggard-first priority."""
     min_policy_version: int = field(init=False)
     """Oldest policy version this request's KV can come from; rank 0 sets it at admission.
     Without a KV reset on model state dict load it is the group's pinned version and salts the

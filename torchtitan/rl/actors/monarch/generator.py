@@ -92,6 +92,7 @@ class _GeneratorActorEndpoints:
         group_id: int,
         routing_session_id: str,
         sampling_config: RequestSampling,
+        turn_index: int = 0,
     ) -> Completion:
         return await super().generate(
             prompt,
@@ -99,6 +100,7 @@ class _GeneratorActorEndpoints:
             group_id=group_id,
             routing_session_id=routing_session_id,
             sampling_config=sampling_config,
+            turn_index=turn_index,
         )
 
     @concurrent_endpoint
