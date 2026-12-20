@@ -97,9 +97,10 @@ class Trainer(Configurable):
 
         static_eplb_plan_path: str | None = None
         """Optional path to a ``torch.save`` static EPLB plan holding
-        ``phys_to_logical`` (``[num_layers, num_experts]``). When set, permutes
-        ``router.gate``, ``routed_experts.w13``, and ``w2`` right after
-        checkpoint load and before initial weight sync."""
+        ``phys_to_logical`` (``[num_layers, num_experts]``). Permutes every
+        expert-indexed tensor of each MoE (router gate, ``expert_bias_E``,
+        routed experts) once on a fresh start (step 0) before initial weight
+        sync. Incompatible with ``model_param_checkpoint_type_map``."""
 
     def __init__(
         self,
@@ -168,6 +169,17 @@ class Trainer(Configurable):
         )
 
         engine.load_checkpoint()
+        # Reject mixed BASE (unpermuted) + folder (permuted) resume layouts.
+        if (
+            config.static_eplb_plan_path is not None
+            and config.checkpointer is not None
+            and getattr(config.checkpointer, "model_param_checkpoint_type_map", None)
+        ):
+            raise ValueError(
+                "static_eplb_plan_path cannot be combined with "
+                "checkpointer.model_param_checkpoint_type_map because BASE "
+                "parameters would resume unpermuted alongside permuted experts"
+            )
         # Only permute on a fresh base-checkpoint start: a resumed checkpoint
         # already stores permuted weights and aligned optimizer states.
         if config.static_eplb_plan_path is not None and engine.num_completed_steps == 0:

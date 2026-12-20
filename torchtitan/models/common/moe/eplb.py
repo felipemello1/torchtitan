@@ -213,7 +213,8 @@ def apply_static_eplb_permutation(
                         name=f"{module_name}.expert_bias_E",
                     )
 
-                # All routed_experts params and persistent buffers (w13, w2, biases, LoRA).
+                # All routed_experts params and persistent buffers (w13, w2,
+                # biases, LoRA).
                 for pname, param in module.routed_experts.named_parameters():
                     _permute_dim0_inplace(
                         param,
