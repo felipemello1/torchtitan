@@ -24,6 +24,7 @@ from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.models.base.model import BaseModel
 from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
+from torchtitan.models.common.moe.eplb import apply_static_eplb_permutation
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
@@ -94,6 +95,12 @@ class Trainer(Configurable):
         model: BaseModel.Config
         """Trainer model config, built for ``parallelism``."""
 
+        static_eplb_plan_path: str | None = None
+        """Optional path to a ``torch.save`` static EPLB plan holding
+        ``phys_to_logical`` (``[num_layers, num_experts]``). When set, permutes
+        ``router.gate``, ``routed_experts.w13``, and ``w2`` right after
+        checkpoint load and before initial weight sync."""
+
     def __init__(
         self,
         config: Config,
@@ -161,6 +168,11 @@ class Trainer(Configurable):
         )
 
         engine.load_checkpoint()
+        if config.static_eplb_plan_path is not None:
+            plan = torch.load(config.static_eplb_plan_path, map_location="cpu")
+            apply_static_eplb_permutation(engine.model_parts, plan["phys_to_logical"])
+            if engine.device.type != "cpu":
+                torch.accelerator.synchronize(engine.device)
         if engine.device.type == "cpu":
             self._push_model_state_dict_stream = None
         else:
