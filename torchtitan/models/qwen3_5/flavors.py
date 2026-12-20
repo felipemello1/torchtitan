@@ -76,12 +76,11 @@ from .model import (
     Qwen35MultimodalModel,
     Qwen35TransformerBlock,
 )
-from .moe import SigmoidGatedFeedForward
+from .moe import ScalarGateLinear, SigmoidGatedFeedForward
 from .rope import MRoPE
 from .sharding import (
     attention_sharding_config,
     conv_weight_sharding_config,
-    decoder_norm_sharding_config,
     gated_delta_net_sharding_config,
     gated_rms_norm_sharding_config,
     inner_gated_delta_net_sharding_config,
@@ -223,15 +222,16 @@ def _shared_experts_config(
 ) -> SigmoidGatedFeedForward.Config:
     """Build Qwen3.5's sigmoid-gated shared-expert config (SwiGLU FFN + gate)."""
     depth_init = _depth_init(layer_id)
+    w13_cls = ColumnParallelLinear.Config if enable_sp else Linear.Config
     return SigmoidGatedFeedForward.Config(
-        # The shared expert gathers once because w13 and the sigmoid gate
-        # consume the same input.
-        w13=Linear.Config(
+        # Under SP, gate runs on the local S(0) shard while w13 uses
+        # ColumnParallelLinear so AsyncTensorParallelTransform can overlap it.
+        w13=w13_cls(
             in_features=dim,
             out_features=hidden_dim,
             num_linears=2,
             param_init=fused_gate_up_param_init(_LINEAR_INIT, _LINEAR_INIT),
-            sharding_config=sigmoid_gated_w13_sharding_config(),
+            sharding_config=sigmoid_gated_w13_sharding_config(enable_sp=enable_sp),
         ),
         w2=make_shared_expert_down_proj_config(
             in_features=hidden_dim,
@@ -239,11 +239,11 @@ def _shared_experts_config(
             param_init=depth_init,
             enable_sp=enable_sp,
         ),
-        gate=Linear.Config(
+        gate=ScalarGateLinear.Config(
             in_features=dim,
             out_features=1,
             param_init=_LINEAR_INIT,
-            sharding_config=sigmoid_gate_sharding_config(),
+            sharding_config=sigmoid_gate_sharding_config(enable_sp=enable_sp),
         ),
         sharding_config=shared_experts_sharding_config(enable_sp=enable_sp),
     )
@@ -546,8 +546,7 @@ def _build_qwen35_layers(
                     enable_sp=enable_sp,
                 ),
                 attention_norm=_offset_norm(
-                    dim,
-                    sharding_config=decoder_norm_sharding_config(enable_sp=enable_sp),
+                    dim, sharding_config=norm_sharding_config(enable_sp=enable_sp)
                 ),
                 ffn_norm=_offset_norm(
                     dim, sharding_config=norm_sharding_config(enable_sp=enable_sp)
@@ -641,8 +640,7 @@ def _build_qwen35_moe_layers(
                     enable_sp=enable_sp,
                 ),
                 attention_norm=_offset_norm(
-                    dim,
-                    sharding_config=decoder_norm_sharding_config(enable_sp=enable_sp),
+                    dim, sharding_config=norm_sharding_config(enable_sp=enable_sp)
                 ),
                 ffn_norm=_offset_norm(
                     dim, sharding_config=norm_sharding_config(enable_sp=enable_sp)

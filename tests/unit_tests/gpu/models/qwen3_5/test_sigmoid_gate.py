@@ -7,9 +7,10 @@
 import unittest
 
 import torch
+import torch.nn.functional as F
 
 from torchtitan.distributed.local_compile import LocalCompileConfig
-from torchtitan.models.qwen3_5.moe import sigmoid_gate
+from torchtitan.models.qwen3_5.moe import ScalarGateLinear, sigmoid_gate
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
@@ -65,6 +66,33 @@ class TestSigmoidGateLocalCompile(unittest.TestCase):
 
         for full, splits in zip((output, *grads), zip(*split_results), strict=True):
             self.assertTrue(torch.equal(full, torch.cat(splits)))
+
+    def test_scalar_gate_linear_matches_f_linear_bitwise(self):
+        LocalCompileConfig(regions=["shared_expert_gate_dgrad"]).apply()
+        gen = torch.Generator(device="cuda").manual_seed(7)
+        x = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16, generator=gen)
+        w = torch.randn(1, 256, device="cuda", dtype=torch.bfloat16, generator=gen)
+        dy = torch.randn(128, 1, device="cuda", dtype=torch.bfloat16, generator=gen)
+
+        x_ref = x.clone().requires_grad_()
+        w_ref = w.clone().requires_grad_()
+        y_ref = F.linear(x_ref, w_ref)
+        dx_ref, dw_ref = torch.autograd.grad(y_ref, (x_ref, w_ref), dy)
+
+        gate = (
+            ScalarGateLinear.Config(in_features=256, out_features=1)
+            .build()
+            .to(device="cuda", dtype=torch.bfloat16)
+        )
+        with torch.no_grad():
+            gate.weight.copy_(w)
+        x_fast = x.clone().requires_grad_()
+        y_fast = gate(x_fast)
+        dx_fast, dw_fast = torch.autograd.grad(y_fast, (x_fast, gate.weight), dy)
+
+        self.assertTrue(torch.equal(y_fast, y_ref))
+        self.assertTrue(torch.equal(dx_fast, dx_ref))
+        self.assertTrue(torch.equal(dw_fast, dw_ref))
 
 
 if __name__ == "__main__":

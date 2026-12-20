@@ -45,16 +45,6 @@ def transformer_block_sharding_config(*, enable_sp: bool) -> ShardingConfig:
     )
 
 
-def decoder_norm_sharding_config(*, enable_sp: bool) -> ShardingConfig:
-    """Pre-attention norm: Replicate weight, residual-layout activations."""
-    activation_layout = residual_activation_placement(enable_sp=enable_sp)
-    return ShardingConfig(
-        state_shardings={"weight": dense_param_placement(tp=spmd.R)},
-        input_shardings={"input": activation_layout},
-        output_shardings=activation_layout,
-    )
-
-
 def attention_sharding_config(*, enable_sp: bool) -> ShardingConfig:
     """Full-attention boundary: ``x_TD`` in and out in the residual layout."""
     layout = residual_activation_placement(enable_sp=enable_sp)
@@ -125,23 +115,31 @@ def gated_delta_net_sharding_config(*, enable_sp: bool) -> ShardingConfig:
     )
 
 
-def sigmoid_gated_w13_sharding_config() -> ShardingConfig:
-    """Shared-expert ``w13`` over the input the shared FFN gathers once."""
+def sigmoid_gated_w13_sharding_config(*, enable_sp: bool = False) -> ShardingConfig:
+    """Shared-expert ``w13`` sharding: gathers from ``S(0)`` under SP, else ``R``."""
     return stacked_colwise_sharding_config(
-        input_layout=replicated_activation_placement()
+        input_layout=(
+            residual_activation_placement(enable_sp=True)
+            if enable_sp
+            else replicated_activation_placement()
+        )
     )
 
 
-def sigmoid_gate_sharding_config() -> ShardingConfig:
-    """Shared-expert sigmoid gate: Replicate weights and activations."""
-    replicated = replicated_activation_placement()
+def sigmoid_gate_sharding_config(*, enable_sp: bool = False) -> ShardingConfig:
+    """Shared-expert sigmoid gate: Replicate weights; ``S(0)`` activations under SP."""
+    layout = (
+        residual_activation_placement(enable_sp=True)
+        if enable_sp
+        else replicated_activation_placement()
+    )
     return ShardingConfig(
         state_shardings={
             "weight": dense_param_placement(tp=spmd.R),
             "bias": dense_param_placement(tp=spmd.R),
         },
-        input_shardings={"input": replicated},
-        output_shardings=replicated,
+        input_shardings={"input": layout},
+        output_shardings=layout,
     )
 
 
