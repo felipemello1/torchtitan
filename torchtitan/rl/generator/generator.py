@@ -9,8 +9,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
+import math
 import os
+import sys
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -38,7 +41,6 @@ from torchtitan.rl.rollout.types import Completion, Prompt
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
-    shard_layout,
     TensorShard,
     TrainerSource,
 )
@@ -76,15 +78,18 @@ class Generator(Configurable):
     engine loop reads on a load: the router awaits it before `load_model_state_dict`, and the
     controller awaits that load before the trainer's next push, so the two never overlap.
     With ``model_state_dict_load_mode="gpu_fetch"``, the prefetch is a no-op and the load reads
-    the StorageVolume snapshot directly into the engine's weights; it resolves only after every
+    the trainer's staging buffers (with a ``ModelStateDictTransport``) or the StorageVolume
+    snapshot directly into the engine's weights; it resolves only after every
     rank finishes reading, so the trainer's next push cannot overwrite it mid-read.
 
     Args:
         config: Generator-specific configuration, including its model.
         precision: The trainer's dtypes, which the generator's model mirrors.
         model_path: Path to the HF model checkpoint.
-        max_num_seqs: The engine's upper bound on concurrently scheduled sequences (it may admit
-            fewer if KV is tight).
+        avg_num_seqs_per_dp_rank: Each generator DP rank's even share of the training
+            rollouts in flight. With ``Config.max_num_seqs`` it sets the engine's upper bound
+            on concurrently scheduled sequences (``Config.resolve_max_num_seqs``); the engine
+            may admit fewer if KV is tight.
         max_num_topk_logprobs: The engine's upper bound on a request's
             ``RequestSampling.num_topk_logprobs``.
         output_dir: Structured-logger output directory.
@@ -147,6 +152,14 @@ class Generator(Configurable):
         (prefill + decode, summed over the batch). ``None`` (default) leaves the
         engine's own default in place."""
 
+        max_num_seqs: int | None = None
+        """The engine's cap on concurrently scheduled sequences per generator DP rank.
+        ``None`` (default) derives it from the rollouts in flight
+        (``resolve_max_num_seqs``). Set it lower when the derived cap OOMs the generator
+        at startup: vLLM's CUDA graph memory profile allocates one KV page per sequence,
+        and pages hold 256 tokens on GPUs older than SM90 (PyTorch's FA2 paged KV requires
+        it, see ``VLLMEngine``)."""
+
         checkpointer: CheckpointManager.Config | None = None
         """Optional initial-weight loader for the engine's model.
 
@@ -157,6 +170,17 @@ class Generator(Configurable):
 
         debug: DebugConfig = field(default_factory=DebugConfig)
         """Debug and determinism settings."""
+
+        gil_switch_interval_s: float | None = None
+        """Process-wide ``sys.setswitchinterval`` applied after engine startup so the
+        engine-loop thread yields the GIL faster to the actor's asyncio loop."""
+
+        gc_freeze_after_init: bool = False
+        """Process-wide ``gc.collect()`` + ``gc.freeze()`` after engine startup so
+        long-lived model and engine objects are excluded from cyclic GC sweeps."""
+
+        gc_gen0_threshold: int | None = None
+        """Process-wide gen-0 cyclic GC threshold applied after engine startup."""
 
         max_engine_steps_between_decisions: int = 16
         """Controls how many `engine.step()` calls the `engine_loop` performs before processing a new decision.
@@ -192,6 +216,19 @@ class Generator(Configurable):
         generator rank."""
 
         def __post_init__(self):
+            if (
+                self.gil_switch_interval_s is not None
+                and self.gil_switch_interval_s <= 0
+            ):
+                raise ValueError(
+                    "gil_switch_interval_s must be positive, "
+                    f"got {self.gil_switch_interval_s}"
+                )
+            if self.gc_gen0_threshold is not None and self.gc_gen0_threshold <= 0:
+                raise ValueError(
+                    "gc_gen0_threshold must be positive, "
+                    f"got {self.gc_gen0_threshold}"
+                )
             # The generator runs full expert parallelism: the engine forms the EP
             # group from all DP*TP ranks, so expert_parallel_degree must equal
             # data_parallel_degree * tensor_parallel_degree (or 1 to disable EP).
@@ -220,13 +257,50 @@ class Generator(Configurable):
                     "cached KV cannot cross a policy update"
                 )
 
+        def resolve_max_num_seqs(self, avg_num_seqs_per_dp_rank: int) -> int:
+            """The engine's ``max_num_seqs``: ``self.max_num_seqs`` when set, else 2x
+            ``avg_num_seqs_per_dp_rank`` rounded up to a power of two. Either must lie in
+            [token budget / 64, token budget]: an override outside raises, the derived value
+            is clamped. The token budget is ``max_num_batched_tokens``, or 2048 when unset.
+
+            Checked here, not in ``__post_init__``, so a value assigned after the config is
+            built is checked too.
+
+            Example (token budget unset, ``max_num_seqs`` unset):
+                avg 192 -> 2 x 192 = 384 -> 512
+                avg 22  -> 2 x 22 = 44   -> 64
+                avg 8   -> 2 x 8 = 16    -> 32
+            """
+            max_num_batched_tokens = self.max_num_batched_tokens or 2048
+            # TODO(https://github.com/Dao-AILab/flash-attention/issues/3117): drop the lower
+            # bound once fixed. vLLM's memory profile splits a power-of-two budget evenly over
+            # max_num_seqs; FA2 writes out of bounds past 64 each.
+            min_num_seqs = max_num_batched_tokens / 64
+            if self.max_num_seqs is not None:
+                # vLLM requires max_num_seqs <= max_num_batched_tokens.
+                if not min_num_seqs <= self.max_num_seqs <= max_num_batched_tokens:
+                    raise ValueError(
+                        f"generator.max_num_seqs ({self.max_num_seqs}) must be in "
+                        f"[{math.ceil(min_num_seqs)}, {max_num_batched_tokens}], i.e. "
+                        "[max_num_batched_tokens / 64, max_num_batched_tokens] with "
+                        f"max_num_batched_tokens={max_num_batched_tokens}."
+                    )
+                return self.max_num_seqs
+            # 2x is headroom
+            max_num_seqs = 2 ** math.ceil(
+                math.log2(max(2 * avg_num_seqs_per_dp_rank, min_num_seqs))
+            )
+            # vLLM requires max_num_seqs <= max_num_batched_tokens, which defaults to 2048 for
+            # the engine torchtitan builds.
+            return min(max_num_seqs, max_num_batched_tokens)
+
     def __init__(
         self,
         config: Config,
         *,
         precision: PrecisionConfig,
         model_path: str,
-        max_num_seqs: int,
+        avg_num_seqs_per_dp_rank: int,
         max_num_topk_logprobs: int,
         output_dir: str,
         rank: int | None = None,
@@ -257,6 +331,9 @@ class Generator(Configurable):
 
         set_batch_invariance(config.debug.batch_invariant)
         self._set_determinism(config.debug)
+
+        max_num_seqs = config.resolve_max_num_seqs(avg_num_seqs_per_dp_rank)
+        logger.info("max_num_seqs=%d per generator DP rank", max_num_seqs)
 
         with sl.log_trace_span("engine_init"):
             # The engine is built and used only on the engine loop thread (see `EngineLoop`).
@@ -318,6 +395,7 @@ class Generator(Configurable):
             )
 
         self._prefetched_model_state_dict = engine.prefetched_model_state_dict
+        self._model_state_dict_load_groups = engine.model_state_dict_load_groups
         # Set by `connect_model_state_dict_transport`; None reads from TorchStore.
         self._model_state_dict_transport: ModelStateDictTransport | None = None
         # Set by `initialize_torchstore_client`: the event loop TorchStore reads run on.
@@ -345,11 +423,24 @@ class Generator(Configurable):
             fetch_model_state_dict=(
                 self._copy_prefetched_model_state_dict
                 if config.model_state_dict_load_mode == "cpu_prefetch"
-                else self._fetch_model_state_dict_from_storage_volume
+                else self._fetch_model_state_dict_into_gpu
             ),
         )
 
+        self._apply_interpreter_tuning(config)
         logger.info("Generator initialized")
+
+    @staticmethod
+    def _apply_interpreter_tuning(config: Config) -> None:
+        """Apply optional process-wide Python GIL/GC tuning after engine startup."""
+        if config.gil_switch_interval_s is not None:
+            sys.setswitchinterval(config.gil_switch_interval_s)
+        if config.gc_freeze_after_init:
+            gc.collect()
+            gc.freeze()
+        if config.gc_gen0_threshold is not None:
+            _, gen1, gen2 = gc.get_threshold()
+            gc.set_threshold(config.gc_gen0_threshold, gen1, gen2)
 
     @staticmethod
     def _set_determinism(debug: DebugConfig) -> None:
@@ -400,6 +491,7 @@ class Generator(Configurable):
         group_id: int,
         routing_session_id: str,
         sampling_config: RequestSampling,
+        turn_index: int = 0,
     ) -> Completion:
         """Generates one completion for one prompt.
 
@@ -439,6 +531,7 @@ class Generator(Configurable):
                 group_id=group_id,
                 routing_session_id=routing_session_id,
                 arrival_time=time.time(),
+                turn_index=turn_index,
             )
         )
 
@@ -469,9 +562,12 @@ class Generator(Configurable):
         self._torchstore_loop = asyncio.get_running_loop()
 
     async def model_state_dict_layout(self) -> tuple[int, dict[str, TensorShard]]:
-        """Return this rank and the layout of its prefetched model state dict."""
-        assert self._prefetched_model_state_dict is not None
-        return self._rank, shard_layout(self._prefetched_model_state_dict)
+        """Return this rank and the layout of the model state dict its loads fill."""
+        return self._rank, {
+            key: shard
+            for group in self._model_state_dict_load_groups
+            for key, shard in group.items()
+        }
 
     async def connect_model_state_dict_transport(
         self,
@@ -480,17 +576,27 @@ class Generator(Configurable):
         trainer_sources: list[TrainerSource],
         generator_index: int,
     ) -> None:
-        """Connect to every trainer rank's staging buffer for prefetches to read.
+        """Connect to every trainer rank's staging buffer for prefetches
+        (``cpu_prefetch``) or loads (``gpu_fetch``) to read.
 
         Args:
             config: The transport config.
             trainer_sources: Every trainer rank's staging buffer.
             generator_index: Index of this generator.
         """
-        assert self._prefetched_model_state_dict is not None
         self._model_state_dict_transport = config.build()
+        if self.config.model_state_dict_load_mode == "gpu_fetch":
+            self._model_state_dict_transport.connect_generator_gpu(
+                self._model_state_dict_load_groups,
+                sources=trainer_sources,
+                rank=self._rank,
+                generator_index=generator_index,
+            )
+            return
+        assert self._prefetched_model_state_dict is not None
         self._model_state_dict_transport.connect_generator(
             self._prefetched_model_state_dict,
+            load_groups=[list(group) for group in self._model_state_dict_load_groups],
             sources=trainer_sources,
             rank=self._rank,
             generator_index=generator_index,
@@ -503,7 +609,7 @@ class Generator(Configurable):
 
         With ``model_state_dict_load_mode="cpu_prefetch"``, the network transfer has already
         completed and this load copies the prefetched weights to the GPU. With
-        ``"gpu_fetch"``, this load reads the weights from the StorageVolume.
+        ``"gpu_fetch"``, this load reads the weights directly into the GPU weights.
 
         Args:
             version: Policy version to load
@@ -547,16 +653,19 @@ class Generator(Configurable):
                 tensor.copy_(self._prefetched_model_state_dict[key])
         return state_dict.keys()
 
-    def _fetch_model_state_dict_from_storage_volume(
+    def _fetch_model_state_dict_into_gpu(
         self, state_dict: dict[str, torch.Tensor]
     ) -> Iterable[str]:
-        """Read `state_dict`'s weights in place from the StorageVolume snapshot.
+        """Read `state_dict`'s weights in place from the trainer's staging buffers with a
+        ``ModelStateDictTransport``, else from the StorageVolume snapshot.
 
-        Returns the keys read; strict=False skips unpublished keys.
+        Returns the keys read; TorchStore's strict=False skips unpublished keys.
 
-        Called on the engine loop thread during a load; blocks it while the read runs
-        on the TorchStore client's event loop.
+        Called on the engine loop thread during a load; a TorchStore read blocks it while
+        the read runs on the TorchStore client's event loop.
         """
+        if self._model_state_dict_transport is not None:
+            return self._model_state_dict_transport.read_into(state_dict)
         # The read writes outside the current stream; wait for queued work that
         # still uses state_dict's storage, e.g. its reallocation.
         torch.accelerator.current_stream().synchronize()
@@ -571,5 +680,9 @@ class Generator(Configurable):
         ).result()
 
     async def close(self) -> None:
-        """Stop the engine loop, which releases the dispatcher and the engine on exit."""
-        await self._engine_loop.close()
+        """Stop the engine loop and close this rank's weight transport."""
+        try:
+            await self._engine_loop.close()
+        finally:
+            if self._model_state_dict_transport is not None:
+                await self._model_state_dict_transport.close()

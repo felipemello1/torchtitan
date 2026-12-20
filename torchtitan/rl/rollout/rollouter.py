@@ -693,6 +693,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
                     group_id=group_id,
                     routing_session_id=routing_session_id,
                     sampling_config=sampling,
+                    turn_index=turn_rollout_id.turn_id,
                 )
 
                 # env call

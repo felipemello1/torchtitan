@@ -66,6 +66,7 @@ from torchtitan.rl.generator.vllm.stat_logger import (
     StatLoggerContext,
     VllmOtelStatLogger,
 )
+from torchtitan.rl.transport.model_state_dict import TensorShard
 from torchtitan.tools.utils import device_type
 
 logger = logging.getLogger(__name__)
@@ -108,6 +109,24 @@ def add_extra_vllm_engine_args(
             f"extra_engine_args cannot set EngineArgs that TorchTitan controls: {details}"
         )
     engine_kwargs.update(extra_engine_args)
+
+
+def _request_priority(group_id: int, turn_index: int, *, laggard_first: bool) -> int:
+    """Compute vLLM scheduling priority (smaller runs first, preempted last).
+
+    Example:
+        # laggard_first=True
+        # val group_id=-7, turn_index=10   -> -1  (validation runs first)
+        # train group_id=0, turn_index=5   -> 5   (laggard ahead of turn 25)
+        # train group_id=0, turn_index=25  -> 25
+        # train group_id=0, turn_index=150 -> 99  (clamped below group 1)
+        # train group_id=1, turn_index=0   -> 100 (older group beats newer)
+    """
+    clamped_group = max(group_id, -1)
+    if not laggard_first or clamped_group < 0:
+        return clamped_group
+    clamped_turn = min(max(turn_index, 0), 99)
+    return clamped_group * 100 + clamped_turn
 
 
 def _validate_platform(
@@ -216,6 +235,12 @@ class VLLMEngine(GenerationEngine):
         """Keep each multi-turn session's cached prefix on GPU between its turns (see
         `VLLMSessionKVHolder`). With SimpleCPU offload configured, also send CPU
         cache release hints when sessions end. None disables both behaviors."""
+
+        laggard_first_priority: bool = False
+        """Within each training rollout group, prioritize lagging turns (lower
+        ``EngineRequest.turn_index``) ahead of front-runners via
+        ``group_id * 100 + min(turn_index, 99)``. Older groups still strictly
+        beat newer groups, and validation stays at priority ``-1``."""
 
         @property
         def uses_mooncake_store(self) -> bool:
@@ -447,8 +472,9 @@ class VLLMEngine(GenerationEngine):
         if max_num_batched_tokens is not None:
             engine_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
         engine_kwargs["watermark"] = self.config.watermark
-        # Smaller `priority` runs first and is preempted last; we pass `EngineRequest.group_id`
-        # (-1 for all validation), so older groups have higher priority (see its docstring).
+        # Smaller `priority` runs first and is preempted last; `_request_priority`
+        # maps `EngineRequest.group_id` (and `turn_index` when laggard-first is on;
+        # -1 for all validation) so older groups have higher priority.
         # TODO: validation requests (priority -1) are admitted before training requests, also while a
         # validation runs beside training. Measure the step-time cost of a validation; consider a priority
         # between training groups.
@@ -539,6 +565,10 @@ class VLLMEngine(GenerationEngine):
         ``model_state_dict_load_mode="gpu_fetch"``."""
         return self._get_model().model_state_dict_loader.prefetched_model_state_dict
 
+    @property
+    def model_state_dict_load_groups(self) -> list[dict[str, TensorShard]]:
+        return self._get_model().model_state_dict_loader.model_state_dict_load_groups
+
     def add_requests(
         self, requests: list[EngineRequest]
     ) -> list[tuple[str, Exception]]:
@@ -571,7 +601,11 @@ class VLLMEngine(GenerationEngine):
                     prompt=self._prompt_to_engine_input(request),
                     params=sampling_params,
                     arrival_time=request.arrival_time,
-                    priority=max(request.group_id, -1),
+                    priority=_request_priority(
+                        request.group_id,
+                        request.turn_index,
+                        laggard_first=self.config.laggard_first_priority,
+                    ),
                 )
                 if self._session_kv_holder is not None:
                     self._session_kv_holder.track(

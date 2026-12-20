@@ -31,7 +31,7 @@ class _GeneratorActorEndpoints:
         *,
         precision: PrecisionConfig,
         model_path: str,
-        max_num_seqs: int,
+        avg_num_seqs_per_dp_rank: int,
         max_num_topk_logprobs: int,
         output_dir: str,
         vision_processor: VisionProcessor.Config | None = None,
@@ -41,7 +41,7 @@ class _GeneratorActorEndpoints:
             config,
             precision=precision,
             model_path=model_path,
-            max_num_seqs=max_num_seqs,
+            avg_num_seqs_per_dp_rank=avg_num_seqs_per_dp_rank,
             max_num_topk_logprobs=max_num_topk_logprobs,
             output_dir=output_dir,
             rank=current_rank().rank,
@@ -92,6 +92,7 @@ class _GeneratorActorEndpoints:
         group_id: int,
         routing_session_id: str,
         sampling_config: RequestSampling,
+        turn_index: int = 0,
     ) -> Completion:
         return await super().generate(
             prompt,
@@ -99,6 +100,7 @@ class _GeneratorActorEndpoints:
             group_id=group_id,
             routing_session_id=routing_session_id,
             sampling_config=sampling_config,
+            turn_index=turn_index,
         )
 
     @concurrent_endpoint

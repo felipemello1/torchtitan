@@ -1212,6 +1212,7 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
         group_id=0,
         routing_session_id="s0",
         sampling_config=sampling,
+        turn_index=0,
     )
     release.assert_called_once_with("r0")
 

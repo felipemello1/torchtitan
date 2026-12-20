@@ -173,6 +173,7 @@ class GenerateFn(Protocol):
         group_id: int,
         routing_session_id: str | None = None,
         sampling_config: RequestSampling,
+        turn_index: int = 0,
     ) -> Completion | None:
         """Run one generation.
 
