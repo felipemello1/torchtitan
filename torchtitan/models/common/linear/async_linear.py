@@ -105,6 +105,7 @@ class AsyncAllGatherLinear(torch.autograd.Function):
         bias_shard_n: torch.Tensor | None,
         group: dist.ProcessGroup,
         group_name: str,
+        save_gathered_input: bool = False,
     ) -> torch.Tensor:
         ensure_symm_mem_ops()
         if not x_shard_m.is_contiguous():
@@ -120,20 +121,25 @@ class AsyncAllGatherLinear(torch.autograd.Function):
         if bias_shard_n is not None:
             y_shard_n = y_shard_n + bias_shard_n
 
-        rank = group.rank()
-        world_size = group.size()
-        # Keep only a K-shard of the gathered x for wgrad: same memory as the
-        # input, and backward all-gathers it back along K.
-        x_shard_k = torch.chunk(x_full, world_size, dim=1)[rank].contiguous()
-
-        ctx.save_for_backward(x_shard_k, w_shard_n)
+        if save_gathered_input:
+            # Keep the full gathered x for wgrad, avoiding the backward K-gather.
+            # Under block remat only one layer's x_full is live at a time.
+            ctx.save_for_backward(x_full, w_shard_n)
+        else:
+            rank = group.rank()
+            world_size = group.size()
+            # Keep only a K-shard of the gathered x for wgrad: same memory as the
+            # input, and backward all-gathers it back along K.
+            x_shard_k = torch.chunk(x_full, world_size, dim=1)[rank].contiguous()
+            ctx.save_for_backward(x_shard_k, w_shard_n)
         ctx.group_name = group_name
         ctx.has_bias = bias_shard_n is not None
+        ctx.saved_full_input = save_gathered_input
         return y_shard_n
 
     @staticmethod
     def backward(ctx, grad_y_shard_n: torch.Tensor):  # pyrefly: ignore[bad-override]
-        x_shard_k, w_shard_n = ctx.saved_tensors
+        saved_x, w_shard_n = ctx.saved_tensors
         if not grad_y_shard_n.is_contiguous():
             grad_y_shard_n = grad_y_shard_n.contiguous()
 
@@ -145,18 +151,21 @@ class AsyncAllGatherLinear(torch.autograd.Function):
             ctx.group_name,
         )
 
-        # Gather X_k.T along K for the weight gradient. Keep return_A enabled:
-        # disabling it may select a schedule that reserves the full gathered
-        # buffer and uses substantially more symmetric memory for this shape.
-        _, grad_w_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
-            x_shard_k.T.contiguous(),
-            [grad_y_shard_n],
-            0,
-            ctx.group_name,
-        )
-        grad_w_shard_n = grad_w_outputs[0].T.contiguous()
+        if ctx.saved_full_input:
+            grad_w_shard_n = torch.mm(grad_y_shard_n.T, saved_x)
+        else:
+            # Gather X_k.T along K for the weight gradient. Keep return_A enabled:
+            # disabling it may select a schedule that reserves the full gathered
+            # buffer and uses substantially more symmetric memory for this shape.
+            _, grad_w_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
+                saved_x.T.contiguous(),
+                [grad_y_shard_n],
+                0,
+                ctx.group_name,
+            )
+            grad_w_shard_n = grad_w_outputs[0].T.contiguous()
         grad_bias = grad_y_shard_n.sum(dim=0) if ctx.has_bias else None
-        return grad_x_shard_m, grad_w_shard_n, grad_bias, None, None
+        return grad_x_shard_m, grad_w_shard_n, grad_bias, None, None, None
 
 
 class AsyncLinearReduceScatter(torch.autograd.Function):
@@ -291,11 +300,17 @@ class AsyncColumnParallelLinear(ColumnParallelLinear):
     @dataclass(kw_only=True, slots=True)
     class Config(ColumnParallelLinear.Config):
         inplace_wgrad_accum: bool = False
+        save_gathered_input: bool = False
+        """Save the full gathered input for wgrad to skip the backward K-gather."""
 
         def __post_init__(self) -> None:
             reject_inplace_wgrad_accum(
                 self, "the fused all-gather matmul computes its own WGRAD"
             )
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self._save_gathered_input = config.save_gathered_input
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         if type(self) is not AsyncColumnParallelLinear:
@@ -313,8 +328,6 @@ class AsyncColumnParallelLinear(ColumnParallelLinear):
 
         weight, bias = self.weight, self.bias
         weight_NK, bias_N = self._flatten_weight_and_bias(weight, bias)
-        # The fused all-gather matmul already saves only a sequence shard of the
-        # gathered input, so it is one region under the linear policy.
         output = remat.region(
             AsyncAllGatherLinear.apply,
             self.remat_region_name("linear"),
@@ -325,6 +338,7 @@ class AsyncColumnParallelLinear(ColumnParallelLinear):
             bias_N,
             tp_group,
             tp_group.group_name,
+            self._save_gathered_input,
         )
         return self._unflatten_output(output, weight)
 

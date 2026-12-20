@@ -47,13 +47,6 @@ class TestSigmoidGatedFeedForward(unittest.TestCase):
                     call(
                         ANY,
                         tp_group,
-                        src=spmd.R,
-                        dst=spmd.S(0),
-                        backward_options={"op_dtype": x_TD.dtype},
-                    ),
-                    call(
-                        ANY,
-                        tp_group,
                         src=spmd.P,
                         dst=spmd.S(0),
                         backward_options={"op_dtype": x_TD.dtype},
