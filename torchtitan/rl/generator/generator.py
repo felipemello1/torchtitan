@@ -9,9 +9,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import math
 import os
+import sys
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -167,6 +169,17 @@ class Generator(Configurable):
         """
 
         debug: DebugConfig = field(default_factory=DebugConfig)
+
+        gil_switch_interval_s: float | None = None
+        """If set, call ``sys.setswitchinterval`` after engine initialization so the
+        engine-loop thread yields the GIL faster to the actor's asyncio loop."""
+
+        gc_freeze_after_init: bool = False
+        """If True, run ``gc.collect()`` and ``gc.freeze()`` after engine startup so
+        long-lived model and engine objects are excluded from GC sweeps."""
+
+        gc_gen0_threshold: int | None = None
+        """If set, raise the gen-0 cyclic GC threshold after engine startup."""
         """Debug and determinism settings."""
 
         max_engine_steps_between_decisions: int = 16
@@ -401,7 +414,30 @@ class Generator(Configurable):
             ),
         )
 
+        self._apply_interpreter_tuning(config)
         logger.info("Generator initialized")
+
+    @staticmethod
+    def _apply_interpreter_tuning(config: Config) -> None:
+        """Apply optional Python GIL/GC tuning once long-lived engine objects exist."""
+        if config.gil_switch_interval_s is not None:
+            if config.gil_switch_interval_s <= 0:
+                raise ValueError(
+                    "gil_switch_interval_s must be positive, "
+                    f"got {config.gil_switch_interval_s}"
+                )
+            sys.setswitchinterval(config.gil_switch_interval_s)
+        if config.gc_freeze_after_init:
+            gc.collect()
+            gc.freeze()
+        if config.gc_gen0_threshold is not None:
+            if config.gc_gen0_threshold <= 0:
+                raise ValueError(
+                    "gc_gen0_threshold must be positive, "
+                    f"got {config.gc_gen0_threshold}"
+                )
+            _, gen1, gen2 = gc.get_threshold()
+            gc.set_threshold(config.gc_gen0_threshold, gen1, gen2)
 
     @staticmethod
     def _set_determinism(debug: DebugConfig) -> None:

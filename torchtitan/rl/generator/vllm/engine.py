@@ -111,6 +111,32 @@ def add_extra_vllm_engine_args(
     engine_kwargs.update(extra_engine_args)
 
 
+def _request_priority(group_id: int, request_id: str, *, laggard_first: bool) -> int:
+    """Compute vLLM scheduling priority (smaller runs first, preempted last).
+
+    Validation requests (``group_id < 0``) always get priority ``-1``.
+    When ``laggard_first=True``, training requests encode ``group_id * 100 + turn_idx``
+    (capped at 99) so older groups still strictly beat newer groups, while lagging
+    rollouts at earlier turns beat front-runners inside the same group.
+    """
+    base = max(group_id, -1)
+    if not laggard_first or base < 0:
+        return base
+    marker = "/request="
+    pos = request_id.rfind(marker)
+    turn_idx = 0
+    if pos >= 0:
+        digits: list[str] = []
+        for ch in request_id[pos + len(marker) :]:
+            if ch.isdigit():
+                digits.append(ch)
+            else:
+                break
+        if digits:
+            turn_idx = min(int("".join(digits)), 99)
+    return base * 100 + turn_idx
+
+
 def _validate_platform(
     config: VLLMEngine.Config, model: Decoder.Config, *, batch_invariant: bool
 ) -> None:
@@ -217,6 +243,12 @@ class VLLMEngine(GenerationEngine):
         """Keep each multi-turn session's cached prefix on GPU between its turns (see
         `VLLMSessionKVHolder`). With SimpleCPU offload configured, also send CPU
         cache release hints when sessions end. None disables both behaviors."""
+
+        laggard_first_priority: bool = False
+        """Within each training rollout group, prioritize lagging turns (lower turn
+        index parsed from ``<session>/request=<turn>``) ahead of front-runners via
+        ``priority = group_id * 100 + min(turn_idx, 99)``. Older groups still strictly
+        beat newer groups, and validation stays at priority ``-1``."""
 
         @property
         def uses_mooncake_store(self) -> bool:
@@ -576,7 +608,11 @@ class VLLMEngine(GenerationEngine):
                     prompt=self._prompt_to_engine_input(request),
                     params=sampling_params,
                     arrival_time=request.arrival_time,
-                    priority=max(request.group_id, -1),
+                    priority=_request_priority(
+                        request.group_id,
+                        request.request_id,
+                        laggard_first=self.config.laggard_first_priority,
+                    ),
                 )
                 if self._session_kv_holder is not None:
                     self._session_kv_holder.track(
