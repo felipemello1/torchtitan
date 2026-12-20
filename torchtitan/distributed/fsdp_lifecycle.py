@@ -240,6 +240,7 @@ def configure_fsdp_deferred_gradient_reduction(
 
     # TODO: Use a public FSDP2 per-group gradient-sync API once upstream adds one.
     # https://github.com/pytorch/pytorch/issues/203177
+    # FSDP parameter groups are fixed once _lazy_init() completes.
     cached: tuple[list[FSDPParamGroup], frozenset[FSDPParamGroup]] | None = getattr(
         model, "_cached_routed_expert_fsdp_groups", None
     )

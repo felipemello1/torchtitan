@@ -204,9 +204,9 @@ def test_configure_fsdp_deferred_gradient_reduction_routed_experts_only(
     groups = block._get_fsdp_state()._fsdp_param_groups
     assert len(groups) == 2
     routed_modules = set(block.routed.modules())
-    # Real HSDP sets all_reduce_grads=True by default; verify selective deferral preserves it.
+    # Verify selective deferral never overwrites HSDP's all_reduce_grads flag.
     for g in groups:
-        g.all_reduce_grads = True
+        g.all_reduce_grads = False
 
     configure_fsdp_deferred_gradient_reduction(
         root,
@@ -217,7 +217,7 @@ def test_configure_fsdp_deferred_gradient_reduction_routed_experts_only(
     for g in groups:
         is_routed = g.fsdp_params[0]._module_info.module in routed_modules
         assert g.reduce_grads is (not is_routed)
-        assert g.all_reduce_grads is True
+        assert g.all_reduce_grads is False
         assert g.reshard_after_backward is True
 
     configure_fsdp_deferred_gradient_reduction(
@@ -227,7 +227,7 @@ def test_configure_fsdp_deferred_gradient_reduction_routed_experts_only(
         scope="routed_experts",
     )
     assert all(g.reduce_grads is True for g in groups)
-    assert all(g.all_reduce_grads is True for g in groups)
+    assert all(g.all_reduce_grads is False for g in groups)
 
 
 def test_configure_fsdp_deferred_gradient_reduction_rejects_missing_and_mixed(
