@@ -46,10 +46,10 @@ __all__ = [
     "AsyncMXFP8RowParallelLinear",
 ]
 
-# Shared per-(TP-group, device) symmetric scratch buffer (640 MiB, process lifetime):
-# large enough to hold a full gathered BF16 activation alongside a peer reduce-scatter
-# staging region with zero per-layer allocations.
-_DEFAULT_SCRATCH_BYTES = 640 * 1024 * 1024
+# Shared per-(TP-group, device) symmetric scratch buffer (1 GiB, process lifetime):
+# large enough to hold an 81,920-token microbatch's gathered BF16 activation (640 MiB)
+# alongside a TP=2 local reduce-scatter staging region (320 MiB) with zero per-layer allocations.
+_DEFAULT_SCRATCH_BYTES = 1024 * 1024 * 1024
 _SWIZZLE_ROW_TILE = 128
 _WARNED_SYNC_FALLBACK = False
 
