@@ -36,6 +36,9 @@ _BUILTIN_PRECEDES: tuple[PrecedenceRelation, ...] = (
     (ContextParallelTransform, LoRATransform),
     # Dist-MoE must create DistMoeRoutedExperts.Config before LoRA can adapt it.
     (DistMoeTransform, LoRATransform),
+    # Async TP converts stock ColumnParallelLinear and RowParallelLinear first
+    # so MXFP8LinearTransform can upgrade them to their async MXFP8 variants.
+    (AsyncTensorParallelTransform, MXFP8LinearTransform),
     # LoRA replaces each target projection config with an adapter and every
     # other config with a frozen dynamic subclass. Quantization and the fp32
     # lm_head convert only stock projection configs, so they run first.
@@ -51,11 +54,8 @@ _BUILTIN_CONFLICTS: tuple[ConflictRelation, ...] = (
     # Async kernels invoke fused autograd functions directly instead of the
     # projection's _linear method, which would silently omit LoRA computation.
     (AsyncTensorParallelTransform, LoRATransform),
-    # Async TP converts only stock ColumnParallelLinear and RowParallelLinear
-    # owners, so it would silently leave quantized projections synchronous, and
-    # quantization does not support the async projection classes. Grouped
+    # NVFP4 quantization does not support the async projection classes. Grouped
     # quantization touches only routed experts, which async TP never converts.
-    (AsyncTensorParallelTransform, MXFP8LinearTransform),
     (AsyncTensorParallelTransform, NVFP4LinearTransform),
     # LoRA freezes every non-target config. Applying it more than once would
     # make freezing and adapter configuration depend on transform order.
