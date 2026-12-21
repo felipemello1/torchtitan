@@ -600,7 +600,7 @@ class AsyncMXFP8RowParallelLinear(MXFP8Linear, RowParallelLinear):
             )
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        if type(self) is not AsyncMXFP8RowParallelLinear:
+        if type(self)._linear is not AsyncMXFP8RowParallelLinear._linear:
             raise RuntimeError(
                 "AsyncMXFP8RowParallelLinear does not support converted linear modules"
             )
@@ -654,7 +654,7 @@ class AsyncMXFP8ColumnParallelLinear(MXFP8Linear, ColumnParallelLinear):
             )
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        if type(self) is not AsyncMXFP8ColumnParallelLinear:
+        if type(self)._linear is not AsyncMXFP8ColumnParallelLinear._linear:
             raise RuntimeError(
                 "AsyncMXFP8ColumnParallelLinear does not support converted linear modules"
             )
