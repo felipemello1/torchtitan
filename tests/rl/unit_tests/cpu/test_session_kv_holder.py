@@ -197,7 +197,9 @@ def test_without_holding_the_next_turn_recomputes(manager):
 
 @pytest.mark.parametrize("manager", [4], indirect=True)
 def test_siblings_hold_the_same_partly_filled_block(manager):
-    """Both siblings of a group resume inside the block, though their replies fill it differently."""
+    """Both siblings of a group resume at 56, inside the block they both hold.
+
+    The first sibling's reply fills the rest of that block; the second's goes into a copy of its own."""
     requests = {}
     holder = _holder(manager, requests)
     siblings = [_request(name, list(range(58)), 4) for name in ("a", "b")]
@@ -211,7 +213,7 @@ def test_siblings_hold_the_same_partly_filled_block(manager):
             _schedule(manager, sibling, 1, sample=first_reply_token + t)
         manager.free(sibling)
         del requests[sibling.request_id]
-    _churn(manager, "a")
+    _churn(manager, "churn")
 
     for sibling in siblings:
         next_turn = _request(
