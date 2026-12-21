@@ -82,7 +82,8 @@ def _schedule(manager, request, num_tokens, blocks=None, hit=0, sample=None) -> 
     assert manager.allocate_slots(
         request, num_tokens, num_new_computed_tokens=hit, new_computed_blocks=blocks
     )
-    # A hit inside a block is copied; vLLM's scheduler drops both references once the copy ran.
+    # vLLM copies a block when a hit ends inside it, and when a prompt's last boundary does. Its
+    # scheduler drops both references once the copy ran.
     _, copied_blocks = manager.take_kv_cache_block_copies()
     manager.block_pool.free_blocks(copied_blocks)
     request.num_computed_tokens += hit + num_tokens
@@ -192,6 +193,31 @@ def test_without_holding_the_next_turn_recomputes(manager):
     _churn(manager, "b")
     turn2 = _request("t2", list(turn1.all_token_ids) + [5, 6, 7], match_unit)
     assert _prefill(manager, turn2) == 0
+
+
+@pytest.mark.parametrize("manager", [4], indirect=True)
+def test_siblings_hold_the_same_partly_filled_block(manager):
+    """Both siblings of a group resume inside the block, though their replies fill it differently."""
+    requests = {}
+    holder = _holder(manager, requests)
+    siblings = [_request(name, list(range(58)), 4) for name in ("a", "b")]
+    for sibling in siblings:
+        requests[sibling.request_id] = sibling
+        holder.track(sibling.request_id, session_id=sibling.request_id, group_id=0)
+        _prefill(manager, sibling)
+        holder.after_step()
+    for first_reply_token, sibling in zip((100, 200), siblings):
+        for t in range(20):
+            _schedule(manager, sibling, 1, sample=first_reply_token + t)
+        manager.free(sibling)
+        del requests[sibling.request_id]
+    _churn(manager, "a")
+
+    for sibling in siblings:
+        next_turn = _request(
+            f"{sibling.request_id}2", list(sibling.all_token_ids) + [5, 6, 7], 4
+        )
+        assert _prefill(manager, next_turn) == 56
 
 
 def test_release_returns_every_held_block(manager):

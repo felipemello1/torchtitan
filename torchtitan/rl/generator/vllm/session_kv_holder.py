@@ -34,8 +34,8 @@ class VLLMSessionKVHolder(Configurable):
         turn 2 prefill done  ->  hold the blocks turn 3 would hit, drop turn 1's hold
         rollout ends         ->  release: the blocks go back to vLLM's free queue, still cached
 
-    It holds at prefill, not at the turn's end: with prefix caching, vLLM frees a hybrid model's
-    prompt-end GDN state from the request when decode starts.
+    It holds at prefill, not at the turn's end: once decode starts, only the prefix cache refers to
+    a hybrid model's prompt-end GDN state, so any request can take it.
 
     When memory runs short, it releases whole idle sessions, idle longest first:
     - after each step, while fewer than ``floor`` blocks are free: the next step needs room, and the
@@ -245,12 +245,18 @@ class VLLMSessionKVHolder(Configurable):
             connector.release_session_cache(released, active_hashes)
 
     def _hold(self, request: Any, session_id: str, group_id: int) -> None:
-        # The prompt's last token is recomputed for its logits, so a continuation hits at most
-        # num_prompt_tokens - 1 tokens; the lookup returns the attention blocks and, per GDN
-        # group, the state block that ends on that aligned boundary (vLLM's `prefix_match_unit` can
-        # put it inside a block). vLLM returns the oldest cached copy of each block, so the hold may
-        # take a duplicate of a block this request's table also owns (about one extra block per
-        # session while it decodes).
+        """Hold the blocks the session's next turn would hit, then drop its previous hold.
+
+        The lookup stops one token before the prompt's end: vLLM recomputes that token for its logits.
+
+        Example (58-token prompt, 16-token blocks), by vLLM's `prefix_match_unit`:
+
+            16    hit ends at 48  ->  attention blocks 1-3, each GDN group's state at 48
+            4     hit ends at 56  ->  attention blocks 1-4 (the last partly filled), states at 56
+
+        vLLM returns the oldest cached copy of a block, so the hold can keep a duplicate of a block the
+        request also owns: about one extra block per session while it decodes.
+        """
         hit_blocks, _, _ = self._coordinator.find_longest_cache_hit(
             request.block_hashes, request.num_prompt_tokens - 1
         )

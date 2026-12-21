@@ -263,8 +263,18 @@ def _generator_worker(
                         hot_swap_version = None
             if prefix_match_unit is not None:
                 assert not scheduler.connector.has_pending_push_work()
+                holder = engine._session_kv_holder
+                held_block_ids = (
+                    {
+                        block.block_id
+                        for blocks in holder._held.values()
+                        for block in blocks
+                    }
+                    if hold_sessions
+                    else set()
+                )
                 assert all(
-                    block.ref_cnt == 0
+                    (block.ref_cnt > 0) == (block.block_id in held_block_ids)
                     for block in scheduler.kv_cache_manager.block_pool.blocks
                     if not block.is_null
                 )
@@ -312,6 +322,17 @@ def _generator_worker(
             True,
             32,
             id="cpu-hybrid-tail",
+        ),
+        pytest.param(
+            True,
+            True,
+            256,
+            1,
+            1,
+            1,
+            True,
+            32,
+            id="cpu-hybrid-tail-session",
         ),
         pytest.param(
             True,
