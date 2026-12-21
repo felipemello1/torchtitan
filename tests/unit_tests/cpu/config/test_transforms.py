@@ -9,6 +9,7 @@
 import copy
 import unittest
 from dataclasses import dataclass, field, fields, replace
+from unittest.mock import patch
 
 import spmd_types as spmd
 
@@ -942,17 +943,69 @@ class TestQuantizationAndLMHeadRelations(unittest.TestCase):
             ):
                 transform_model_config_(self._model_config(), transforms)
 
-    def test_dense_quantization_conflicts_with_async_tensor_parallel(self):
-        for quantization in (MXFP8LinearTransform(), NVFP4LinearTransform()):
-            with self.assertRaisesRegex(ValueError, "cannot be combined"):
+    def test_nvfp4_quantization_conflicts_with_async_tensor_parallel(self):
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            transform_model_config_(
+                self._model_config(),
+                [
+                    AsyncTensorParallelTransform(
+                        enable_sequence_parallel=True,
+                        disable_inplace_wgrad_accum=True,
+                    ),
+                    NVFP4LinearTransform(),
+                ],
+            )
+
+    def test_mxfp8_composes_with_async_tensor_parallel_in_either_order(self):
+        from torchtitan.quantization.mxfp8 import (
+            AsyncMXFP8ColumnParallelLinear,
+            AsyncMXFP8RowParallelLinear,
+            MXFP8Linear,
+        )
+
+        if MXFP8Linear is None:
+            self.skipTest("torchao MXFP8 kernels unavailable")
+
+        async_tf = AsyncTensorParallelTransform(
+            enable_sequence_parallel=True,
+            disable_inplace_wgrad_accum=True,
+        )
+        mxfp8_tf = MXFP8LinearTransform(fqns=["wo", "feed_forward"])
+        with patch(
+            "torchtitan.config.transform.quantization.has_cuda_capability",
+            return_value=True,
+        ):
+            for transforms in ([async_tf, mxfp8_tf], [mxfp8_tf, async_tf]):
+                model = transform_model_config_(self._model_config(), transforms)
+                layer = model.layers[0]
+                self.assertIs(
+                    type(layer.attention.qkv_linear.wqkv),
+                    AsyncColumnParallelLinear.Config,
+                )
+                self.assertIs(
+                    type(layer.attention.wo),
+                    AsyncMXFP8RowParallelLinear.Config,
+                )
+                self.assertIs(
+                    type(layer.feed_forward.w13),
+                    AsyncMXFP8ColumnParallelLinear.Config,
+                )
+                self.assertIs(
+                    type(layer.feed_forward.w2),
+                    AsyncMXFP8RowParallelLinear.Config,
+                )
+
+            with self.assertRaisesRegex(
+                ValueError, "input_activation_format_for_backward='bf16'"
+            ):
                 transform_model_config_(
                     self._model_config(),
                     [
-                        AsyncTensorParallelTransform(
-                            enable_sequence_parallel=True,
-                            disable_inplace_wgrad_accum=True,
+                        async_tf,
+                        MXFP8LinearTransform(
+                            fqns=["wo"],
+                            linears_saving_inputs_for_backward_in_mxfp8=["wo"],
                         ),
-                        quantization,
                     ],
                 )
 

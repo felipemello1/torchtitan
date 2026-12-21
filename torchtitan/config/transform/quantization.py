@@ -21,8 +21,18 @@ from torchtitan.models.common.linear import (
     Linear,
     RowParallelLinear,
 )
+from torchtitan.models.common.linear.async_linear import (
+    AsyncColumnParallelLinear,
+    AsyncRowParallelLinear,
+)
 from torchtitan.models.common.moe import RoutedExperts
-from torchtitan.quantization.mxfp8 import _mxfp8_linear_import_error, MXFP8Linear
+from torchtitan.quantization.mxfp8 import (
+    _async_mxfp8_linear_import_error,
+    _mxfp8_linear_import_error,
+    AsyncMXFP8ColumnParallelLinear,
+    AsyncMXFP8RowParallelLinear,
+    MXFP8Linear,
+)
 from torchtitan.quantization.mxfp8.experts import _get_mxfp8_grouped_linear_cls
 from torchtitan.quantization.nvfp4 import _get_nvfp4_grouped_linear_cls, NVFP4Linear
 from torchtitan.quantization.utils import get_quantized_linear, swap_token_dispatcher
@@ -37,6 +47,11 @@ _QUANTIZABLE_LINEAR_CLASSES = (
     Linear,
     ColumnParallelLinear,
     RowParallelLinear,
+)
+_MXFP8_LINEAR_CLASSES = (
+    *_QUANTIZABLE_LINEAR_CLASSES,
+    AsyncColumnParallelLinear,
+    AsyncRowParallelLinear,
 )
 
 
@@ -60,11 +75,13 @@ def _require_stock_config(
 def _validate_quantizable_linear(
     config: Linear.Config,
     fqn: str,
+    *,
+    allowed_classes: tuple[type[Linear], ...] = _QUANTIZABLE_LINEAR_CLASSES,
 ) -> None:
     owner = config._owner
     assert owner is not None
-    if owner not in _QUANTIZABLE_LINEAR_CLASSES:
-        supported = ", ".join(cls.__qualname__ for cls in _QUANTIZABLE_LINEAR_CLASSES)
+    if owner not in allowed_classes:
+        supported = ", ".join(cls.__qualname__ for cls in allowed_classes)
         raise ValueError(
             f"Quantization does not support {owner.__qualname__} at {fqn!r}; "
             f"supported Linear classes are {supported}."
@@ -199,10 +216,25 @@ class MXFP8LinearTransform(QuantizationTransform):
             fqn for fqn in target_fqns if any(selector in fqn for selector in selectors)
         }
         for fqn, config, parent, attr in targets:
-            _validate_quantizable_linear(config, fqn)
+            _validate_quantizable_linear(
+                config, fqn, allowed_classes=_MXFP8_LINEAR_CLASSES
+            )
             owner = config._owner
             assert owner is not None and issubclass(owner, Linear)
-            config_cls = get_quantized_linear(MXFP8Linear, owner).Config
+            if owner is AsyncRowParallelLinear:
+                if AsyncMXFP8RowParallelLinear is None:
+                    raise ImportError(
+                        "AsyncMXFP8RowParallelLinear failed to import"
+                    ) from _async_mxfp8_linear_import_error
+                config_cls = AsyncMXFP8RowParallelLinear.Config
+            elif owner is AsyncColumnParallelLinear:
+                if AsyncMXFP8ColumnParallelLinear is None:
+                    raise ImportError(
+                        "AsyncMXFP8ColumnParallelLinear failed to import"
+                    ) from _async_mxfp8_linear_import_error
+                config_cls = AsyncMXFP8ColumnParallelLinear.Config
+            else:
+                config_cls = get_quantized_linear(MXFP8Linear, owner).Config
             new_config = config_cls(
                 in_features=config.in_features,
                 out_features=config.out_features,

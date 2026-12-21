@@ -22,10 +22,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.autograd.function import once_differentiable
 
-from torchao.prototype.mx_formats.kernels import (
-    mxfp8_quantize_cuda,
-    triton_mx_block_rearrange,
-)
+from torchao.prototype.mx_formats.kernels import mxfp8_quantize_cuda
 
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.common.linear import Linear
@@ -38,6 +35,7 @@ from .._fsdp_tensor import _UnshardedFSDPTensor
 from .tensor import (
     _LinearShardedTensorWithMXFP8Compute,
     _MXFP8_BLOCK_SIZE,
+    _MXFP8LinearOperands,
     _quantize_mxfp8_weight,
 )
 
@@ -45,6 +43,7 @@ from .tensor import (
 __all__ = [
     "InputActivationFormatForBackward",
     "MXFP8Linear",
+    "swizzle_mxfp8_scales",
 ]
 
 # Activation and gradient quantization takes a scaling mode; the 32x32 weight
@@ -55,6 +54,70 @@ _MXFP8_SCALING_MODE = "rceil"
 
 InputActivationFormatForBackward = Literal["bf16", "mxfp8"]
 _INPUT_ACTIVATION_FORMATS_FOR_BACKWARD = ("bf16", "mxfp8")
+
+
+def swizzle_mxfp8_scales(scale_tensor: torch.Tensor) -> torch.Tensor:
+    """Rearrange E8M0 block scales into tcgen05 SWIZZLE_32_4_4 layout.
+
+    Pads rows to 128 and cols to 4, then permutes via int32 (contiguous) or
+    column-major views to avoid eager Triton custom-op dispatch overhead.
+
+    Example:
+        (40960, 128) row-major -> view int32 (320, 4, 32, 32)
+        -> permute(0, 3, 2, 1) -> contiguous -> view (40960, 128) E8M0
+    """
+    rows, cols = scale_tensor.shape
+    padded_rows = ((rows + 127) // 128) * 128
+    padded_cols = ((cols + 3) // 4) * 4
+    u8 = scale_tensor.view(torch.uint8)
+    if padded_rows != rows or padded_cols != cols:
+        u8 = F.pad(u8, (0, padded_cols - cols, 0, padded_rows - rows))
+    if u8.stride(0) == 1 and u8.stride(1) == padded_rows:
+        return (
+            u8.t()
+            .view(padded_cols // 4, 4, padded_rows // 128, 4, 32)
+            .permute(2, 0, 4, 3, 1)
+            .contiguous()
+            .view(padded_rows, padded_cols)
+            .view(scale_tensor.dtype)
+        )
+    if not u8.is_contiguous() or u8.storage_offset() % 4 != 0:
+        u8 = u8.clone(memory_format=torch.contiguous_format)
+    return (
+        u8.view(torch.int32)
+        .view(padded_rows // 128, 4, 32, padded_cols // 4)
+        .permute(0, 3, 2, 1)
+        .contiguous()
+        .view(torch.uint8)
+        .view(padded_rows, padded_cols)
+        .view(scale_tensor.dtype)
+    )
+
+
+def _resolve_mxfp8_operands(weight: torch.Tensor) -> _MXFP8LinearOperands:
+    """Return quantized weight operands, reusing FSDP's unsharded cache when present.
+
+    Example:
+        _UnshardedFSDPTensor -> weight.operands (cached)
+        plain BF16 parameter -> _quantize_mxfp8_weight(weight.flatten(0, -2))
+    """
+    local_out_features = weight.shape[-2]
+    if local_out_features % _MXFP8_BLOCK_SIZE:
+        raise ValueError(
+            "MXFP8 requires local out_features divisible by "
+            f"{_MXFP8_BLOCK_SIZE}; got {local_out_features}. Adjust the "
+            "Linear out_features or TP degree so quantization blocks do "
+            "not span projection boundaries."
+        )
+    if isinstance(weight, _UnshardedFSDPTensor):
+        return weight.operands
+    with torch.no_grad():
+        high_precision_weight = (
+            weight._tensor
+            if isinstance(weight, _LinearShardedTensorWithMXFP8Compute)
+            else weight
+        )
+        return _quantize_mxfp8_weight(high_precision_weight.flatten(0, -2))
 
 
 def _pad_rows(x_MK: torch.Tensor) -> tuple[torch.Tensor, int]:
@@ -165,9 +228,9 @@ class _MXFP8LinearFunction(torch.autograd.Function):
             colwise=quantize_wgrad_input_in_forward,
             scaling_mode=_MXFP8_SCALING_MODE,
         )
-        x_scale_row = triton_mx_block_rearrange(x_scale_row)
+        x_scale_row = swizzle_mxfp8_scales(x_scale_row)
         if quantize_wgrad_input_in_forward:
-            x_scale_col = triton_mx_block_rearrange(x_scale_col)
+            x_scale_col = swizzle_mxfp8_scales(x_scale_col)
 
         # The 32x32 weight quantizer returns both qdata/scale pairs ready for
         # this exact BlockWise1x32 and SWIZZLE_32_4_4 B-operand contract.
@@ -274,9 +337,7 @@ class _MXFP8LinearFunction(torch.autograd.Function):
             )
 
             if ctx.requires_dgrad:
-                grad_output_row_scales = triton_mx_block_rearrange(
-                    grad_output_row_scales
-                )
+                grad_output_row_scales = swizzle_mxfp8_scales(grad_output_row_scales)
                 grad_input_MK = F.scaled_mm(
                     grad_output_row_MN,
                     weight_qdata_dgrad_NK,
@@ -302,13 +363,11 @@ class _MXFP8LinearFunction(torch.autograd.Function):
                         colwise=True,
                         scaling_mode=_MXFP8_SCALING_MODE,
                     )
-                    x_scale_col = triton_mx_block_rearrange(x_scale_col)
+                    x_scale_col = swizzle_mxfp8_scales(x_scale_col)
 
                 assert x_qdata_col_MK is not None
                 assert x_scale_col is not None
-                grad_output_col_scales = triton_mx_block_rearrange(
-                    grad_output_col_scales
-                )
+                grad_output_col_scales = swizzle_mxfp8_scales(grad_output_col_scales)
                 wgrad_scale_kwargs = dict(
                     scale_a=grad_output_col_scales,
                     scale_recipe_a=F.ScalingType.BlockWise1x32,
@@ -452,38 +511,7 @@ class MXFP8Linear(Linear):
                 "Linear out_features or TP degree so quantization blocks do "
                 "not span projection boundaries."
             )
-        # __init__ installs a _LinearShardedTensorWithMXFP8Compute, but that is
-        # not what forward usually sees. Under FSDP the post-all-gather hook has
-        # already replaced it for this unshard lifetime with the storage-free
-        # _UnshardedFSDPTensor holding the quantized operands, so the weight
-        # arrives here already quantized and the type identifies which state we
-        # are in.
-        if isinstance(physical_weight, _UnshardedFSDPTensor):
-            # Read operands from the physical wrapper. Dynamo can source the
-            # module parameter, but not a temporary tensor-subclass view of it.
-            operands = physical_weight.operands
-        else:
-            # No data parallel implementation owns this weight's lifecycle, so
-            # it still holds high-precision storage and the operands are built
-            # per invocation. Eager FSDP2 always installs an unsharded tensor, but
-            # GraphTrainer under the spmd_types backend does not: its runtime
-            # hands forward a plain annotated local tensor, so the wrapper
-            # SimpleFSDP's parametrization built never reaches here. Quantize
-            # the storage rather than the wrapper, which the kernels cannot
-            # consume; the parameter itself stays wrapped so autograd returns
-            # the gradient to it.
-            with torch.no_grad():
-                high_precision_weight = (
-                    physical_weight._tensor
-                    if isinstance(physical_weight, _LinearShardedTensorWithMXFP8Compute)
-                    else physical_weight
-                )
-                operands = _quantize_mxfp8_weight(high_precision_weight.flatten(0, -2))
-            # Nothing caches this across calls, so a frozen weight is
-            # requantized on every forward. Training pays that anyway, since
-            # the weight changes each optimizer step; inference does not.
-            # TODO(anijain2305): key the operands on the parameter's
-            # version counter so a frozen weight is quantized once.
+        operands = _resolve_mxfp8_operands(physical_weight)
         # TODO(graph_trainer): add a GraphTrainer graph pass that rewrites the
         # WGRAD scaled_mm plus gradient accumulation into scaled_addmm_.
         output = _MXFP8LinearFunction.apply(
