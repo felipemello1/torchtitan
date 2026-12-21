@@ -31,7 +31,8 @@ BLOCK = 16
 
 
 @pytest.fixture
-def manager() -> KVCacheManager:
+def manager(request) -> KVCacheManager:
+    """`request.param` is vLLM's `prefix_match_unit`; below BLOCK, a hit can end inside a block."""
     init_none_hash(sha256)
     attention = FullAttentionManager.layer_config(
         AttentionSpec(
@@ -60,19 +61,19 @@ def manager() -> KVCacheManager:
         config,
         max_model_len=4096,
         scheduler_block_size=BLOCK,
-        hash_block_size=BLOCK,
+        hash_block_size=getattr(request, "param", BLOCK),
         enable_caching=True,
     )
 
 
-def _request(request_id: str, tokens: list[int]) -> Request:
+def _request(request_id: str, tokens: list[int], match_unit: int = BLOCK) -> Request:
     return Request(
         request_id=request_id,
         prompt_token_ids=tokens,
         sampling_params=SamplingParams(max_tokens=10_000),
         pooling_params=None,
         cache_salt="v0",
-        block_hasher=get_request_block_hasher(BLOCK, sha256),
+        block_hasher=get_request_block_hasher(match_unit, sha256),
     )
 
 
@@ -81,17 +82,20 @@ def _schedule(manager, request, num_tokens, blocks=None, hit=0, sample=None) -> 
     assert manager.allocate_slots(
         request, num_tokens, num_new_computed_tokens=hit, new_computed_blocks=blocks
     )
+    # A hit inside a block is copied; vLLM's scheduler drops both references once the copy ran.
+    _, copied_blocks = manager.take_kv_cache_block_copies()
+    manager.block_pool.free_blocks(copied_blocks)
     request.num_computed_tokens += hit + num_tokens
     if sample is not None:
         request.append_output_token_ids(sample)
 
 
 def _prefill(manager, request) -> int:
-    """Block-aligned chunk, then the tail (like vLLM's Mamba-aligned split); returns the hit."""
+    """Aligned chunk, then the tail (like vLLM's Mamba-aligned split); returns the hit."""
     manager.new_step_starts()
     blocks, hit, _ = manager.get_computed_blocks(request)
     num_prompt = request.num_prompt_tokens
-    aligned = num_prompt - num_prompt % BLOCK
+    aligned = num_prompt - num_prompt % manager.block_pool.hash_block_size
     first_hit = hit
     if aligned > hit:
         _schedule(manager, request, aligned - hit, blocks, hit)
@@ -105,7 +109,11 @@ def _prefill(manager, request) -> int:
 def _churn(manager, tag: str) -> None:
     """Push every block through the free queue with throwaway requests."""
     for i in range(80):
-        request = _request(f"{tag}{i}", [1000 + 97 * i + j for j in range(BLOCK + 1)])
+        request = _request(
+            f"{tag}{i}",
+            [1000 + 97 * i + j for j in range(BLOCK + 1)],
+            manager.block_pool.hash_block_size,
+        )
         _prefill(manager, request)
         manager.free(request)
 
@@ -143,10 +151,19 @@ def _holder(
     return holder
 
 
-def test_held_prefix_survives_churn_and_the_next_turn_hits_it(manager):
+@pytest.mark.parametrize(
+    "manager, resumed_at",
+    [
+        (BLOCK, 48),  # turn 1's last full block
+        (4, 56),  # inside its fourth block
+    ],
+    indirect=["manager"],
+)
+def test_held_prefix_survives_churn_and_the_next_turn_hits_it(manager, resumed_at):
+    match_unit = manager.block_pool.hash_block_size
     requests = {}
     holder = _holder(manager, requests)
-    turn1 = _request("t1", list(range(50)))
+    turn1 = _request("t1", list(range(58)), match_unit)
     requests["t1"] = turn1
     holder.track("t1", session_id="s", group_id=0)
     _prefill(manager, turn1)
@@ -159,20 +176,21 @@ def test_held_prefix_survives_churn_and_the_next_turn_hits_it(manager):
     del requests["t1"]
     _churn(manager, "b")
 
-    turn2 = _request("t2", list(turn1.all_token_ids) + [5, 6, 7])
-    # The continuation resumes at turn 1's last full prompt block (48 of 50 tokens).
-    assert _prefill(manager, turn2) == 48
+    turn2 = _request("t2", list(turn1.all_token_ids) + [5, 6, 7], match_unit)
+    assert _prefill(manager, turn2) == resumed_at
 
 
+@pytest.mark.parametrize("manager", [BLOCK, 4], indirect=True)
 def test_without_holding_the_next_turn_recomputes(manager):
-    turn1 = _request("t1", list(range(50)))
+    match_unit = manager.block_pool.hash_block_size
+    turn1 = _request("t1", list(range(58)), match_unit)
     _prefill(manager, turn1)
     for t in range(20):
         _schedule(manager, turn1, 1, sample=100 + t)
     _churn(manager, "a")
     manager.free(turn1)
     _churn(manager, "b")
-    turn2 = _request("t2", list(turn1.all_token_ids) + [5, 6, 7])
+    turn2 = _request("t2", list(turn1.all_token_ids) + [5, 6, 7], match_unit)
     assert _prefill(manager, turn2) == 0
 
 
@@ -353,11 +371,13 @@ def test_release_before_prefill_takes_no_hold(manager):
     assert holder.num_sessions == 0
 
 
+@pytest.mark.parametrize("manager", [BLOCK, 4], indirect=True)
 def test_next_turn_moves_the_hold_and_release_frees_everything(manager):
+    match_unit = manager.block_pool.hash_block_size
     requests = {}
     holder = _holder(manager, requests)
     free_before = manager.block_pool.get_num_free_blocks()
-    turn1 = _request("t1", list(range(50)))
+    turn1 = _request("t1", list(range(58)), match_unit)
     requests["t1"] = turn1
     holder.track("t1", session_id="s", group_id=0)
     _prefill(manager, turn1)
@@ -368,7 +388,7 @@ def test_next_turn_moves_the_hold_and_release_frees_everything(manager):
     del requests["t1"]
     holder.after_step()
 
-    turn2 = _request("t2", list(turn1.all_token_ids) + [5, 6, 7])
+    turn2 = _request("t2", list(turn1.all_token_ids) + [5, 6, 7], match_unit)
     requests["t2"] = turn2
     holder.track("t2", session_id="s", group_id=0)
     _prefill(manager, turn2)
@@ -390,11 +410,7 @@ def test_free_floor_is_the_watermark_plus_one_prefill_chunk(manager):
     assert holder.free_floor_blocks == 8 + 4 * 7
 
 
-def test_holder_rejects_partial_block_hits_and_speculative_decoding(manager):
-    manager.coordinator.enable_partial_hash_hits = True
-    with pytest.raises(ValueError, match="does not support partial-block prefix hits"):
-        VLLMSessionKVHolder.Config().build(scheduler=_scheduler(manager))
-    manager.coordinator.enable_partial_hash_hits = False
+def test_holder_rejects_speculative_decoding(manager):
     scheduler = _scheduler(manager)
     scheduler.vllm_config.speculative_config = object()
     with pytest.raises(ValueError, match="does not support speculative decoding"):

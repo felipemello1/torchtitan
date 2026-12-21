@@ -81,12 +81,7 @@ class VLLMSessionKVHolder(Configurable):
         offload_connector: Any | None = None,
     ) -> None:
         del config
-        # Partial-block prefix hits or speculative decoding move the replay point away from the
-        # prompt-end block this holds.
-        if scheduler.kv_cache_manager.coordinator.enable_partial_hash_hits:
-            raise ValueError(
-                "session_kv_holder does not support partial-block prefix hits"
-            )
+        # Speculative decoding moves the replay point away from the prompt-end block this holds.
         if scheduler.vllm_config.speculative_config is not None:
             raise ValueError("session_kv_holder does not support speculative decoding")
         self._scheduler = scheduler
@@ -252,9 +247,10 @@ class VLLMSessionKVHolder(Configurable):
     def _hold(self, request: Any, session_id: str, group_id: int) -> None:
         # The prompt's last token is recomputed for its logits, so a continuation hits at most
         # num_prompt_tokens - 1 tokens; the lookup returns the attention blocks and, per GDN
-        # group, the state block that ends on that aligned boundary. vLLM returns the oldest
-        # cached copy of each block, so the hold may take a duplicate of a block this request's
-        # table also owns (about one extra block per session while it decodes).
+        # group, the state block that ends on that aligned boundary (vLLM's `prefix_match_unit` can
+        # put it inside a block). vLLM returns the oldest cached copy of each block, so the hold may
+        # take a duplicate of a block this request's table also owns (about one extra block per
+        # session while it decodes).
         hit_blocks, _, _ = self._coordinator.find_longest_cache_hit(
             request.block_hashes, request.num_prompt_tokens - 1
         )
