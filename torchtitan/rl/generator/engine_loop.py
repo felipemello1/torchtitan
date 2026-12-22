@@ -362,7 +362,9 @@ class EngineLoop:
                     # replica compute the same dp_rank, so they add the identical
                     # set in the same FCFS order.
                     rejected_requests = self._engine.add_requests(own_requests)
-                    # Kept until the next broadcast, the prompts would be freed while all ranks wait.
+
+                    # The engine owns the requests now. If this name kept them, the ones the engine has
+                    # finished by the next broadcast would be freed right after it, while every rank waits.
                     del own_requests
 
                     if rejected_requests:
