@@ -144,8 +144,6 @@ class RequestMetricsInputs:
     first_token_ts: float = 0.0
     last_token_ts: float = 0.0
     first_token_latency: float = 0.0
-    num_prompt_tokens: int = 0
-    """Set whenever `num_cached_tokens` is not None."""
     num_generation_tokens: int = 0
     num_preemptions: int = 0
 

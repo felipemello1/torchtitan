@@ -137,7 +137,6 @@ def _request_output(
 ):
     return SimpleNamespace(
         request_id=request_id,
-        prompt_token_ids=list(range(10)),
         num_cached_tokens=4,
         metrics=SimpleNamespace(
             first_token_latency=0.012,
@@ -213,7 +212,7 @@ def test_process_finished_requests_resolves_reply_with_completion():
         reply = concurrent.futures.Future()
         reply.set_running_or_notify_cancel()  # admitted, as the engine loop leaves it
         # Admitted (sampled) under v7 (the min); a model state dict load then advanced the live version to 8 (the max).
-        generation = OutstandingGeneration(reply=reply)
+        generation = OutstandingGeneration(reply=reply, num_prompt_tokens=10)
         generation.min_policy_version = 7
         dispatcher._rank0_outstanding_generations = {"r0": generation}
 
@@ -254,7 +253,7 @@ def test_process_finished_requests_splits_topk_logprobs():
         dispatcher = _dispatcher()
         reply = concurrent.futures.Future()
         reply.set_running_or_notify_cancel()
-        generation = OutstandingGeneration(reply=reply)
+        generation = OutstandingGeneration(reply=reply, num_prompt_tokens=10)
         generation.min_policy_version = 7
         dispatcher._rank0_outstanding_generations = {"r0": generation}
         # vLLM's layout with logprobs=2: each position holds [sampled, top-1, top-2], and
@@ -301,7 +300,7 @@ def test_process_finished_requests_releases_dp_router_load():
         assert dispatcher._rank0_dp_router is not None
         reply = concurrent.futures.Future()
         reply.set_running_or_notify_cancel()  # admitted, as the engine loop leaves it
-        generation = OutstandingGeneration(reply=reply)
+        generation = OutstandingGeneration(reply=reply, num_prompt_tokens=10)
         generation.min_policy_version = 7
         dispatcher._rank0_outstanding_generations = {"r0": generation}
         dispatcher._rank0_dp_router.reserve("r0", routing_session_id=None)
@@ -558,7 +557,9 @@ def test_process_rejected_requests_fails_only_their_replies():
         for request_id in ("r0", "r1"):
             replies[request_id] = concurrent.futures.Future()
             replies[request_id].set_running_or_notify_cancel()
-            dispatcher.rank0_register_generation(request_id, replies[request_id])
+            dispatcher.rank0_register_generation(
+                request_id, replies[request_id], num_prompt_tokens=10
+            )
             dispatcher._rank0_dp_router.reserve(request_id, routing_session_id=None)
         error = ValueError("prompt too long")
 
@@ -704,7 +705,8 @@ def test_top_p_below_one_needs_top_k_only_with_topk_logprobs():
 
 def test_metric_timing_math():
     metrics = _prepare_generation_request_metrics(
-        _extract_request_metrics_inputs(_request_output(num_preemptions=2))
+        _extract_request_metrics_inputs(_request_output(num_preemptions=2)),
+        num_prompt_tokens=10,
     )
     aggregate = m.MetricsProcessor._aggregate_metrics(metrics)
     assert all(key.startswith("generator/") for key in aggregate)
@@ -721,7 +723,8 @@ def test_metric_timing_math():
 
 def test_decode_metrics_absent_for_single_generated_token():
     metrics = _prepare_generation_request_metrics(
-        _extract_request_metrics_inputs(_request_output(num_generation_tokens=1))
+        _extract_request_metrics_inputs(_request_output(num_generation_tokens=1)),
+        num_prompt_tokens=10,
     )
     keys = {metric.key for metric in metrics}
     assert "generator/prefill_time_ms" in keys

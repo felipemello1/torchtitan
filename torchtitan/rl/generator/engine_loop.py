@@ -487,7 +487,9 @@ class EngineLoop:
                 pending_load_messages.append(message)
             else:
                 self._request_dispatcher.rank0_register_generation(
-                    message.engine_request.request_id, message.reply
+                    message.engine_request.request_id,
+                    message.reply,
+                    num_prompt_tokens=len(message.engine_request.prompt.token_ids),
                 )
                 pending_engine_requests.append(message.engine_request)
 

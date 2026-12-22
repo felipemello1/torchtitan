@@ -955,14 +955,11 @@ class _OutputCollector:
                 ) = partial_request.kept_set_rows(request_id)
             stats = output.request_stats[i] if output.request_stats else None
             num_cached_tokens = None if stats is None else stats.cached_tokens
-            num_prompt_tokens = 0 if stats is None else stats.prompt_tokens
             if reason["type"] == "abort":
                 # SGLang may abort a request while admitting it, before admit().
                 self._admitted.pop(request_id, None)
                 metrics_inputs = RequestMetricsInputs(
-                    num_cached_tokens=num_cached_tokens,
-                    has_stats=False,
-                    num_prompt_tokens=num_prompt_tokens,
+                    num_cached_tokens=num_cached_tokens, has_stats=False
                 )
             else:
                 req, arrival_time, queued_ts = self._admitted.pop(request_id)
@@ -972,7 +969,6 @@ class _OutputCollector:
                     queued_ts=queued_ts,
                     num_generation_tokens=len(token_ids),
                     num_cached_tokens=num_cached_tokens,
-                    num_prompt_tokens=num_prompt_tokens,
                 )
             finished = FinishedRequest(
                 request_id=request_id,
@@ -1067,7 +1063,6 @@ def _metrics_inputs(
     queued_ts: float,
     num_generation_tokens: int,
     num_cached_tokens: int | None,
-    num_prompt_tokens: int,
 ) -> RequestMetricsInputs:
     """A finished request's metrics inputs, from the timestamps SGLang's scheduler
     stamps on its request object (which it exports only with its own metrics on)."""
@@ -1081,7 +1076,6 @@ def _metrics_inputs(
     return RequestMetricsInputs(
         num_cached_tokens=num_cached_tokens,
         has_stats=True,
-        num_prompt_tokens=num_prompt_tokens,
         queued_ts=queued_ts,
         scheduled_ts=time_stats.forward_entry_time,
         first_token_ts=time_stats.prefill_finished_time,
