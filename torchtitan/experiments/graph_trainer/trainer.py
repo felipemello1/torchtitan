@@ -478,6 +478,11 @@ class GraphTrainer(Trainer):
                     "training.preprocess_microbatch_groups_lazily is not supported "
                     "with GraphTrainer."
                 )
+            if self.parallelism.storage_sharding.keep_routed_experts_unsharded:
+                raise ValueError(
+                    "parallelism.storage_sharding.keep_routed_experts_unsharded is "
+                    "not supported with GraphTrainer."
+                )
             if self.comm.process_group_options and (
                 self.compile.enable_fsdp_ag_rs_overlap
                 or self.compile.ep_overlap.enabled

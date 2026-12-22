@@ -122,6 +122,10 @@ class FlexShardConfig(StorageShardingConfig):
             unsupported.append(
                 "parallelism.storage_sharding.defer_gradient_reduction=True"
             )
+        if self.keep_routed_experts_unsharded:
+            unsupported.append(
+                "parallelism.storage_sharding.keep_routed_experts_unsharded=True"
+            )
 
         # Decoder._apply_fsdp is the only path that applies storage sharding, so
         # a model that overrides it would shard with FSDP2.

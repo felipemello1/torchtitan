@@ -73,6 +73,37 @@ class StorageShardingConfig(ABC):
     defer_gradient_reduction: bool = False
     """Defer FSDP gradient reduction until the last accumulation step."""
 
+    keep_routed_experts_unsharded: bool = False
+    """
+    Gather the routed experts once per optimizer step, and keep them unsharded
+    until the step's last microbatch finishes. Other parameters keep following
+    `reshard_after_forward`.
+
+    Where one layer's experts are gathered in a step of 2 microbatches, with
+    `reshard_after_forward="default"`::
+
+        False    forward 1, backward 1, forward 2, backward 2
+        True     forward 1
+
+    Dist-MoE MXFP8 experts are quantized when they are gathered, so each skipped
+    gather skips that too.
+
+    The cost is memory. Each GPU holds `expert parameters / expert_parallel_degree`,
+    in the format that FSDP gathers::
+
+        BF16, also for experts quantized inside each matmul    2 bytes each
+        Dist-MoE MXFP8                                         a little over 1
+
+    Turn it on when peak reserved memory leaves room for that. It saves the most
+    when the experts are gathered from other GPUs, i.e. when
+    `expert_parallel_degree` is smaller than
+    `data_parallel_shard_degree * context_parallel_degree * tensor_parallel_degree`.
+
+    Requires `expert_parallel_degree > 1`, which puts the experts in FSDP
+    parameter groups of their own. Raises with pipeline parallelism and with
+    `training.accelerator_graph_per_microbatch_group`.
+    """
+
     enable_cpu_offloading: bool = False
     """
     Whether to apply CPU offloading of parameters, gradients, and optimizer states in FSDP

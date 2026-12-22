@@ -47,6 +47,10 @@ from torchtitan.distributed.activation_remat import (
 )
 from torchtitan.distributed.batch_invariant import set_batch_invariance
 from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype_
+from torchtitan.distributed.fsdp_lifecycle import (
+    keep_param_groups_unsharded,
+    routed_expert_param_groups,
+)
 from torchtitan.distributed.pipeline_parallel import (
     prepare_pipeline_schedule_for_accelerator_graph,
 )
@@ -610,12 +614,19 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 (1,), -1.0, device=self.device
             )
 
-        eager_forward_backward_fn = partial(
+        storage_sharding = self.config.parallelism.storage_sharding
+        eager_forward_backward_fn: Callable[..., LossAndMetrics] = partial(
             self._forward_backward_body,
-            defer_fsdp_gradient_reduction=(
-                self.config.parallelism.storage_sharding.defer_gradient_reduction
-            ),
+            defer_fsdp_gradient_reduction=storage_sharding.defer_gradient_reduction,
         )
+        if storage_sharding.keep_routed_experts_unsharded:
+            # Wrap here: the eager and graph paths below both reuse this function.
+            # TODO: If a step can span several forward_backward calls (streamed
+            # microbatches), end this scope at the step's last call. Until then, each
+            # call gathers the experts once.
+            eager_forward_backward_fn = keep_param_groups_unsharded(
+                routed_expert_param_groups(self.model_parts[0])
+            )(eager_forward_backward_fn)
         self._run_forward_backward = eager_forward_backward_fn
         self._forward_backward_accelerator_graph_enabled = (
             not self.config.training.disable_accelerator_graphs
