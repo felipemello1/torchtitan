@@ -56,20 +56,36 @@ from .linear_attention import (
 class _GDNSharedPrefixMetadata:
     """GDN sequence layout for completions that share one packed prefix.
 
-    Rows are reordered to ``[every root, every completion]``, where a root is a
-    document or shared prefix. Each completion starts from its prefix's final
-    convolution and recurrent state so the prefix is scanned once.
+    The first scan runs every root (document, shared prefix or padding) from zero.
+    The second runs every completion from the final state of its prefix. A run is
+    a stretch of neighboring roots, or of neighboring completions.
+
+    Example: prefix P (4 tokens) with completions A (2) and B (3), prefix Q (2)
+    with completions C (2) and D (1), then 2 padding tokens:
+
+        positions         0 1 2 3 | 4 5  4 5 6 | 0 1 | 2 3  2 | 0 1
+        sequences         P       | A    B     | Q   | C    D | padding
+        run_lengths       4         5            2     3        2
+        cu_seqlens        [0, 4, 6, 9, 11, 13, 14, 16]
+
+        root scan         P Q padding    root_cu_seqlens        [0, 4, 6, 8]
+        completion scan   A B C D        completion_cu_seqlens  [0, 2, 5, 7, 8]
+                                         completion_roots       [0, 0, 1, 1]
+
+        with W = 4        conv_history_rows   A, B: 1 2 3    C, D: 8 9 10
+                          conv_history_mask   C, D: False True True (row 8 is B's)
     """
 
-    permutation: torch.Tensor
-    inverse_permutation: torch.Tensor
     cu_seqlens: torch.Tensor
-    num_roots: int
-    num_root_tokens: int
+    root_cu_seqlens: torch.Tensor
+    completion_cu_seqlens: torch.Tensor
     completion_roots: torch.Tensor
-    completion_conv_rows: torch.Tensor
-    completion_conv_mask: torch.Tensor
-    perm_is_identity: bool = False
+    run_lengths: tuple[int, ...]
+    """Tokens in each run. Runs alternate, starting with roots."""
+    conv_history_rows: torch.Tensor
+    """``[S, W - 1]``: the last rows of each completion's prefix."""
+    conv_history_mask: torch.Tensor
+    """``[S, W - 1]``: False for roots, and for rows before the prefix starts."""
 
     _SPMD_TYPE = spmd.SpmdType(
         {
@@ -91,26 +107,25 @@ class _GDNSharedPrefixMetadata:
     def annotate_spmd_types(self) -> None:
         """Annotate rank-local index tensors under the dense model-parallel mesh."""
         for indices in (
-            self.permutation,
-            self.inverse_permutation,
             self.cu_seqlens,
+            self.root_cu_seqlens,
+            self.completion_cu_seqlens,
             self.completion_roots,
         ):
             spmd.assert_type(indices, self._SPMD_TYPE)
-        spmd.assert_type(self.completion_conv_rows, self._CONV_SPMD_TYPE)
-        spmd.assert_type(self.completion_conv_mask, self._CONV_SPMD_TYPE)
+        spmd.assert_type(self.conv_history_rows, self._CONV_SPMD_TYPE)
+        spmd.assert_type(self.conv_history_mask, self._CONV_SPMD_TYPE)
 
     def conv_initial_state(self, x_TC: torch.Tensor) -> torch.Tensor:
         """Per-sequence conv state ``[S, W - 1, C]``: zeros for roots, prefix tail for completions."""
-        num_completions, width = self.completion_conv_rows.shape
-        completion_state = x_TC.index_select(
-            0, self.completion_conv_rows.flatten()
-        ).view(num_completions, width, -1)
-        completion_state = completion_state * self.completion_conv_mask[..., None]
-        root_state = completion_state.new_zeros(
-            self.num_roots, width, completion_state.shape[-1]
+        # TODO: for these few rows, index_select's backward fills a buffer as large as
+        # x_TC and adds it to x_TC's gradient. Only causal_conv1d owns that gradient and
+        # can add the rows in place, so Attention Gym should accept the rows.
+        history_SWC = x_TC.index_select(0, self.conv_history_rows.flatten()).unflatten(
+            0, self.conv_history_rows.shape
         )
-        return torch.cat([root_state, completion_state])
+        # torch.where also drops NaN, which a masked row can hold from another document.
+        return torch.where(self.conv_history_mask[..., None], history_SWC, 0)
 
 
 torch.export.register_dataclass(_GDNSharedPrefixMetadata)
@@ -135,61 +150,49 @@ def _create_gdn_shared_prefix_metadata(
         sequence_starts, append=sequence_starts.new_tensor([num_tokens])
     )
     is_root = positions[sequence_starts].eq(0)
-    token_is_root = is_root[torch.cumsum(is_sequence_start, dim=0) - 1]
 
-    permutation = torch.cat(
-        [
-            token_is_root.nonzero(as_tuple=True)[0],
-            (~token_is_root).nonzero(as_tuple=True)[0],
-        ]
+    cu_seqlens, root_cu_seqlens, completion_cu_seqlens = (
+        F.pad(lengths.cumsum(0), (1, 0)).to(torch.int32)
+        for lengths in (
+            sequence_lengths,
+            sequence_lengths[is_root],
+            sequence_lengths[~is_root],
+        )
     )
-    inverse_permutation = torch.empty_like(permutation)
-    inverse_permutation[permutation] = token_index
-    cu_seqlens = F.pad(
-        torch.cat([sequence_lengths[is_root], sequence_lengths[~is_root]]).cumsum(0),
-        (1, 0),
-    ).to(torch.int32)
+    # A document has one shared prefix, and its completions come before the next root.
+    completion_roots = (torch.cumsum(is_root, dim=0) - 1)[~is_root]
 
-    completion_starts = sequence_starts[~is_root]
-    root_rank = torch.cumsum(is_root, dim=0) - 1
-    root_sequence = torch.searchsorted(sequence_starts, doc_starts[completion_starts])
-    completion_roots = root_rank[root_sequence]
-    conv_rows = (
-        prefix_ends[completion_starts, None]
-        - (conv_kernel_size - 1)
-        + torch.arange(conv_kernel_size - 1, device=device)
+    conv_history_rows = prefix_ends[sequence_starts, None] + torch.arange(
+        1 - conv_kernel_size, 0, device=device
     )
-    completion_conv_mask = conv_rows >= doc_starts[completion_starts, None]
-    completion_conv_rows = inverse_permutation[conv_rows.clamp_min(0)]
+    conv_history_mask = conv_history_rows >= doc_starts[sequence_starts, None]
+    conv_history_rows = conv_history_rows.clamp_min(0)
 
+    is_run_start = torch.ones_like(is_root)
+    is_run_start[1:] = is_root[1:] != is_root[:-1]
+    run_starts = sequence_starts[is_run_start]
     # One host sync per microbatch rather than per layer.
-    num_roots, num_root_tokens, perm_is_id_int = torch.stack(
-        [
-            is_root.sum(),
-            token_is_root.sum(),
-            (permutation == token_index).all().to(torch.int64),
-        ]
+    run_lengths = torch.diff(
+        run_starts, append=run_starts.new_tensor([num_tokens])
     ).tolist()
     if spmd.is_type_checking():
         for indices in (
-            permutation,
-            inverse_permutation,
             cu_seqlens,
+            root_cu_seqlens,
+            completion_cu_seqlens,
             completion_roots,
-            completion_conv_rows,
-            completion_conv_mask,
+            conv_history_rows,
+            conv_history_mask,
         ):
             spmd.mutate_type(indices, "dp", src=spmd.R, dst=spmd.V)
     return _GDNSharedPrefixMetadata(
-        permutation=permutation,
-        inverse_permutation=inverse_permutation,
         cu_seqlens=cu_seqlens,
-        num_roots=num_roots,
-        num_root_tokens=num_root_tokens,
+        root_cu_seqlens=root_cu_seqlens,
+        completion_cu_seqlens=completion_cu_seqlens,
         completion_roots=completion_roots,
-        completion_conv_rows=completion_conv_rows,
-        completion_conv_mask=completion_conv_mask,
-        perm_is_identity=bool(perm_is_id_int),
+        run_lengths=tuple(run_lengths),
+        conv_history_rows=conv_history_rows,
+        conv_history_mask=conv_history_mask,
     )
 
 
@@ -200,21 +203,36 @@ def _chunk_gdn_with_shared_prefixes(
     g_BTH: torch.Tensor,
     beta_BTH: torch.Tensor,
     *,
-    cu_seqlens: torch.Tensor,
     shared_prefix: _GDNSharedPrefixMetadata,
     scale: float,
 ) -> torch.Tensor:
-    """Scan roots, then start each completion from its prefix's final state."""
-    num_roots = shared_prefix.num_roots
-    num_tokens = shared_prefix.num_root_tokens
+    """Scan roots, then start each completion from its prefix's final state.
+
+    Joining a scan's runs copies them. Scanning in packed order would copy nothing,
+    but each further prompt would add a scan, and scans run one after another.
+    """
+    # Even runs hold roots, odd runs completions. The backward of one split is one
+    # concatenation. Each slice would fill a zero buffer as large as the whole input.
+    run_lengths = shared_prefix.run_lengths
+    input_runs = [
+        kernel_input.split(run_lengths, dim=1)
+        for kernel_input in (q_BTHK, k_BTHK, v_BTHV, g_BTH, beta_BTH)
+    ]
+    root_q, root_k, root_v, root_g, root_beta = (
+        _join_runs(runs[::2]) for runs in input_runs
+    )
+    completion_q, completion_k, completion_v, completion_g, completion_beta = (
+        _join_runs(runs[1::2]) for runs in input_runs
+    )
+
     opts = chunk_kernel_options(q_BTHK)
     root_output, root_state = chunk_gdn(
-        q_BTHK[:, :num_tokens],
-        k_BTHK[:, :num_tokens],
-        v_BTHV[:, :num_tokens],
-        g_BTH[:, :num_tokens],
-        beta_BTH[:, :num_tokens],
-        cu_seqlens=cu_seqlens[: num_roots + 1],
+        root_q,
+        root_k,
+        root_v,
+        root_g,
+        root_beta,
+        cu_seqlens=shared_prefix.root_cu_seqlens,
         scale=scale,
         output_final_state=True,
         impl="fused",
@@ -222,18 +240,36 @@ def _chunk_gdn_with_shared_prefixes(
     )
     assert root_state is not None
     completion_output, _ = chunk_gdn(
-        q_BTHK[:, num_tokens:],
-        k_BTHK[:, num_tokens:],
-        v_BTHV[:, num_tokens:],
-        g_BTH[:, num_tokens:],
-        beta_BTH[:, num_tokens:],
+        completion_q,
+        completion_k,
+        completion_v,
+        completion_g,
+        completion_beta,
         initial_state=root_state.index_select(0, shared_prefix.completion_roots),
-        cu_seqlens=cu_seqlens[num_roots:] - num_tokens,
+        cu_seqlens=shared_prefix.completion_cu_seqlens,
         scale=scale,
         impl="fused",
         kernel_options=opts,
     )
-    return torch.cat([root_output, completion_output], dim=1)
+
+    # Back to packed order: take one run from each scan in turn.
+    scan_runs = (
+        iter(_split_runs(root_output, run_lengths[::2])),
+        iter(_split_runs(completion_output, run_lengths[1::2])),
+    )
+    return torch.cat([next(scan_runs[i % 2]) for i in range(len(run_lengths))], dim=1)
+
+
+def _join_runs(runs: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    """Concatenate runs along tokens. A single run is returned without a copy."""
+    return runs[0] if len(runs) == 1 else torch.cat(runs, dim=1)
+
+
+def _split_runs(
+    output: torch.Tensor, run_lengths: tuple[int, ...]
+) -> tuple[torch.Tensor, ...]:
+    """Undo ``_join_runs``. Splitting a single run would make its backward copy it."""
+    return (output,) if len(run_lengths) == 1 else output.split(run_lengths, dim=1)
 
 
 for _kernel_function in (_ChunkGDN, ChunkGdnWarpdrivePacked):
@@ -539,14 +575,12 @@ class GDNKernel(Module):
         normalized_q_BTHK = l2norm(xq_BTHK, cu_seqlens=cu_seqlens)
         normalized_k_BTHK = l2norm(xk_BTHK, cu_seqlens=cu_seqlens)
         if shared_prefix is not None:
-            assert cu_seqlens is not None
             return _chunk_gdn_with_shared_prefixes(
                 normalized_q_BTHK,
                 normalized_k_BTHK,
                 xv_BTHV,
                 g_BTH,
                 beta_BTH,
-                cu_seqlens=cu_seqlens,
                 shared_prefix=shared_prefix,
                 scale=xq_BTHK.shape[-1] ** -0.5,
             ).squeeze(0)
@@ -659,13 +693,6 @@ class InnerGDN(InnerAttention):
         )
         if shared_prefix is not None:
             assert isinstance(shared_prefix, _GDNSharedPrefixMetadata)
-            if not shared_prefix.perm_is_identity:
-                perm = shared_prefix.permutation
-                query_TC = query_TC.index_select(0, perm)
-                key_TC = key_TC.index_select(0, perm)
-                value_TC = value_TC.index_select(0, perm)
-                a_TH = a_TH.index_select(0, perm)
-                b_TH = b_TH.index_select(0, perm)
             cu_seqlens = shared_prefix.cu_seqlens
         else:
             varlen = (
@@ -678,7 +705,7 @@ class InnerGDN(InnerAttention):
                     dtype=torch.int32,
                     device=query_TC.device,
                 )
-        out_THV = self.run_stages(
+        return self.run_stages(
             query_TC,
             key_TC,
             value_TC,
@@ -695,9 +722,6 @@ class InnerGDN(InnerAttention):
             routing=None,
             shared_prefix=shared_prefix,
         )
-        if shared_prefix is not None and not shared_prefix.perm_is_identity:
-            out_THV = out_THV.index_select(0, shared_prefix.inverse_permutation)
-        return out_THV
 
     def run_stages(
         self,
