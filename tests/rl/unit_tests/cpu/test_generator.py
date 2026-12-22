@@ -1239,6 +1239,32 @@ def test_full_mixed_graph_replay_builds_its_captured_max_query_len(
     assert prepared.max_query_len == expected
 
 
+@pytest.mark.parametrize(
+    "max_num_tokens, expected_steps",
+    [(4096, ["vLLM's profile step", 2048]), (1, ["vLLM's profile step"])],
+)
+def test_profile_run_tunes_compiled_regions_at_half_the_largest_step(
+    max_num_tokens, expected_steps
+):
+    runner = object.__new__(TorchTitanGPUModelRunner)
+    runner.max_num_tokens = max_num_tokens
+    steps = []
+
+    def dummy_run(num_tokens, *, skip_attn, is_profile, randomize_inputs):
+        # No KV cache exists yet, so attention must be skipped, which vLLM allows only here.
+        assert skip_attn and is_profile and randomize_inputs
+        steps.append(num_tokens)
+
+    runner._dummy_run = dummy_run
+    with patch.object(
+        vllm_model_runner.GPUModelRunner,
+        "profile_run",
+        side_effect=lambda randomize_inputs: steps.append("vLLM's profile step"),
+    ):
+        runner.profile_run(randomize_inputs=True)
+    assert steps == expected_steps
+
+
 def test_cuda_graph_default_mode_is_full():
     cfg = VLLMCudaGraphConfig().get_vllm_compilation_config(
         max_num_seqs=256,
