@@ -23,6 +23,8 @@ import asyncio
 import base64
 import copy
 import functools
+import gzip
+import hashlib
 import json
 import logging
 import math
@@ -58,12 +60,15 @@ _MAX_FILE_BYTES = 10 * 1024 * 1024
 # Payloads up to 32 KiB (~44 KiB as base64) go inline as one shell argument, well below
 # Linux's 128 KiB MAX_ARG_STRLEN even if a remote runtime re-encodes the command.
 INLINE_ARGV_MAX_BYTES = 32 * 1024
+# The same limit, counted after base64.
+_MAX_ENCODED_BYTES = 4 * math.ceil(INLINE_ARGV_MAX_BYTES / 3)
 # An editor call only stats, reads, or writes one file; past 60 s the runtime is stuck.
 _EDITOR_SHELL_TIMEOUT_SECONDS = 60
 _EXIT_MISSING = 3
 _EXIT_DIR = 4
 _EXIT_TOO_LARGE = 5
 _EXIT_EXISTS = 6
+_EXIT_NOT_WRITTEN = 7
 _STAT_SIZE_EXPR = '$(stat -L -c%s -- "$1")'
 # Consecutive non-tool assistant replies before ending the rollout.
 _MAX_TEXT_ONLY_TURNS = 3
@@ -156,6 +161,24 @@ def _format_numbered_lines(content: str, start_line: int = 1) -> str:
     )
 
 
+def _common_prefix_length(old: bytes, new: bytes) -> int:
+    """Count the equal bytes at the start of `old` and `new`.
+
+    Example:
+        old b"a = 1\\n", new b"a = 23\\n" -> 4
+    """
+    # Binary search on the prefix length: each step is one slice compare in C,
+    # ~200x faster than a Python loop over the bytes.
+    low, high = 0, min(len(old), len(new))
+    while low < high:
+        middle = (low + high + 1) // 2
+        if old[low:middle] == new[low:middle]:
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
 def _local_endpoint(endpoint: str, runtime: Runtime) -> str:
     """Resolve a container-facing interception URL back to host loopback.
 
@@ -191,6 +214,8 @@ class _ToolExecutor:
     command_timeout: int = 60
     file_history: dict[str, list[str]] = field(default_factory=dict)
     task_list: list[dict[str, Any]] = field(default_factory=list)
+    # Path and text of the last file read or written: an edit sends only what differs from it.
+    _last_file: tuple[str, str] | None = field(default=None, init=False)
 
     def _resolve_path(self, raw_path: str) -> str:
         if posixpath.isabs(raw_path):
@@ -232,6 +257,7 @@ class _ToolExecutor:
         result = await self._run_editor_shell(script, path)
 
         if result.exit_code == 0:
+            self._last_file = (path, result.stdout)
             return "file", result.stdout
         if result.exit_code == _EXIT_MISSING:
             return "missing", ""
@@ -246,6 +272,103 @@ class _ToolExecutor:
         """Write UTF-8 text to `path`, returning False if `overwrite=False` and it exists."""
         data = content.encode("utf-8")
 
+        exit_code = await self._write_compressed(path, data, overwrite=overwrite)
+        if exit_code == _EXIT_EXISTS:
+            return False
+
+        if exit_code != 0:
+            # A create exits _EXIT_NOT_WRITTEN only after it found no file at `path`,
+            # so a file there now is that script's partial output: replace it.
+            replace_partial_file = exit_code == _EXIT_NOT_WRITTEN
+
+            if not await self._write_uncompressed(
+                path, data, overwrite=overwrite or replace_partial_file
+            ):
+                return False
+
+        self._last_file = (path, content)
+        return True
+
+    async def _write_compressed(
+        self, path: str, data: bytes, *, overwrite: bool
+    ) -> int | None:
+        """Write `data` in one small request; return its exit code, or None if nothing was sent.
+
+        Example:
+            edit of `_last_file`     -> sends the changed bytes, gzipped
+                b"a = 1\\nb = 2\\n" to b"a = 1\\nb = 34\\n": keep 10 bytes, add b"34", keep 1 byte
+            edit of another file     -> None
+            new file                 -> sends the whole file, gzipped
+            new file, shell killed   -> raises SandboxError
+            over `_MAX_ENCODED_BYTES` after gzip and base64 -> None
+        """
+        if overwrite:
+            last_path, last_text = self._last_file or (None, "")
+            if last_path != path:
+                return None
+
+            # Count the end after the start, so the two kept parts never overlap (b"aa" -> b"aaa").
+            old = last_text.encode("utf-8")
+            num_kept_at_start = _common_prefix_length(old, data)
+            num_kept_at_end = _common_prefix_length(
+                old[num_kept_at_start:][::-1], data[num_kept_at_start:][::-1]
+            )
+            payload = data[num_kept_at_start : len(data) - num_kept_at_end]
+
+            # `path` may have changed since `_last_file` was set, so check the SHA-256 of the result
+            # in a temp file first. `cat >` then keeps the mode of `path` and follows a symlink.
+            # $1 path, $2 new bytes, $3 bytes kept at the start, $4 bytes kept at the end, $5 SHA-256
+            script = (
+                f"new=$(mktemp) || exit {_EXIT_NOT_WRITTEN}\n"
+                "trap 'rm -f -- \"$new\"' EXIT\n"
+                '{ head -c "$3" -- "$1"; printf %s "$2" | base64 -d | gzip -d; '
+                'tail -c "$4" -- "$1"; } > "$new"\n'
+                '[ "$(sha256sum < "$new" | cut -d" " -f1)" = "$5" ] '
+                f'&& cat -- "$new" > "$1" || exit {_EXIT_NOT_WRITTEN}'
+            )
+            args = [
+                str(num_kept_at_start),
+                str(num_kept_at_end),
+                hashlib.sha256(data).hexdigest(),
+            ]
+        else:
+            payload = data
+            # The exists check stays first: _EXIT_NOT_WRITTEN tells `_write_file` that no file was there.
+            script = (
+                f'if [ -e "$1" ]; then exit {_EXIT_EXISTS}; fi\n'
+                'mkdir -p -- "$(dirname -- "$1")" '
+                '&& printf %s "$2" | base64 -d | gzip -d > "$1" '
+                f"|| exit {_EXIT_NOT_WRITTEN}"
+            )
+            args = []
+
+        encoded = base64.b64encode(gzip.compress(payload, compresslevel=6)).decode(
+            "ascii"
+        )
+        if len(encoded) > _MAX_ENCODED_BYTES:
+            return None
+
+        result = await self._run_editor_shell(script, path, encoded, *args)
+        if result.exit_code in (0, _EXIT_EXISTS):
+            return result.exit_code
+
+        # The shell was killed or its result was lost, so `path` may already hold the new file.
+        if not overwrite and result.exit_code != _EXIT_NOT_WRITTEN:
+            detail = result.stderr.strip() or f"exit {result.exit_code}"
+            raise SandboxError(f"write {path!r}: {detail}")
+
+        logger.info(
+            "Compressed write of %s failed (exit %d, stderr %r); sending the whole file",
+            path,
+            result.exit_code,
+            result.stderr.strip(),
+        )
+        return result.exit_code
+
+    async def _write_uncompressed(
+        self, path: str, data: bytes, *, overwrite: bool
+    ) -> bool:
+        """Write all of `data` to `path`, returning False if `overwrite=False` and it exists."""
         if len(data) <= INLINE_ARGV_MAX_BYTES:
             encoded = base64.b64encode(data).decode("ascii")
             guard = (
