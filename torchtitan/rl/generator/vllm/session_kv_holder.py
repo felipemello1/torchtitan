@@ -128,7 +128,7 @@ class VLLMSessionKVHolder(Configurable):
         ):
             if internal_id not in self._scheduler.requests:
                 # TODO: hold here too if the prefill finished in this same step. With synchronous
-                # scheduling, a one-token reply ends in its prefill step, so its session is never held.
+                # scheduling, a one-token reply ends in its prefill step, so that turn takes no new hold.
                 # Agent runs schedule asynchronously and don't hit it.
                 if self._offload_connector is not None:
                     self._cpu_sessions[session_id][1].update(request.block_hashes)
