@@ -33,8 +33,24 @@ class _InterGeneratorRouterActorEndpoints:
         super().__init__(config, generators=generators)
 
     @concurrent_endpoint
-    async def reserve(self, request_id: str, *, routing_session_id: str | None) -> Any:
-        return super().reserve(request_id, routing_session_id=routing_session_id)
+    async def hold_group(self, group_id: int) -> None:
+        super().hold_group(group_id)
+
+    @concurrent_endpoint
+    async def admit_group(self, group_id: int) -> None:
+        super().admit_group(group_id)
+
+    @concurrent_endpoint
+    async def drop_held_groups(self) -> None:
+        super().drop_held_groups()
+
+    @concurrent_endpoint
+    async def reserve(
+        self, request_id: str, *, group_id: int, routing_session_id: str | None
+    ) -> Any:
+        return await super().reserve(
+            request_id, group_id=group_id, routing_session_id=routing_session_id
+        )
 
     @concurrent_endpoint
     async def release_reservation(self, request_id: str) -> None:

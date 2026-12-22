@@ -68,23 +68,33 @@ def _router(actors, *, strategy=None, hot_swap=False) -> InterGeneratorRouter:
     )
 
 
+def _reserve(router, request_id: str, *, session_id: str | None = None) -> str:
+    """Reserve for a group that isn't held; return the generator's name."""
+    reserve = router.reserve(request_id, group_id=0, routing_session_id=session_id)
+    # Some callers run in an event loop and some don't. The coroutine never waits, so one
+    # `send` finishes it in both.
+    with pytest.raises(StopIteration) as finished:
+        reserve.send(None)
+    return finished.value.value.name
+
+
 def _route(router, *, session_id: str | None = None) -> str:
     """Route one generate call that finishes at once; return its generator's name."""
-    name = router.reserve("probe", routing_session_id=session_id).name
+    name = _reserve(router, "probe", session_id=session_id)
     router.release_reservation("probe")
     return name
 
 
 def test_least_loaded_routes_to_lowest_reserved_load():
     router = _router([_Actor("gen0"), _Actor("gen1")])
-    assert router.reserve("r0", routing_session_id=None).name == "gen0"
-    assert router.reserve("r1", routing_session_id=None).name == "gen1"
+    assert _reserve(router, "r0") == "gen0"
+    assert _reserve(router, "r1") == "gen1"
 
     # Releasing r1 frees gen1, the generator it reserved.
     router.release_reservation("r1")
     assert [h.reserved_load for h in router._generators] == [1, 0]
     # The tie-break alone would pick gen0 (least recently chosen); load picks idle gen1.
-    assert router.reserve("r2", routing_session_id=None).name == "gen1"
+    assert _reserve(router, "r2") == "gen1"
 
     router.release_reservation("r0")
     router.release_reservation("r2")
@@ -128,9 +138,9 @@ def test_sticky_session_reuses_generator_for_same_session():
         actors, strategy=StickySessionRoutingStrategy.Config(repin_load_ratio=None)
     )
 
-    assert router.reserve("r0", routing_session_id="s0").name == "gen0"
+    assert _reserve(router, "r0", session_id="s0") == "gen0"
     # gen0 is busier than idle gen1, yet s0's next call stays on gen0.
-    assert router.reserve("r1", routing_session_id="s0").name == "gen0"
+    assert _reserve(router, "r1", session_id="s0") == "gen0"
 
 
 def test_sticky_session_spreads_new_sessions_started_on_idle_generators():
@@ -173,9 +183,7 @@ def test_new_sessions_spread_over_generators_that_all_drain():
         h.draining = True
 
     # Every generator drains, so new sessions go to them anyway, spread by load.
-    chosen = [
-        router.reserve(f"r{i}", routing_session_id=f"s{i}").name for i in range(4)
-    ]
+    chosen = [_reserve(router, f"r{i}", session_id=f"s{i}") for i in range(4)]
     assert sorted(chosen) == ["gen0", "gen0", "gen1", "gen1"]
 
 
@@ -229,7 +237,7 @@ def test_sticky_session_respects_max_sessions():
         ),
     )
 
-    assert router.reserve("r0", routing_session_id="s0").name == "gen0"
+    assert _reserve(router, "r0", session_id="s0") == "gen0"
     # s0 is pinned to gen0 and still in flight, so the least-loaded fallback
     # assigns the new s1 session to gen1. Since max_sessions=1, s1 evicts s0.
     assert _route(router, session_id="s1") == "gen1"
@@ -243,7 +251,7 @@ def test_release_session_unpins_it_and_frees_its_kv_on_its_generator():
     router = _router(
         actors, strategy=StickySessionRoutingStrategy.Config(repin_load_ratio=None)
     )
-    assert router.reserve("r0", routing_session_id="s0").name == "gen0"
+    assert _reserve(router, "r0", session_id="s0") == "gen0"
 
     asyncio.run(router.release_session("s0"))
 
