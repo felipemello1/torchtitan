@@ -54,6 +54,21 @@ unchanged because replacing one with an async base class would discard its
 specialized forward behavior. With sequence parallelism disabled, constructing
 the async TP transform is an error before any conversion occurs.
 
+`ReplicateSharedExpertsTransform` removes the TP collectives of an MoE's shared
+experts. Every TP rank holds all of their weights and runs them on its own tokens:
+
+```text
+TP 2, 8 tokens     tokens per rank   hidden units per rank   TP collectives
+default            all 8             half                    gather input, reduce output
+with transform     its own 4         all                     none
+```
+
+FSDP sums the weight gradients over TP, as it does for norm weights. The cost is
+weight memory and FSDP traffic: each TP rank holds all of the shared-expert weights
+and their optimizer state instead of `1 / TP` of them. The transform needs sequence
+parallelism, so in RL apply it to the trainer only: the generator has no sequence
+parallelism.
+
 Transforms run on a model config that is already sharded for its parallelism
 (`build_model_config(..., parallelism=...)`). A transform that replaces a config
 keeps its `sharding_config`, or sets the sharding its replacement needs; it
@@ -68,6 +83,11 @@ same `apply_transforms` call. LoRA replaces each target projection config with
 an adapter and every other config with a frozen subclass. These transforms
 convert only stock projection configs and raise on a frozen one, so apply them
 in the same call as LoRA or in an earlier one.
+
+`ReplicateSharedExpertsTransform` runs before async tensor parallelism,
+quantization and LoRA in the same `apply_transforms` call. It raises on a
+projection that one of them already converted, so apply it in the same call or in
+an earlier one.
 
 Quantization and `LMHeadFP32OutputTransform` compose when they target different
 Linears, e.g. `MXFP8LinearTransform(fqns=["layers."])` leaves `lm_head` to the

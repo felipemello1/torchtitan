@@ -22,6 +22,7 @@ from .quantization import (
     QuantizationTransform,
 )
 from .relations import TransformRelations
+from .replicate_shared_experts import ReplicateSharedExpertsTransform
 from .token_dispatcher import TokenDispatcherTransform
 
 __all__ = [
@@ -41,5 +42,6 @@ __all__ = [
     "NVFP4GroupedLinearTransform",
     "NVFP4LinearTransform",
     "QuantizationTransform",
+    "ReplicateSharedExpertsTransform",
     "TransformRelations",
 ]
