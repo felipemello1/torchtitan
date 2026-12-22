@@ -7,6 +7,7 @@
 """CPU tests for training batch builder packing (fixed-bin LPT, FFD fallback) and image microbatches."""
 
 import dataclasses
+import itertools
 import math
 import random
 from pathlib import Path
@@ -16,6 +17,7 @@ import pytest
 import torch
 from PIL import Image
 from renderers import PlaceholderRange
+from torchtitan.components.data.balancing import document_attention_cost
 from torchtitan.components.data.multimodal.mrope import get_mrope_positions
 from torchtitan.components.data.multimodal.vision_processor import (
     PixelBudgetResize,
@@ -28,8 +30,12 @@ from torchtitan.models.common.attention.attention import (
 from torchtitan.models.qwen3_5 import QWEN3_5_VISION_PROCESSOR_KWARGS
 from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
 
+from torchtitan.rl.trainer import (
+    training_batch_builder as training_batch_builder_module,
+)
 from torchtitan.rl.trainer.training_batch_builder import (
     fill_bins,
+    swap_samples_between_bins,
     TrainingBatch,
     TrainingBatchBuilder,
 )
@@ -303,7 +309,7 @@ def test_fill_bins_places_every_sample_of_a_nearly_full_batch(large_capacity) ->
 def _trained_samples(batch: TrainingBatch) -> list[list[tuple[float, ...]]]:
     """Each packed sample's non-padding (input, label, logprob, advantage, is_loss) rows, sorted."""
     samples = []
-    for [row] in batch.microbatch_groups:
+    for row in itertools.chain.from_iterable(batch.microbatch_groups):
         for microbatch in row:
             fields = torch.stack(
                 [
@@ -466,6 +472,230 @@ def test_ranks_take_turns_at_the_heaviest_repacked_bin() -> None:
         for row in grid[:2]
     ]
     assert full_bin_workloads == [[178, 146], [130, 136]]
+
+
+def _swap_sample_lens(
+    bins: list[list[int]], *, capacity: int, dp_degree: int
+) -> list[list[int]]:
+    """`swap_samples_between_bins` on bins of sample lengths, longest first in each bin."""
+    sample_lens = [length for bin_ in bins for length in bin_]
+    indices = iter(range(len(sample_lens)))
+    new_bins = swap_samples_between_bins(
+        sample_lens,
+        [[next(indices) for _ in bin_] for bin_ in bins],
+        [capacity] * len(bins),
+        dp_degree=dp_degree,
+        num_pp_microbatches=1,
+        max_context_length=capacity,
+        can_move=[True] * len(sample_lens),
+    )
+    return [[sample_lens[index] for index in bin_] for bin_ in new_bins]
+
+
+@pytest.mark.parametrize(
+    ("bins", "dp_degree", "swapped_bins"),
+    [
+        pytest.param(
+            [[11, 5], [10, 6], [8, 4, 2], [9, 7]],
+            2,
+            [[11, 4], [10, 6], [9, 5, 2], [8, 7]],
+            id="docstring_example",
+        ),
+        pytest.param(
+            [[11, 5], [10, 6], [8, 5, 2], [9, 7]],
+            2,
+            [[11, 5], [10, 6], [9, 5, 2], [8, 7]],
+            id="only_the_second_microbatch_can_improve",
+        ),
+        pytest.param(
+            [[8, 8], [8, 8], [], []], 4, [[8], [8], [8], [8]], id="two_empty_ranks"
+        ),
+        pytest.param([[4, 4, 4, 4], []], 2, [[4, 4], [4, 4]], id="two_moves_to_a_bin"),
+        pytest.param([[16], [16], [16], []], 2, [[16], [16], [16], []], id="no_swap"),
+    ],
+)
+def test_swap_samples_between_bins(bins, dp_degree, swapped_bins) -> None:
+    assert _swap_sample_lens(bins, capacity=16, dp_degree=dp_degree) == swapped_bins
+
+
+def test_swap_limit_stops_after_the_best_first_swap(monkeypatch) -> None:
+    monkeypatch.setattr(training_batch_builder_module, "_MAX_SWAPS_TRIED", 1)
+
+    # The docstring's example, without its second swap.
+    assert _swap_sample_lens(
+        [[11, 5], [10, 6], [8, 4, 2], [9, 7]], capacity=16, dp_degree=2
+    ) == [[11, 4], [10, 6], [8, 5, 2], [9, 7]]
+    # Costs 74, 72 and 86, padding included. Swapping 7 and 2 also lowers the first rank: 54, 72, 66.
+    assert _swap_sample_lens([[7, 5], [6], [2, 1]], capacity=12, dp_degree=3) == [
+        [5, 2],
+        [6],
+        [7, 1],
+    ]
+
+
+def _pack_with_and_without_balancing(
+    samples: list[TrainingSample],
+    *,
+    num_tokens: int,
+    max_context_length: int,
+    dp_degree: int,
+    num_pp_microbatches: int = 1,
+    **config,
+) -> tuple[TrainingBatch, TrainingBatch]:
+    """The samples' TrainingBatch by default, then with balance_attention_across_dp_ranks."""
+    batches = []
+    for balancing_config in ({}, {"balance_attention_across_dp_ranks": True}):
+        training_batch_builder = TrainingBatchBuilder.Config(
+            rdma_min_tensor_bytes=None,
+            **balancing_config,
+            **config,
+        ).build(
+            num_tokens_per_microbatch_per_dp_rank=num_tokens,
+            max_context_length=max_context_length,
+            num_prompts_per_train_step=1,
+            dp_degree=dp_degree,
+            num_pp_microbatches=num_pp_microbatches,
+            pad_id=0,
+            temperature=1.0,
+            num_topk_logprobs=0,
+            replays_kept_sets=False,
+        )
+        batch, _ = training_batch_builder.add_training_samples(
+            training_sample_group=TrainingSampleGroup(
+                group_id=0, training_samples=samples, metrics=[]
+            )
+        )
+        batches.append(batch)
+    return batches[0], batches[1]
+
+
+def _slowest_rank_costs(batch: TrainingBatch) -> list[int]:
+    """Each microbatch group's highest attention cost of a DP rank, padding included."""
+    return [
+        max(
+            sum(int(document_attention_cost(microbatch)) for microbatch in rank)
+            for rank in zip(*group, strict=True)
+        )
+        for group in batch.microbatch_groups
+    ]
+
+
+def test_balancing_attention_compares_ranks_over_a_pipeline_group() -> None:
+    batches = _pack_with_and_without_balancing(
+        _make_samples([13, 12, 10, 8, 6, 5]),
+        num_tokens=16,
+        max_context_length=16,
+        dp_degree=2,
+        num_pp_microbatches=2,
+    )
+
+    # [13] [8, 5] | [12] [10, 6] costs 276 | 296. Swapping 6 and 5 leaves 282 | 286. Balancing each
+    # microbatch alone would give 304 | 264.
+    assert [_slowest_rank_costs(batch) for batch in batches] == [[296], [286]]
+
+
+def test_balancing_attention_keeps_every_token_and_never_raises_the_cost() -> None:
+    rng = random.Random(0)
+    num_lowered = 0
+    for _ in range(150):
+        pad_multiple = rng.choice([1, 2, 4])
+        max_context_length = rng.randint(2, 40) * pad_multiple
+        num_tokens = max_context_length + rng.randint(0, 80) * pad_multiple
+        num_pp_microbatches = rng.choice([1, 1, 3])
+        max_num_documents = rng.choice([None, None, None, 1, 4])
+        # Any lengths, only short samples, or only samples without room for padding.
+        min_len, max_len = rng.choice(
+            [(1, max_context_length)] * 2
+            + [(1, max(1, max_context_length // 4))]
+            + [(max_context_length, max_context_length)]
+        )
+        # One sample leaves the other ranks with only padding.
+        samples = _make_samples(
+            [rng.randint(min_len, max_len) for _ in range(rng.choice([1, 20, 60]))]
+        )
+        for index, sample in enumerate(samples):
+            # Distinct values, so that a token that swaps a field with another one is caught.
+            values = 100 * index + np.arange(len(sample.token_ids))
+            sample.token_ids = values
+            sample.logprobs = -values.astype(np.float32)
+            sample.advantage = values.astype(np.float32) / 2
+
+        off, on = _pack_with_and_without_balancing(
+            samples,
+            num_tokens=num_tokens,
+            max_context_length=max_context_length,
+            dp_degree=rng.randint(1, 5),
+            num_pp_microbatches=num_pp_microbatches,
+            per_sample_pad_multiple=rng.choice([1, pad_multiple]),
+            max_num_documents=max_num_documents,
+            microbatch_pad_multiple=(
+                rng.choice([None, pad_multiple]) if num_pp_microbatches == 1 else None
+            ),
+        )
+
+        assert _trained_samples(on) == _trained_samples(off)
+        assert torch.equal(on.global_loss_token_counts, off.global_loss_token_counts)
+        for group_on, group_off in zip(
+            on.microbatch_groups, off.microbatch_groups, strict=True
+        ):
+            for row_on, row_off in zip(group_on, group_off, strict=True):
+                assert len({len(microbatch.input) for microbatch in row_on}) == 1
+                assert len(row_on[0].input) <= len(row_off[0].input)
+                for microbatch in row_on:
+                    is_start = (microbatch.positions == 0) & ~microbatch.padding_mask
+                    assert max_num_documents is None or (
+                        int(is_start.sum()) <= max_num_documents
+                    )
+        cost_on, cost_off = (sum(_slowest_rank_costs(batch)) for batch in (on, off))
+        assert cost_on <= cost_off
+        num_lowered += cost_on < cost_off
+    # The other batches leave nothing to swap, for example a single sample.
+    assert num_lowered > 20
+
+
+def _skewed_samples(num_samples: int, sigma: float) -> list[TrainingSample]:
+    lens = np.random.default_rng(3).lognormal(np.log(160), sigma, num_samples)
+    return _make_samples(np.clip(lens, 10, 768).astype(int).tolist())
+
+
+@pytest.mark.parametrize(
+    ("num_samples", "sigma", "num_tokens", "dp_degree"),
+    [
+        pytest.param(64, 1.0, 2048, 8, id="few_samples"),
+        pytest.param(512, 0.3, 768, 16, id="many_ranks"),
+        pytest.param(1024, 0.8, 8192, 4, id="long_microbatches"),
+    ],
+)
+def test_balancing_attention_of_skewed_batches_lowers_the_cost(
+    num_samples, sigma, num_tokens, dp_degree
+) -> None:
+    off, on = _pack_with_and_without_balancing(
+        _skewed_samples(num_samples, sigma),
+        num_tokens=num_tokens,
+        max_context_length=768,
+        dp_degree=dp_degree,
+    )
+
+    assert sum(_slowest_rank_costs(on)) < sum(_slowest_rank_costs(off))
+
+
+def test_repacking_does_not_leave_a_rank_with_only_padding() -> None:
+    batches = [
+        _pack_with_and_without_balancing(
+            _skewed_samples(512, 0.3),
+            num_tokens=768,
+            max_context_length=768,
+            dp_degree=16,
+            microbatch_pad_multiple=microbatch_pad_multiple,
+        )[0]
+        for microbatch_pad_multiple in (None, 96)
+    ]
+
+    # `fill_bins` alone leaves one of the 16 ranks without samples here.
+    for [row] in batches[1].microbatch_groups:
+        assert not any(microbatch.padding_mask.all() for microbatch in row)
+    full_cost, repacked_cost = (sum(_slowest_rank_costs(batch)) for batch in batches)
+    assert repacked_cost < full_cost
 
 
 @pytest.mark.parametrize("pad_multiple", [1, 4, 8])
@@ -791,6 +1021,33 @@ def test_packing_keeps_samples_of_an_image_together(
         for bin_ in row
     )
     assert hashes_per_microbatch == sorted([[image.hash_value] for image, _ in images])
+
+
+def test_balancing_attention_does_not_move_samples_with_images(image_paths) -> None:
+    training_batch_builder = TrainingBatchBuilder.Config(
+        balance_attention_across_dp_ranks=True, rdma_min_tensor_bytes=None
+    ).build(
+        num_tokens_per_microbatch_per_dp_rank=16,
+        max_context_length=16,
+        num_prompts_per_train_step=1,
+        dp_degree=2,
+        pad_id=0,
+        temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
+        vision_processor=_VISION_PROCESSOR,
+    )
+    samples = _make_samples([11, 10, 9, 8, 7, 6, 5, 4, 2])
+    samples[2] = _image_sample(2, [_prompt_image(image_paths[0], offset=1)], 9)
+    samples[3] = _image_sample(3, [_prompt_image(image_paths[1], offset=1)], 8)
+
+    grid = training_batch_builder._assign_training_samples_to_microbatches(samples)
+
+    # The text samples 5 and 4 swap. Without images, 9 and 8 would swap too.
+    assert [
+        [sorted(len(sample.token_ids) - 1 for sample in bin_) for bin_ in row]
+        for row in grid
+    ] == [[[4, 11], [6, 10]], [[2, 5, 8], [7, 9]]]
 
 
 def test_token_budget_need_not_be_a_multiple_of_the_context() -> None:

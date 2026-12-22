@@ -208,6 +208,9 @@ class TrainingBatch:
 
 _MAX_CONSECUTIVE_UNTRAINABLE_BATCHES = 10
 
+# Limits `swap_samples_between_bins` to about 0.3 s. Most steps have no useful swap left before.
+_MAX_SWAPS_TRIED = 10_000_000
+
 # Per-field pad values + dtypes for a packed row.
 _PAD_VALUES: dict[str, int | float | bool] = {
     "input_ids": 0,  # overwritten with pad_id in __init__-bound builds
@@ -303,6 +306,200 @@ def fill_bins(
     return None if remaining else bins
 
 
+def swap_samples_between_bins(
+    sample_lens: list[int],
+    bins: list[list[int]],
+    bin_capacities: list[int],
+    *,
+    dp_degree: int,
+    num_pp_microbatches: int,
+    max_context_length: int,
+    can_move: list[bool],
+    max_samples_per_bin: int | None = None,
+) -> list[list[int]]:
+    """Swap samples between bins while that lowers the attention cost of the slowest DP ranks.
+
+    DP ranks wait for each other after every group of M microbatches (M = 1 without pipeline
+    parallelism), so a group takes as long as the rank with the highest cost over its M bins. The
+    sum of these highest costs never rises.
+
+    Args:
+        sample_lens: Tokens of each sample.
+        bins: Each bin's indices into ``sample_lens``, for a flattened ``[G][M][D]`` grid of bins.
+        bin_capacities: Tokens each bin is padded to.
+        dp_degree: D, at least 2.
+        num_pp_microbatches: M.
+        max_context_length: The longest attention segment of padding.
+        can_move: False for each sample that must stay in its bin.
+        max_samples_per_bin: None for no limit.
+
+    Returns:
+        Each bin's new indices into ``sample_lens``.
+
+    Example:
+        # 2 DP ranks, 2 microbatches of 16 tokens. Rank costs: 146 and 136, then 88 and 130.
+        swap_samples_between_bins(
+            [11, 10, 9, 8, 7, 6, 5, 4, 2],
+            [[0, 6], [1, 5], [3, 7, 8], [2, 4]],
+            [16] * 4,
+            dp_degree=2,
+            num_pp_microbatches=1,
+            max_context_length=16,
+            can_move=[True] * 9,
+        )
+        # Microbatch 0, slowest rank [11, 5]: swap 5 with the 4 of microbatch 1.    146 -> 138
+        # Microbatch 1, slowest rank [9, 7]:  swap 9 with the 8 of the other rank.  130 -> 114
+        # -> [[0, 7], [1, 5], [2, 6, 8], [3, 4]]
+    """
+
+    # The padding's part of `packed_attention_cost`, for many swaps at once.
+    def padding_cost(num_tokens: np.ndarray) -> np.ndarray:
+        num_full, rest = np.divmod(num_tokens, max_context_length)
+        return num_full * max_context_length**2 + rest**2
+
+    # For each cost, the highest of the others in its row: [5, 9, 7] -> [9, 7, 9].
+    def highest_of_others(costs: np.ndarray) -> np.ndarray:
+        ordered = np.sort(costs, axis=-1)
+        second_highest, highest = ordered[..., -2:-1], ordered[..., -1:]
+        return np.where(costs == highest, second_highest, highest)
+
+    # Step 1: each bin's free tokens and samples, and each rank's cost in each group, [G, D].
+    bin_indices = np.arange(len(bins))
+    num_groups = len(bins) // (num_pp_microbatches * dp_degree)
+    grid_shape = (num_groups, num_pp_microbatches, dp_degree)
+    bin_groups, _, bin_ranks = np.unravel_index(bin_indices, grid_shape)
+    bin_lens = [[sample_lens[index] for index in bin_] for bin_ in bins]
+    free_tokens = np.array(bin_capacities) - [sum(lens) for lens in bin_lens]
+    num_samples = np.array([len(bin_) for bin_ in bins])
+    max_num_samples = math.inf if max_samples_per_bin is None else max_samples_per_bin
+    bin_costs = [
+        packed_attention_cost(
+            lens, num_tokens=capacity, max_context_length=max_context_length
+        )
+        for lens, capacity in zip(bin_lens, bin_capacities, strict=True)
+    ]
+    rank_costs = np.array(bin_costs).reshape(grid_shape).sum(axis=1)
+
+    # Step 2: list the entries that can swap: an empty one per bin, then the samples, longest first.
+    # Swapping a sample with an empty entry moves it.
+    movable_samples = sorted(
+        (
+            (index, bin_index)
+            for bin_index, bin_ in enumerate(bins)
+            for index in bin_
+            if can_move[index]
+        ),
+        key=lambda sample_and_bin: sample_lens[sample_and_bin[0]],
+        reverse=True,
+    )
+    entry_lens = np.array(
+        [0] * len(bins) + [sample_lens[index] for index, _ in movable_samples]
+    )
+    entry_is_sample = (np.arange(len(entry_lens)) >= len(bins)).astype(int)
+    entry_bins = np.array(
+        [*bin_indices, *(bin_index for _, bin_index in movable_samples)]
+    )
+
+    # Step 3: go around the groups and make the best swap for each one's slowest rank, until no
+    # group has one left or `_MAX_SWAPS_TRIED` is reached.
+    num_swaps_tried = 0
+    num_groups_without_swap = 0
+    for group in itertools.cycle(range(num_groups)):
+        if num_groups_without_swap == num_groups or num_swaps_tried >= _MAX_SWAPS_TRIED:
+            break
+
+        # Entries of the slowest rank, [leaving, 1], against all entries, [entries]. Of its samples,
+        # only the 4 longest: trying more takes longer and saves about the same.
+        slowest_rank = rank_costs[group].argmax()
+        entry_groups, entry_ranks = bin_groups[entry_bins], bin_ranks[entry_bins]
+        is_on_slowest = (entry_groups == group) & (entry_ranks == slowest_rank)
+        leaving = np.flatnonzero(is_on_slowest)[: num_pp_microbatches + 4, None]
+        leaving_bins = entry_bins[leaving]
+        num_swaps_tried += leaving.size * entry_lens.size
+
+        # Each swap, [leaving, entries]: what the slowest rank's bin gains and the other bin loses.
+        added_tokens = entry_lens - entry_lens[leaving]
+        added_squares = entry_lens**2 - entry_lens[leaving] ** 2
+        added_samples = entry_is_sample - entry_is_sample[leaving]
+        free_after = free_tokens[leaving_bins] - added_tokens
+        other_free_after = free_tokens[entry_bins] + added_tokens
+        fits = (
+            ~is_on_slowest
+            & (free_after >= 0)
+            & (other_free_after >= 0)
+            & (num_samples[leaving_bins] + added_samples <= max_num_samples)
+            & (num_samples[entry_bins] - added_samples <= max_num_samples)
+        )
+
+        # Both ranks' costs after the swap.
+        cost = (
+            rank_costs[group, slowest_rank]
+            + added_squares
+            + padding_cost(free_after)
+            - padding_cost(free_tokens[leaving_bins])
+        )
+        other_cost = (
+            rank_costs[entry_groups, entry_ranks]
+            - added_squares
+            + padding_cost(other_free_after)
+            - padding_cost(free_tokens[entry_bins])
+        )
+
+        # What the swap saves: the highest costs of both groups before, minus after. Inside one
+        # group, `untouched` is the highest cost of the ranks other than the two that swap.
+        highest = rank_costs.max(axis=1)
+        highest_without_rank = highest_of_others(rank_costs)
+        costs_without_slowest = rank_costs[group].copy()
+        costs_without_slowest[slowest_rank] = 0
+        untouched = highest_of_others(costs_without_slowest)[entry_ranks]
+        saved_inside_group = highest[group] - np.maximum(
+            np.maximum(cost, other_cost), untouched
+        )
+        saved_between_groups = (
+            highest[group]
+            - np.maximum(cost, highest_without_rank[group, slowest_rank])
+            + highest[entry_groups]
+            - np.maximum(other_cost, highest_without_rank[entry_groups, entry_ranks])
+        )
+        saved = np.where(
+            entry_groups == group, saved_inside_group, saved_between_groups
+        )
+        saved = np.where(fits, saved, 0)
+
+        # Ranks tied for slowest: no single swap saves anything. Lower this rank's cost, with the
+        # other one kept below its group's highest, so that one rank fewer has the highest cost.
+        if saved.max() == 0:
+            leaves_tie = fits & (other_cost < highest[entry_groups])
+            saved = np.where(leaves_tie, highest[group] - cost, 0)
+
+        best = np.unravel_index(saved.argmax(), saved.shape)
+        if saved[best] <= 0:
+            num_groups_without_swap += 1
+            continue
+
+        num_groups_without_swap = 0
+        entry, other_entry = leaving[best[0], 0], best[1]
+        bin_index, other_bin_index = entry_bins[entry], entry_bins[other_entry]
+        other_group, other_rank = entry_groups[other_entry], entry_ranks[other_entry]
+        rank_costs[group, slowest_rank] = cost[best]
+        rank_costs[other_group, other_rank] = other_cost[best]
+        free_tokens[bin_index] = free_after[best]
+        free_tokens[other_bin_index] = other_free_after[best]
+        num_samples[bin_index] += added_samples[best]
+        num_samples[other_bin_index] -= added_samples[best]
+        entry_bins[entry], entry_bins[other_entry] = other_bin_index, bin_index
+        # Each bin keeps its empty entry, so that samples can still move there.
+        entry_bins[: len(bins)] = bin_indices
+
+    # Step 4: rebuild the bins, starting from the samples that had to stay.
+    new_bins = [[index for index in bin_ if not can_move[index]] for bin_ in bins]
+    for (index, _), bin_index in zip(
+        movable_samples, entry_bins[len(bins) :], strict=True
+    ):
+        new_bins[bin_index].append(index)
+    return new_bins
+
+
 def assign_sorted_bins_to_dp_ranks(
     workloads: list[int], *, dp_degree: int, num_pp_microbatches: int
 ) -> list[list[int]]:
@@ -394,7 +591,8 @@ class TrainingBatchBuilder(Configurable):
         """Pad each microbatch to the smallest multiple of this many tokens that holds its samples on
         every DP rank. None pads every microbatch to ``num_tokens_per_microbatch_per_dp_rank`` (T).
         When set, samples without images are packed into full microbatches and one smaller one if
-        that pads less.
+        that pads less, and then balanced across DP ranks: this packing can leave a rank with only
+        padding, which has the highest attention cost.
 
             T = 8192, a step with 20,000 tokens per DP rank
             None   8192 + 8192 + 8192    24,576 tokens, 19% padding
@@ -403,6 +601,22 @@ class TrainingBatchBuilder(Configurable):
         Must divide T. Consider T / 8: smaller multiples pad little less and give the trainer more
         microbatch lengths. Compiled regions compile again at the second length and mostly reuse
         that graph for later ones."""
+        balance_attention_across_dp_ranks: bool = False
+        """Swap samples between DP ranks and microbatches to lower the attention cost of the slowest
+        DP ranks. A cost is the sum of squared sample lengths, padding included.
+
+            2 DP ranks, microbatches of 16 tokens, samples of 11 10 9 8 7 6 5 4 2 tokens
+                     microbatch 0           microbatch 1           highest costs
+            False    11 5 | 10 6            8 4 2 | 9 7
+                      146 | 136                88 | 130            146 + 130 = 276
+            True     11 4 | 10 6            9 5 2 | 8 7
+                      138 | 136               110 | 114            138 + 114 = 252
+
+        The number of microbatches stays the same, and none gets longer. It helps when DP ranks wait
+        for each other in every microbatch and attention is a large part of the trainer's step. With
+        ``storage_sharding.defer_gradient_reduction`` they wait once per step: leave it off, since a
+        rank's total over the step can rise. It does nothing with one DP rank, and does not move
+        samples with images. Samples that ``microbatch_pad_multiple`` repacks are always balanced."""
         max_num_documents: int | None = None
         """Maximum non-padding document segments per local trainer microbatch.
 
@@ -490,6 +704,9 @@ class TrainingBatchBuilder(Configurable):
         self._replays_kept_sets = replays_kept_sets
         self._per_sample_pad_multiple = config.per_sample_pad_multiple
         self._microbatch_pad_multiple = config.microbatch_pad_multiple
+        self._balance_attention_across_dp_ranks = (
+            config.balance_attention_across_dp_ranks
+        )
         self._max_num_documents = config.max_num_documents
         self._num_mtp_layers = config.num_mtp_layers
         self._build_mrope_positions = build_mrope_positions
@@ -817,6 +1034,10 @@ class TrainingBatchBuilder(Configurable):
         optimal or zig-zag-dominating maximum rank cost. With M=1 it preserves
         the original alternating rank order between G steps.
 
+        With ``balance_attention_across_dp_ranks``, or after repacking for
+        ``microbatch_pad_multiple``, bins then swap samples to give the DP ranks
+        closer costs (``swap_samples_between_bins``).
+
         This method returns the first two grid axes flattened as
         ``[G * M][D]``; the trainer runs each M consecutive microbatches as
         one pipeline step.
@@ -883,27 +1104,36 @@ class TrainingBatchBuilder(Configurable):
             [bins[sorted_bin_indices[index]] for index in rank_indices]
             for rank_indices in bin_indices_by_rank
         ]
-        # TODO: repack samples with images too, once `fill_bins` keeps those of one image together.
-        # Today it would spread them, and the trainer encodes an image once per microbatch showing it.
-        if self._microbatch_pad_multiple is None or any(
-            sample.images for sample in training_samples
-        ):
-            return grid
+        should_balance = self._balance_attention_across_dp_ranks
 
-        # Step 7: try full microbatches and one smaller one. Keep the grid with fewer tokens, padding
-        # included, then with fewer microbatches.
         def grid_cost(grid: list[list[list[TrainingSample]]]) -> tuple[int, int]:
             return sum(self._padded_num_tokens(row) for row in grid), len(grid)
 
-        max_num_step_tokens, _ = grid_cost(grid)
-        repacked_grid = self._pack_with_one_smaller_microbatch(
-            ordered_samples,
-            pad_multiple=self._microbatch_pad_multiple,
-            max_num_step_tokens=max_num_step_tokens,
-        )
-        return (
-            grid if repacked_grid is None else min(grid, repacked_grid, key=grid_cost)
-        )
+        # Step 7: try full microbatches and one smaller one. Keep the grid with fewer tokens, padding
+        # included, then with fewer microbatches.
+        # TODO: repack samples with images too, once `fill_bins` keeps those of one image together.
+        # Today it would spread them, and the trainer encodes an image once per microbatch showing it.
+        if self._microbatch_pad_multiple is not None and not any(
+            sample.images for sample in training_samples
+        ):
+            max_num_step_tokens, _ = grid_cost(grid)
+            repacked_grid = self._pack_with_one_smaller_microbatch(
+                ordered_samples,
+                pad_multiple=self._microbatch_pad_multiple,
+                max_num_step_tokens=max_num_step_tokens,
+            )
+            if repacked_grid is not None and grid_cost(repacked_grid) < grid_cost(grid):
+                grid = repacked_grid
+                # `fill_bins` leaves its spare tokens in the last bins it fills, so a rank can get
+                # only padding: the highest cost a bin can have.
+                should_balance = True
+
+        # Step 8: swap samples between bins, so that DP ranks have closer attention costs.
+        if should_balance and self._dp_degree > 1:
+            grid = self._swap_samples_between_dp_ranks(
+                grid, num_pp_microbatches=num_pp_microbatches
+            )
+        return grid
 
     def _pack_with_one_smaller_microbatch(
         self,
@@ -966,6 +1196,29 @@ class TrainingBatchBuilder(Configurable):
             ]
         return None
 
+    def _swap_samples_between_dp_ranks(
+        self, grid: list[list[list[TrainingSample]]], *, num_pp_microbatches: int
+    ) -> list[list[list[TrainingSample]]]:
+        """Return ``[G * M][D]`` bins with closer attention costs (``swap_samples_between_bins``)."""
+        samples = [sample for row in grid for bin_ in row for sample in bin_]
+        sample_indices = iter(range(len(samples)))
+        new_bins = swap_samples_between_bins(
+            [self.num_tokens_to_pack(sample) for sample in samples],
+            [[next(sample_indices) for _ in bin_] for row in grid for bin_ in row],
+            [self._padded_num_tokens(row) for row in grid for _ in row],
+            dp_degree=self._dp_degree,
+            num_pp_microbatches=num_pp_microbatches,
+            max_context_length=self.seq_len,
+            # The trainer encodes an image once in every microbatch that shows it.
+            can_move=[not sample.images for sample in samples],
+            max_samples_per_bin=self._max_num_documents,
+        )
+        sample_bins = [[samples[index] for index in bin_] for bin_ in new_bins]
+        return [
+            sample_bins[start : start + self._dp_degree]
+            for start in range(0, len(sample_bins), self._dp_degree)
+        ]
+
     def _padded_num_tokens(self, rank_assignments: list[list[TrainingSample]]) -> int:
         """Tokens each DP rank's microbatch is padded to; all ranks get the same."""
         if self._microbatch_pad_multiple is None:
@@ -986,6 +1239,7 @@ class TrainingBatchBuilder(Configurable):
         """
         # TODO(rl): Account for hybrid sliding-window or linear-attention layers, and for
         #   vision encoder work (distinct images per bin), which image affinity concentrates.
+        #   Change `swap_samples_between_bins` too: it repeats this cost for many swaps at once.
         return packed_attention_cost(
             [self.num_tokens_to_pack(sample) for sample in training_samples],
             num_tokens=self._num_tokens_per_microbatch,
