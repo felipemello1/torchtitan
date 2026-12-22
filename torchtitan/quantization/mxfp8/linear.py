@@ -4,7 +4,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""MXFP8 linear training with FSDP-managed 32x32 weight caches.
+"""MXFP8 linear training with 32x32 weight tiles.
+
+``MXFP8Linear`` runs every GEMM in MXFP8, on weight operands that FSDP caches.
+``MXFP8BackwardLinear`` runs only the two backward GEMMs in MXFP8.
 
 Tensor shape suffixes:
     M: flattened token rows
@@ -44,6 +47,7 @@ from .tensor import (
 
 __all__ = [
     "InputActivationFormatForBackward",
+    "MXFP8BackwardLinear",
     "MXFP8Linear",
 ]
 
@@ -65,6 +69,16 @@ def _pad_rows(x_MK: torch.Tensor) -> tuple[torch.Tensor, int]:
     if num_padded_rows == num_rows:
         return x_MK, num_rows
     return F.pad(x_MK, (0, 0, 0, num_padded_rows - num_rows)), num_rows
+
+
+def _validate_block_size(config: Linear.Config) -> None:
+    for name in ("in_features", "out_features"):
+        value = getattr(config, name)
+        if value % _MXFP8_BLOCK_SIZE:
+            raise ValueError(
+                f"MXFP8 requires {name} divisible by {_MXFP8_BLOCK_SIZE}; "
+                f"got {name}={value}."
+            )
 
 
 # Adapted from torchao.prototype.moe_training.mxfp8_linear.mx_mm. This variant
@@ -254,12 +268,53 @@ class _MXFP8LinearFunction(torch.autograd.Function):
         else:
             weight_qdata_dgrad_NK, weight_scale_dgrad_swizzled = saved_weight_tensors
 
+        grad_input, grad_weight, grad_bias_N = _MXFP8LinearFunction._compute_grads(
+            ctx,
+            grad_output,
+            weight_dgrad_operands=(
+                (weight_qdata_dgrad_NK, weight_scale_dgrad_swizzled)
+                if ctx.requires_dgrad
+                else None
+            ),
+            x_hp=x_hp,
+            x_qdata_col_MK=x_qdata_col_MK,
+            x_scale_col=x_scale_col,
+        )
+        return (
+            grad_input,
+            grad_weight,
+            None,
+            None,
+            None,
+            None,
+            grad_bias_N,
+            None,
+            None,
+        )
+
+    @staticmethod
+    def _compute_grads(
+        ctx,
+        grad_output: torch.Tensor,
+        *,
+        weight_dgrad_operands: tuple[torch.Tensor, torch.Tensor] | None,
+        x_hp: torch.Tensor | None,
+        x_qdata_col_MK: torch.Tensor | None = None,
+        x_scale_col: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Return ``(grad_input, grad_weight, grad_bias)``, with both GEMMs in MXFP8.
+
+        Each GEMM multiplies ``grad_output``, quantized here, by one more operand:
+
+            DGRAD: weight_dgrad_operands = (qdata, swizzled scales), or None to skip it
+            WGRAD: x_hp, a BF16 input quantized here, or x_qdata_col_MK and x_scale_col
+        """
         grad_output_MN = grad_output.contiguous().reshape(-1, grad_output.shape[-1])
         grad_bias_N = grad_output_MN.sum(dim=0) if ctx.has_bias else None
 
         grad_input = None
         grad_weight = None
-        if ctx.requires_dgrad or ctx.requires_wgrad:
+        if weight_dgrad_operands is not None or ctx.requires_wgrad:
             padded_grad_output_MN, _ = _pad_rows(grad_output_MN)
             (
                 grad_output_row_MN,
@@ -268,12 +323,16 @@ class _MXFP8LinearFunction(torch.autograd.Function):
                 grad_output_col_scales,
             ) = mxfp8_quantize_cuda(
                 padded_grad_output_MN,
-                rowwise=ctx.requires_dgrad,
+                rowwise=weight_dgrad_operands is not None,
                 colwise=ctx.requires_wgrad,
                 scaling_mode=_MXFP8_SCALING_MODE,
             )
 
-            if ctx.requires_dgrad:
+            if weight_dgrad_operands is not None:
+                (
+                    weight_qdata_dgrad_NK,
+                    weight_scale_dgrad_swizzled,
+                ) = weight_dgrad_operands
                 grad_output_row_scales = triton_mx_block_rearrange(
                     grad_output_row_scales
                 )
@@ -291,8 +350,7 @@ class _MXFP8LinearFunction(torch.autograd.Function):
                 grad_input = grad_input_MK[: ctx.num_rows].reshape(ctx.input_shape)
 
             if ctx.requires_wgrad:
-                if ctx.input_activation_format_for_backward == "bf16":
-                    assert x_hp is not None
+                if x_hp is not None:
                     x_MK, _ = _pad_rows(
                         x_hp.reshape(-1, ctx.input_shape[-1]).contiguous()
                     )
@@ -348,25 +406,87 @@ class _MXFP8LinearFunction(torch.autograd.Function):
                     weight_param.grad = None
                     grad_weight = grad
 
-        return (
-            grad_input,
-            grad_weight,
-            None,
-            None,
-            None,
-            None,
-            grad_bias_N,
-            None,
-            None,
+        return grad_input, grad_weight, grad_bias_N
+
+
+@torch._dynamo.allow_in_graph
+class _MXFP8BackwardFunction(torch.autograd.Function):
+    """``F.linear`` in BF16 whose DGRAD and WGRAD run in MXFP8."""
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias_N: torch.Tensor | None,
+        inplace_wgrad_accum: bool,
+    ) -> torch.Tensor:
+        if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+            raise ValueError(
+                "MXFP8BackwardLinear requires BF16 activations and weights; "
+                f"got activation dtype {x.dtype} and weight dtype {weight.dtype}."
+            )
+        for name, size in (
+            ("in_features", weight.shape[-1]),
+            ("out_features", weight.shape[-2]),
+        ):
+            if size % _MXFP8_BLOCK_SIZE:
+                raise ValueError(
+                    f"MXFP8BackwardLinear requires local {name} divisible by "
+                    f"{_MXFP8_BLOCK_SIZE}; got {size}. Adjust {name} or the TP "
+                    "degree."
+                )
+
+        ctx.requires_dgrad, ctx.requires_wgrad = ctx.needs_input_grad[:2]
+        # Save only what backward reads, so a frozen weight does not keep x alive.
+        ctx.save_for_backward(
+            x if ctx.requires_wgrad else None,
+            weight if ctx.requires_dgrad else None,
         )
+        ctx.input_shape = x.shape
+        # math.prod keeps a traced row count symbolic. torch.Size.numel() makes it a
+        # constant, so torch.compile would build one graph per count.
+        ctx.num_rows = math.prod(x.shape[:-1])
+        ctx.has_bias = bias_N is not None
+        # _MXFP8LinearFunction.forward explains these three.
+        ctx.weight_shape = weight.shape
+        ctx.wgrad_dtype = weight.grad_dtype or weight.dtype
+        ctx.weight_param = weight if inplace_wgrad_accum else None
+        return F.linear(x, weight.flatten(0, -2), bias_N)
+
+    @staticmethod
+    @once_differentiable
+    # pyrefly: ignore [bad-override]
+    def backward(ctx, grad_output: torch.Tensor):
+        x, weight = ctx.saved_tensors
+        weight_dgrad_operands = None
+        if weight is not None:
+            # TODO: quantize once per optimizer step, keyed on the weight's version
+            # counter. Every microbatch repeats this on an unchanged weight. FSDP
+            # would have to free the cached operands when it reshards.
+            operands = _quantize_mxfp8_weight(weight.flatten(0, -2))
+            weight_dgrad_operands = (
+                operands.weight_qdata_dgrad_NK,
+                operands.weight_scale_dgrad_swizzled,
+            )
+
+        grad_input, grad_weight, grad_bias_N = _MXFP8LinearFunction._compute_grads(
+            ctx,
+            grad_output,
+            weight_dgrad_operands=weight_dgrad_operands,
+            x_hp=x,
+        )
+        return grad_input, grad_weight, grad_bias_N, None
 
 
-# Marks the function local-only so SPMD type checking can propagate through
-# an autograd function it cannot see into.
+# Marks the functions local-only so SPMD type checking can propagate through
+# autograd functions it cannot see into.
 # TODO(anijain2305, pianpwk): drop this once register_local_autograd_function
 # is removed tree-wide. nvfp4 and qwen3_5's gdn still rely on the same
 # registration, so it has to go everywhere at once.
 spmd.register_local_autograd_function(_MXFP8LinearFunction)
+spmd.register_local_autograd_function(_MXFP8BackwardFunction)
 
 
 class MXFP8Linear(Linear):
@@ -396,13 +516,7 @@ class MXFP8Linear(Linear):
                     f"{_INPUT_ACTIVATION_FORMATS_FOR_BACKWARD}; got "
                     f"{self.input_activation_format_for_backward!r}."
                 )
-            for name in ("in_features", "out_features"):
-                value = getattr(self, name)
-                if value % _MXFP8_BLOCK_SIZE:
-                    raise ValueError(
-                        f"MXFP8 requires {name} divisible by {_MXFP8_BLOCK_SIZE}; "
-                        f"got {name}={value}."
-                    )
+            _validate_block_size(self)
 
     def __init__(self, config: Config):
         super().__init__(config)
@@ -498,3 +612,37 @@ class MXFP8Linear(Linear):
             uses_inplace_wgrad_accum(self.inplace_wgrad_accum, physical_weight, self),
         )
         return output
+
+
+class MXFP8BackwardLinear(Linear):
+    """``Linear`` with MXFP8 gradients and a forward bitwise equal to ``Linear``'s.
+
+    The weight stays a plain BF16 parameter, which FSDP all-gathers as it does
+    for ``Linear``.
+
+                          MXFP8Linear               MXFP8BackwardLinear
+        FPROP             MXFP8                     BF16
+        DGRAD and WGRAD   MXFP8                     MXFP8
+        weight quantized  once per FSDP unshard     in every backward with a DGRAD
+        saved input       BF16 or MXFP8             BF16
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Linear.Config):
+        """Drop-in replacement for ``Linear.Config``."""
+
+        def __post_init__(self) -> None:
+            _validate_block_size(self)
+
+    def _linear(
+        self,
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        return _MXFP8BackwardFunction.apply(
+            input,
+            weight,
+            None if bias is None else bias.flatten(),
+            uses_inplace_wgrad_accum(self.inplace_wgrad_accum, weight, self),
+        )

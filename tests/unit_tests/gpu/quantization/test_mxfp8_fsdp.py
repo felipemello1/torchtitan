@@ -24,13 +24,18 @@ from torchtitan.distributed.accelerator_graph import (  # noqa: E402
     accelerator_graph_teardown,
     AcceleratorGraphWrapper,
 )
+from torchtitan.distributed.parallelism_context import ParallelismContext  # noqa: E402
 from torchtitan.experiments.graph_trainer.simple_fsdp import (  # noqa: E402
     data_parallel,
     disable_active_parametrization,
     MixedPrecisionPolicy as SimpleFSDPMixedPrecisionPolicy,
 )
+from torchtitan.models.common.linear import Linear  # noqa: E402
 from torchtitan.quantization._fsdp_tensor import _UnshardedFSDPTensor  # noqa: E402
-from torchtitan.quantization.mxfp8.linear import MXFP8Linear  # noqa: E402
+from torchtitan.quantization.mxfp8.linear import (  # noqa: E402
+    MXFP8BackwardLinear,
+    MXFP8Linear,
+)
 from torchtitan.quantization.mxfp8.tensor import (  # noqa: E402
     _LinearShardedTensorWithMXFP8Compute,
 )
@@ -490,13 +495,32 @@ def test_mxfp8_fsdp_tensor_lifecycle(target):
     )
 
 
-def _build_fully_sharded_mxfp8_linear(mesh, reduce_dtype: torch.dtype) -> MXFP8Linear:
+def _build_fully_sharded_linear(
+    linear_cls: type[Linear],
+    mesh,
+    reduce_dtype: torch.dtype,
+    *,
+    reshard_after_forward: bool = False,
+) -> Linear:
     torch.manual_seed(0)
     linear = (
-        MXFP8Linear.Config(in_features=128, out_features=128, bias=False)
+        linear_cls.Config(in_features=128, out_features=128, bias=False)
         .build()
         .cuda()
         .bfloat16()
+    )
+    # Trainers call this before fully_shard(), even without TP.
+    linear._parallelize(
+        ParallelismContext(
+            dp_replicate=1,
+            dp_shard=mesh.size(),
+            cp=1,
+            tp=1,
+            pp=1,
+            ep=1,
+            world_size=mesh.size(),
+            enable_sequence_parallel=False,
+        )
     )
     fully_shard(
         linear,
@@ -505,7 +529,7 @@ def _build_fully_sharded_mxfp8_linear(mesh, reduce_dtype: torch.dtype) -> MXFP8L
             param_dtype=torch.bfloat16,
             reduce_dtype=reduce_dtype,
         ),
-        reshard_after_forward=False,
+        reshard_after_forward=reshard_after_forward,
     )
     return linear
 
@@ -514,6 +538,7 @@ def _run_fused_wgrad_accum(
     rank: int,
     world_size: int,
     port: int,
+    linear_cls: type[Linear],
     reduce_dtype: torch.dtype,
 ) -> None:
     """Test WGRAD accumulation across PP-style microbatches under FSDP.
@@ -542,11 +567,11 @@ def _run_fused_wgrad_accum(
         torch.manual_seed(1)
         x = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
 
-        reference = _build_fully_sharded_mxfp8_linear(mesh, reduce_dtype)
+        reference = _build_fully_sharded_linear(linear_cls, mesh, reduce_dtype)
         reference(x).sum().backward()
         expected = reference.weight.grad.to_local().float() * 2
 
-        linear = _build_fully_sharded_mxfp8_linear(mesh, reduce_dtype)
+        linear = _build_fully_sharded_linear(linear_cls, mesh, reduce_dtype)
         linear.set_is_last_backward(False)
         linear.set_reshard_after_backward(False)
         linear.set_requires_gradient_sync(False)
@@ -572,10 +597,71 @@ def _run_fused_wgrad_accum(
         pytest.param(torch.float32, id="fp32-reduce"),
     ],
 )
-def test_mxfp8_fsdp_fused_wgrad_accum(reduce_dtype):
+@pytest.mark.parametrize(
+    "linear_cls", [MXFP8Linear, MXFP8BackwardLinear], ids=["full", "backward-only"]
+)
+def test_mxfp8_fsdp_fused_wgrad_accum(linear_cls, reduce_dtype):
     mp.spawn(
         _run_fused_wgrad_accum,
-        args=(2, get_free_port(), reduce_dtype),
+        args=(2, get_free_port(), linear_cls, reduce_dtype),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _run_backward_linear_matches_references(
+    rank: int,
+    world_size: int,
+    port: int,
+    reshard_after_forward: bool,
+) -> None:
+    """Test MXFP8BackwardLinear against two layers that FSDP shards the same way.
+
+    The forward must be bitwise equal to ``Linear``'s and the gradients to
+    ``MXFP8Linear``'s. With reshard_after_forward=True, FSDP frees the weight
+    that forward saved and refills it before backward quantizes it.
+    """
+    os.environ["MASTER_ADDR"] = "localhost"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", rank=rank, world_size=world_size)
+    try:
+        mesh = init_device_mesh("cuda", (world_size,), mesh_dim_names=("dp_shard",))
+        # BF16 reduce, so both MXFP8 classes write WGRAD in BF16. With fp32, FSDP
+        # leaves a plain parameter's gradient in BF16 until the reduce-scatter.
+        linear, bf16_reference, mxfp8_reference = (
+            _build_fully_sharded_linear(
+                linear_cls,
+                mesh,
+                torch.bfloat16,
+                reshard_after_forward=reshard_after_forward,
+            )
+            for linear_cls in (MXFP8BackwardLinear, Linear, MXFP8Linear)
+        )
+        torch.manual_seed(1 + rank)
+        x = torch.randn(
+            64, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        x_reference = x.detach().clone().requires_grad_()
+
+        output = linear(x)
+        assert torch.equal(output, bf16_reference(x))
+
+        output.sum().backward()
+        mxfp8_reference(x_reference).sum().backward()
+        assert torch.equal(x.grad, x_reference.grad)
+        assert torch.equal(
+            linear.weight.grad.to_local(), mxfp8_reference.weight.grad.to_local()
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("reshard_after_forward", [False, True])
+def test_mxfp8_backward_linear_under_fsdp(reshard_after_forward):
+    mp.spawn(
+        _run_backward_linear_matches_references,
+        args=(2, get_free_port(), reshard_after_forward),
         nprocs=2,
         join=True,
     )

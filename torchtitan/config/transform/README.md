@@ -76,8 +76,8 @@ raises on a quantized `lm_head`, and quantization raises on a `HiMidLoLinear`.
 
 NOTE: With quantization followed by LoRA, LoRA freezes the original weights,
 but the current quantized linear implementations still regenerate quantized
-weight operands on every forward or FSDP unshard. This is avoidable work for
-frozen weights. TODO: Cache their quantized operands across forwards.
+weight operands on every forward, backward or FSDP unshard. This is avoidable
+work for frozen weights. TODO: Cache their quantized operands across forwards.
 
 Synchronous tensor-parallel boundaries compose with quantization and LoRA.
 Their transforms replace the projection computation while preserving its
