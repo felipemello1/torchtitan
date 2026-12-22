@@ -62,6 +62,7 @@ from torchtitan.rl.generator.vllm.registry import (
     vllm_attention_backend,
 )
 from torchtitan.rl.generator.vllm.session_kv_holder import VLLMSessionKVHolder
+from torchtitan.rl.generator.vllm.session_requests import VLLMSessionRequests
 from torchtitan.rl.generator.vllm.stat_logger import (
     StatLoggerContext,
     VllmOtelStatLogger,
@@ -213,10 +214,17 @@ class VLLMEngine(GenerationEngine):
         stat_logger: VllmOtelStatLogger.Config | None = None
         """Optional logger instantiated on TP rank 0 to export vLLM metrics."""
 
-        session_kv_holder: VLLMSessionKVHolder.Config | None = None
-        """Keep each multi-turn session's cached prefix on GPU between its turns (see
-        `VLLMSessionKVHolder`). With SimpleCPU offload configured, also send CPU
-        cache release hints when sessions end. None disables both behaviors."""
+        session_kv_holder: (
+            VLLMSessionKVHolder.Config | VLLMSessionRequests.Config | None
+        ) = None
+        """Keep each multi-turn session's KV on GPU between its turns. None: don't.
+
+        - `VLLMSessionKVHolder`: a vLLM request per turn; holds the cached blocks of the session's
+          last prompt. The next turn starts at the last cached block boundary, so it computes the
+          tokens after it again, the last reply included. With SimpleCPU offload configured, also
+          sends CPU cache release hints when sessions end.
+        - `VLLMSessionRequests`: one vLLM request per session. The next turn computes only its new
+          tokens. Each session takes one of `max_num_seqs` until it ends. No KV offload."""
 
         @property
         def uses_mooncake_store(self) -> bool:
@@ -230,6 +238,16 @@ class VLLMEngine(GenerationEngine):
                 raise ValueError(
                     "SimpleCPUOffloadConnector requires prefix caching: it saves and "
                     "loads KV blocks by their prefix hashes."
+                )
+            # TODO: let session requests offload KV. Two things block it: `KVOffloadScheduler` matches
+            # KV transfers by one shared id per request, but a session's request serves many turns.
+            # And with a KV connector, vLLM keeps stepping while a request is in no queue, which
+            # every idle session's request is.
+            if self.kv_offload is not None and isinstance(
+                self.session_kv_holder, VLLMSessionRequests.Config
+            ):
+                raise ValueError(
+                    "VLLMSessionRequests does not support kv_offload; use VLLMSessionKVHolder"
                 )
 
     def __init__(
@@ -339,8 +357,12 @@ class VLLMEngine(GenerationEngine):
         )
         # Every rank holds the same blocks in its own scheduler; only the engine loop thread
         # touches them.
-        self._session_kv_holder: VLLMSessionKVHolder | None = None
-        if config.session_kv_holder is not None:
+        self._session_kv_holder: VLLMSessionKVHolder | VLLMSessionRequests | None = None
+        if isinstance(config.session_kv_holder, VLLMSessionRequests.Config):
+            self._session_kv_holder = config.session_kv_holder.build(
+                engine=self._engine
+            )
+        elif config.session_kv_holder is not None:
             scheduler = self._engine.engine_core.engine_core.scheduler
             self._session_kv_holder = config.session_kv_holder.build(
                 scheduler=scheduler,
@@ -483,6 +505,10 @@ class VLLMEngine(GenerationEngine):
                 engine_kwargs[
                     "scheduler_cls"
                 ] = "torchtitan.rl.generator.vllm.kv_offload_scheduler.create_kv_offload_scheduler"
+        if isinstance(self.config.session_kv_holder, VLLMSessionRequests.Config):
+            engine_kwargs[
+                "scheduler_cls"
+            ] = "torchtitan.rl.generator.vllm.session_requests.create_session_scheduler"
         vllm_compilation_config = self.config.cuda_graph.get_vllm_compilation_config(
             max_num_seqs=max_num_seqs,
             max_model_len=model.max_context_length,
@@ -550,6 +576,7 @@ class VLLMEngine(GenerationEngine):
         """Admit ``requests`` in order and return the ``(request_id, error)`` of each request
         vLLM rejected."""
         rejected_requests: list[tuple[str, Exception]] = []
+        holder = self._session_kv_holder
         for request in requests:
             # Rejected, not raised: the request's `generate` call fails and the engine keeps
             # serving. Both checks run before LLMEngine.add_request registers the request,
@@ -562,6 +589,15 @@ class VLLMEngine(GenerationEngine):
             # rank, so all ranks reject the same ones; otherwise their collectives hang.
             try:
                 sampling_params = _build_sampling_params(request.sampling)
+                priority = max(request.group_id, -1)
+                if isinstance(holder, VLLMSessionRequests) and holder.add_turn(
+                    request,
+                    sampling_params,
+                    priority=priority,
+                    cache_salt=self._get_cache_salt(request),
+                ):
+                    continue
+
                 if self._coordinate_kv_offload:
                     # shared_request_id is a copy of Titan's request.request_id,
                     # shared by all TP ranks. vLLM may randomize its internal ID;
@@ -576,10 +612,10 @@ class VLLMEngine(GenerationEngine):
                     prompt=self._prompt_to_engine_input(request),
                     params=sampling_params,
                     arrival_time=request.arrival_time,
-                    priority=max(request.group_id, -1),
+                    priority=priority,
                 )
-                if self._session_kv_holder is not None:
-                    self._session_kv_holder.track(
+                if isinstance(holder, VLLMSessionKVHolder):
+                    holder.track(
                         internal_request_id,
                         request.routing_session_id,
                         request.group_id,
@@ -588,15 +624,16 @@ class VLLMEngine(GenerationEngine):
                 rejected_requests.append((request.request_id, exc))
         return rejected_requests
 
+    def _get_cache_salt(self, request: EngineRequest) -> str | None:
+        """Salt by the pinned version so a request only reuses KV computed under that version."""
+        if self._reset_kv_cache_on_model_state_dict_load:
+            return None
+        return str(request.min_policy_version)
+
     def _prompt_to_engine_input(self, request: EngineRequest) -> EngineInput:
         """vLLM's engine input for ``request``: its token ids, plus the pixel values of an
         image prompt."""
-        # Salt by the pinned version so a request only reuses KV computed under that version.
-        cache_salt = (
-            None
-            if self._reset_kv_cache_on_model_state_dict_load
-            else str(request.min_policy_version)
-        )
+        cache_salt = self._get_cache_salt(request)
         if request.prompt.images:
             return image_prompt_to_engine_input(
                 request.prompt, self._preprocess_images(request), cache_salt=cache_salt
