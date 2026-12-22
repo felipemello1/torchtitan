@@ -326,15 +326,21 @@ class Trainer(Configurable):
             advantages=torch.zeros(num_tokens, dtype=torch.float32),
         )
 
-        # At least two microbatches, so gradient accumulation compiles too. FA4 compiles other backward
-        # kernels for many short documents than for one long one; `max_num_documents` fixes their count.
-        microbatches = [synthetic, synthetic]
-        if engine.max_num_documents is None:
+        # At least two microbatches, so gradient accumulation compiles too.
+        if engine.max_num_documents is not None:
+            # Attention sees the same document count and maximum length in every batch.
+            microbatches = [synthetic, synthetic]
+        else:
+            # When FA4 runs attention on Blackwell, the document count and the longest document pick
+            # its backward kernel. Many short documents need other kernels than one long one.
+            # TODO: sweep more document counts. Which kernels 8 and 64 reach also depends on the
+            # microbatch size, the head layout and the SM count (148 on B200, 152 on GB300). Each
+            # one they miss is a ~4 s compile in step 1.
             microbatches = [synthetic] + [
                 replace(
                     synthetic,
                     positions=torch.arange(num_tokens)
-                    % max(1, num_tokens // num_documents),
+                    % max(1, min(document_length, num_tokens // num_documents)),
                 )
                 for num_documents in (8, 64)
             ]

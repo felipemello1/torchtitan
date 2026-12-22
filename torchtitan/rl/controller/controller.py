@@ -260,7 +260,7 @@ class AsyncLoopConfig(Configurable.Config):
 
     warmup_trainer_before_first_step: bool = False
     """Compile trainer forward, backward, gradient clipping, and materialize lazy
-    optimizer state (step=0, zero moments) on one synthetic microbatch group while
+    optimizer state (step=0, zero moments) on synthetic microbatches while
     waiting for the first batch of a run (including after a checkpoint resume),
     without mutating weights, buffers, or step counts."""
 

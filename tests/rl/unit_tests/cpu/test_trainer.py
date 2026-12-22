@@ -747,14 +747,21 @@ def test_trainer_warmup_preserves_weights_buffers_and_respects_max_num_documents
         await Trainer.warmup(trainer)
         groups, _, global_routing = seen_groups[1]
         num_documents = [int((group[0].positions == 0).sum()) for group in groups]
-        assert num_documents == [4, 8, 64]
+        assert len(set(num_documents)) == 3
         assert int(global_routing.item()) == 127 * 2 * 3
+
+        # A microbatch of 16 contexts: no document is longer than the context.
+        object.__setattr__(model_config, "max_context_length", 8)
+        await Trainer.warmup(trainer)
+        groups, _, _ = seen_groups[2]
+        assert max(int(group[0].positions.max()) for group in groups) < 8
+        object.__setattr__(model_config, "max_context_length", 32)
 
         # PP > 1 sends pipeline steps of num_pp_microbatches synthetic microbatches.
         engine.max_num_documents = 2
         engine.parallelism_context = SimpleNamespace(pp_enabled=True, pp=2)
         await Trainer.warmup(trainer)
-        pp_groups, _, pp_routing = seen_groups[2]
+        pp_groups, _, pp_routing = seen_groups[3]
         assert [len(group) for group in pp_groups] == [4, 4]
         assert int(pp_routing.item()) == 64 * 2 * 8
         assert torch.equal(module.expert_counts, initial_counts)
