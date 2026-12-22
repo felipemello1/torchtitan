@@ -531,6 +531,47 @@ class Controller(Configurable):
                     "async_loop.training_batch_builder.rdma_min_tensor_bytes does not support "
                     "trainer pipeline parallelism yet; set it to None."
                 )
+            pad_multiple = (
+                self.async_loop.training_batch_builder.microbatch_pad_multiple
+            )
+            if pad_multiple is not None:
+                parallelism = self.trainer.parallelism
+                if (
+                    parallelism.pipeline_parallel_degree > 1
+                    or not self.trainer.training.disable_accelerator_graphs
+                ):
+                    raise ValueError(
+                        "async_loop.training_batch_builder.microbatch_pad_multiple gives "
+                        "microbatches different lengths, which trainer pipeline parallelism and "
+                        "accelerator graphs do not support. Set it to None, or set "
+                        "pipeline_parallel_degree=1 and disable_accelerator_graphs=True."
+                    )
+                num_tokens = self.trainer.training.num_tokens_per_microbatch_per_dp_rank
+                if num_tokens % pad_multiple:
+                    raise ValueError(
+                        "async_loop.training_batch_builder.microbatch_pad_multiple "
+                        f"({pad_multiple}) must divide "
+                        "trainer.training.num_tokens_per_microbatch_per_dp_rank "
+                        f"({num_tokens})."
+                    )
+                # TP ranks (sequence parallel, Dist-MoE), CP ranks and loss chunks each split tokens
+                # evenly. A multiple of their product always works.
+                loss = self.trainer.loss
+                num_token_splits = (
+                    parallelism.tensor_parallel_degree
+                    * parallelism.context_parallel_degree
+                    * (
+                        loss.num_chunks
+                        if isinstance(loss, ChunkedLossWrapper.Config)
+                        else 1
+                    )
+                )
+                if pad_multiple % num_token_splits:
+                    raise ValueError(
+                        "async_loop.training_batch_builder.microbatch_pad_multiple "
+                        f"({pad_multiple}) must be divisible by {num_token_splits}: "
+                        "tensor_parallel_degree * context_parallel_degree * the loss's num_chunks."
+                    )
             generator_model = self.generator.model
             if self.vision_processor is None:
                 if isinstance(generator_model, MultimodalModel.Config):

@@ -102,6 +102,39 @@ def test_a_group_larger_than_rollouts_per_worker_raises(
         )
 
 
+def test_microbatch_pad_multiple_must_suit_the_trainer() -> None:
+    config = _controller_config_with_groups(num_groups=16, group_size=8)
+
+    def with_pad_multiple(pad_multiple: int, **training) -> Controller.Config:
+        batch_builder = dataclasses.replace(
+            config.async_loop.training_batch_builder,
+            microbatch_pad_multiple=pad_multiple,
+        )
+        return dataclasses.replace(
+            config,
+            async_loop=dataclasses.replace(
+                config.async_loop, training_batch_builder=batch_builder
+            ),
+            trainer=dataclasses.replace(
+                config.trainer,
+                training=dataclasses.replace(config.trainer.training, **training),
+            ),
+        )
+
+    # The recipe splits each microbatch over 2 TP ranks and 8 loss chunks.
+    with_pad_multiple(16)
+    with pytest.raises(ValueError, match="must be divisible by 16"):
+        with_pad_multiple(8)
+    with pytest.raises(ValueError, match=r"\(48\) must divide .* \(128\)"):
+        with_pad_multiple(48)
+    with pytest.raises(ValueError, match="accelerator graphs do not support"):
+        with_pad_multiple(
+            16,
+            disable_accelerator_graphs=False,
+            preprocess_microbatch_groups_lazily=False,
+        )
+
+
 def test_greedy_training_sampling_raises() -> None:
     # The training batch builder hands this temperature to the loss, which divides the logits by it.
     config = _controller_config_with_groups(num_groups=16, group_size=8)
