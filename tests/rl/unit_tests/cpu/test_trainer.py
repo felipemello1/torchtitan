@@ -667,6 +667,8 @@ def test_trainer_warmup_preserves_weights_buffers_and_respects_max_num_documents
         ):
             engine.ntokens_seen += 128
             for group in microbatch_groups:
+                # `TrainingEngine` takes several microbatches per group only under PP.
+                assert engine.parallelism_context.pp_enabled or len(group) == 1
                 for microbatch in group:
                     loss = module(microbatch)
                     loss.backward()
@@ -727,9 +729,9 @@ def test_trainer_warmup_preserves_weights_buffers_and_respects_max_num_documents
         device_memory_monitor.reset_peak_stats.assert_called_once_with()
 
         # max_num_documents=2 with max_context_length=32 => 64 valid tokens + 64 padded tokens,
-        # sent across 2 warmup microbatches (non-PP) to compile gradient accumulation too.
+        # sent as 2 groups of one microbatch (non-PP) to compile gradient accumulation too.
         groups, global_loss, global_routing = seen_groups[0]
-        assert len(groups) == 1 and len(groups[0]) == 2
+        assert [len(group) for group in groups] == [1, 1]
         microbatch = groups[0][0]
         assert microbatch.input.shape == (128,)
         assert microbatch.positions.dtype == torch.int64
@@ -740,12 +742,21 @@ def test_trainer_warmup_preserves_weights_buffers_and_respects_max_num_documents
         assert int(global_routing.item()) == 64 * 2 * 2
         assert int(global_loss.item()) == int(microbatch.loss_mask.sum().item()) * 2 * 2
 
-        # PP > 1 sends one pipeline step of num_pp_microbatches synthetic microbatches.
+        # Without max_num_documents, each microbatch packs a different number of documents.
+        engine.max_num_documents = None
+        await Trainer.warmup(trainer)
+        groups, _, global_routing = seen_groups[1]
+        num_documents = [int((group[0].positions == 0).sum()) for group in groups]
+        assert num_documents == [4, 8, 64]
+        assert int(global_routing.item()) == 127 * 2 * 3
+
+        # PP > 1 sends pipeline steps of num_pp_microbatches synthetic microbatches.
+        engine.max_num_documents = 2
         engine.parallelism_context = SimpleNamespace(pp_enabled=True, pp=2)
         await Trainer.warmup(trainer)
-        pp_groups, _, pp_routing = seen_groups[1]
-        assert len(pp_groups) == 1 and len(pp_groups[0]) == 4
-        assert int(pp_routing.item()) == 64 * 2 * 4
+        pp_groups, _, pp_routing = seen_groups[2]
+        assert [len(group) for group in pp_groups] == [4, 4]
+        assert int(pp_routing.item()) == 64 * 2 * 8
         assert torch.equal(module.expert_counts, initial_counts)
         assert module.weight.grad is None
 

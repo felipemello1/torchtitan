@@ -10,7 +10,7 @@ import os
 import pickle
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -277,11 +277,6 @@ class Trainer(Configurable):
             compiled regions (fwd, bwd, clip_grad_norm)       ->  warmed
         """
         engine = self.engine
-        num_warmup_microbatches = (
-            self.config.parallelism.num_pp_microbatches
-            if engine.parallelism_context.pp_enabled
-            else 2
-        )
         num_tokens = self.config.training.num_tokens_per_microbatch_per_dp_rank
         vocab_size = decoder_vocab_size(self.config.model)
 
@@ -330,6 +325,30 @@ class Trainer(Configurable):
             loss_mask=loss_mask,
             advantages=torch.zeros(num_tokens, dtype=torch.float32),
         )
+
+        # At least two microbatches, so gradient accumulation compiles too. FA4 compiles other backward
+        # kernels for many short documents than for one long one; `max_num_documents` fixes their count.
+        microbatches = [synthetic, synthetic]
+        if engine.max_num_documents is None:
+            microbatches = [synthetic] + [
+                replace(
+                    synthetic,
+                    positions=torch.arange(num_tokens)
+                    % max(1, num_tokens // num_documents),
+                )
+                for num_documents in (8, 64)
+            ]
+
+        # A group is one pipeline step under PP, and one microbatch without it.
+        num_microbatches_per_group = (
+            self.config.parallelism.num_pp_microbatches
+            if engine.parallelism_context.pp_enabled
+            else 1
+        )
+        microbatch_groups = [
+            [microbatch] * num_microbatches_per_group for microbatch in microbatches
+        ]
+        num_warmup_microbatches = len(microbatches) * num_microbatches_per_group
         global_loss_token_counts = loss_token_counts * (
             self.dp_size * num_warmup_microbatches
         )
@@ -347,7 +366,7 @@ class Trainer(Configurable):
         saved_ntokens = engine.ntokens_seen
 
         engine.forward_backward(
-            microbatch_groups=[[synthetic] * num_warmup_microbatches],
+            microbatch_groups=microbatch_groups,
             global_loss_token_counts=global_loss_token_counts,
             global_routing_token_counts=global_routing_token_counts,
         )
