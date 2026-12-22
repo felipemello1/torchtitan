@@ -80,7 +80,7 @@ class RequestDispatcher:
         open_result_channel: Callable[[], tuple[Any, Any]] | None,
     ):
         self._rank = rank
-        self._dp_degree = dp_degree
+        self.dp_degree = dp_degree
         self.dp_rank = dp_rank
         self._tp_rank = tp_rank
         # Reused for the one-time result-port broadcast (see ``setup``).
@@ -106,8 +106,8 @@ class RequestDispatcher:
         # RANK-0 DP routing: pick a DP rank per request, reserving its load until
         # the completion resolves.
         self._rank0_dp_router: IntraGeneratorRouter | None = (
-            intra_generator_router.build(dp_degree=self._dp_degree)
-            if self._rank == 0 and self._dp_degree > 1
+            intra_generator_router.build(dp_degree=self.dp_degree)
+            if self._rank == 0 and self.dp_degree > 1
             else None
         )
 
@@ -142,7 +142,7 @@ class RequestDispatcher:
         resolves.
         """
         requests_per_dp_rank: list[list[EngineRequest]] = [
-            [] for _ in range(self._dp_degree)
+            [] for _ in range(self.dp_degree)
         ]
         for request in requests:
             if self._rank0_dp_router is None:
@@ -180,7 +180,7 @@ class RequestDispatcher:
         All ranks call this so the broadcast over the all-ranks ``_broadcast_group``
         completes; only TP rank 0 keep the port.
         """
-        if self._dp_degree == 1:
+        if self.dp_degree == 1:
             return
 
         # rank 0 opens the channel and keeps the receiving end; it broadcasts only

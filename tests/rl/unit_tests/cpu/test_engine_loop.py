@@ -18,6 +18,7 @@ import concurrent.futures
 import contextvars
 import gc
 import logging
+import pickle
 import threading
 import weakref
 from collections.abc import Callable
@@ -26,8 +27,10 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+import torch
 
 import torchtitan.rl.generator.engine_loop as engine_loop_module
+from renderers import PlaceholderRange
 from torchtitan.rl.generator.dispatcher import (
     _FinishedRequests,
     _RejectedRequests,
@@ -52,7 +55,7 @@ from torchtitan.rl.generator.types import (
     RequestMetricsInputs,
     RequestSampling,
 )
-from torchtitan.rl.rollout.types import Prompt
+from torchtitan.rl.rollout.types import Prompt, PromptImage
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
 from torchtitan.rl.routing.strategies import (
     LeastLoadedRoutingStrategy,
@@ -73,6 +76,7 @@ def runner():
 def _dispatcher(
     *,
     rank: int = 0,
+    dp_rank: int = 0,
     tp_rank: int = 0,
     dp_size: int = 1,
     dp_routing_strategy: RoutingStrategy.Config | None = None,
@@ -80,7 +84,7 @@ def _dispatcher(
 ) -> RequestDispatcher:
     return RequestDispatcher(
         rank=rank,
-        dp_rank=0,
+        dp_rank=dp_rank,
         tp_rank=tp_rank,
         dp_degree=dp_size,
         broadcast_group=None,
@@ -587,6 +591,103 @@ def test_release_groups_drops_pins(runner) -> None:
     )
 
 
+# --- decision broadcast ---
+
+
+def _rank0_broadcasts(
+    monkeypatch, *decisions: LoopDecision, dp_size: int = 1
+) -> list[torch.Tensor]:
+    """The tensors rank 0 broadcasts for `decisions`, in order."""
+    broadcasts: list[torch.Tensor] = []
+    monkeypatch.setattr(
+        engine_loop_module.dist,
+        "broadcast",
+        lambda tensor, **kwargs: broadcasts.append(tensor.clone()),
+    )
+    rank0 = _bare_loop(event_loop=None, dp_size=dp_size)
+    for decision in decisions:
+        rank0._broadcast_decision(decision)
+    return broadcasts
+
+
+class _RaisesOnUnpickle:
+    """Pickles fine; unpickling it raises `EOFError`."""
+
+    def __reduce__(self):
+        return pickle.loads, (b"",)
+
+
+@pytest.mark.parametrize("dp_rank", [0, 1])
+def test_broadcast_gives_a_rank_only_its_own_requests(monkeypatch, dp_rank) -> None:
+    own_request = EngineRequest(
+        request_id="own",
+        prompt=Prompt(
+            token_ids=[1, 9, 9, 2],
+            images=(
+                PromptImage(
+                    hash_value="9f2c",
+                    source_path="image.png",
+                    grid_thw=(1, 4, 2),
+                    data=b"png",
+                ),
+            ),
+            image_placeholders=(PlaceholderRange(offset=1, length=2),),
+        ),
+        sampling=RequestSampling(
+            temperature=0.7,
+            top_p=0.9,
+            top_k=20,
+            max_tokens=64,
+            stop_token_ids=[2],
+            num_topk_logprobs=32,
+            seed=7,
+        ),
+        group_id=5,
+        routing_session_id="s1",
+        arrival_time=12.5,
+    )
+    own_request.min_policy_version = 3
+    # The receiving rank fails if it unpickles the other DP rank's request.
+    other_request = _request("other")
+    other_request.sampling = _RaisesOnUnpickle()
+
+    requests_per_dp_rank = [[other_request], [other_request]]
+    requests_per_dp_rank[dp_rank] = [own_request]
+    broadcasts = _rank0_broadcasts(
+        monkeypatch,
+        LoopDecision(
+            action=LoopAction.STEP,
+            requests_per_dp_rank=requests_per_dp_rank,
+            released_session_ids=["s0"],
+        ),
+        LoopDecision(
+            action=LoopAction.LOAD_MODEL_STATE_DICT,
+            requests_per_dp_rank=[],
+            load_version=4,
+        ),
+        dp_size=2,
+    )
+
+    monkeypatch.setattr(
+        engine_loop_module.dist,
+        "broadcast",
+        lambda tensor, **kwargs: tensor.copy_(broadcasts.pop(0)),
+    )
+    receiver = _bare_loop(
+        event_loop=None,
+        rank=1,
+        request_dispatcher=_dispatcher(rank=1, dp_rank=dp_rank, dp_size=2),
+    )
+    decision, requests = receiver._broadcast_decision(None)
+    assert (decision.action, decision.released_session_ids) == (LoopAction.STEP, ["s0"])
+    assert requests == [own_request]
+    assert requests[0].prompt.images[0].data == b"png"  # not compared by `==`
+
+    decision, requests = receiver._broadcast_decision(None)
+    assert decision.action is LoopAction.LOAD_MODEL_STATE_DICT
+    assert (decision.load_version, requests) == (4, [])
+
+
 # --- engine loop thread ---
 
 
@@ -719,9 +820,7 @@ def engine_thread(monkeypatch):
     """Returns a function that builds an engine loop around `engine`, with its engine loop thread
     running; stops those threads afterwards."""
     # Rank 0 is the only rank, so the decision broadcast and the load's all-reduce are no-ops.
-    monkeypatch.setattr(
-        engine_loop_module.dist, "broadcast_object_list", lambda *a, **k: None
-    )
+    monkeypatch.setattr(engine_loop_module.dist, "broadcast", lambda *a, **k: None)
     monkeypatch.setattr(engine_loop_module.dist, "all_reduce", lambda *a, **k: None)
     engine_threads: list[EngineLoopThread] = []
 
@@ -1395,27 +1494,22 @@ def test_follower_applies_broadcast_decisions_on_the_engine_thread(
 ) -> None:
     request = _request("r0")
     request.min_policy_version = 0  # rank 0 pins it on admission
-    decisions = iter(
-        [
-            LoopDecision(action=LoopAction.STEP, requests_per_dp_rank=[[request]]),
-            LoopDecision(
-                action=LoopAction.LOAD_MODEL_STATE_DICT,
-                requests_per_dp_rank=[],
-                load_version=4,
-                released_session_ids=["s0"],
-                released_group_ids=[3],
-            ),
-            LoopDecision(action=LoopAction.CLOSE, requests_per_dp_rank=[]),
-        ]
+    broadcasts = _rank0_broadcasts(
+        monkeypatch,
+        LoopDecision(action=LoopAction.STEP, requests_per_dp_rank=[[request]]),
+        LoopDecision(
+            action=LoopAction.LOAD_MODEL_STATE_DICT,
+            requests_per_dp_rank=[],
+            load_version=4,
+            released_session_ids=["s0"],
+            released_group_ids=[3],
+        ),
+        LoopDecision(action=LoopAction.CLOSE, requests_per_dp_rank=[]),
     )
-
-    def broadcast_object_list(container, **kwargs):
-        # A follower sends nothing and receives rank 0's decision.
-        assert container == [None]
-        container[0] = next(decisions)
-
     monkeypatch.setattr(
-        engine_loop_module.dist, "broadcast_object_list", broadcast_object_list
+        engine_loop_module.dist,
+        "broadcast",
+        lambda tensor, **kwargs: tensor.copy_(broadcasts.pop(0)),
     )
     reads: list[threading.Thread] = []
 
@@ -1467,7 +1561,9 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
         peer_requests: list[str] = []
         broadcast_actions: list[LoopAction] = []
 
-        def broadcast_object_list(container, **kwargs):
+        broadcast_decision = EngineLoop._broadcast_decision
+
+        def broadcast_decision_to_peer(self, decision):
             # Stand-in for DP rank 1, which meets rank 0 at every decision broadcast: it sends
             # back the finished (or rejected) requests it took at the previous one,
             # then takes its share of this one.
@@ -1494,16 +1590,19 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
                 engine_loop._event_loop.call_soon_threadsafe(
                     peer_results.put_nowait, results
                 )
-            decision = container[0]
-            if isinstance(decision, LoopDecision):
-                broadcast_actions.append(decision.action)
-                if decision.action is LoopAction.STEP:
-                    peer_requests.extend(
-                        r.request_id for r in decision.requests_per_dp_rank[1]
-                    )
+            broadcast_actions.append(decision.action)
+            if decision.action is LoopAction.STEP:
+                peer_requests.extend(
+                    r.request_id for r in decision.requests_per_dp_rank[1]
+                )
+            return broadcast_decision(self, decision)
 
         monkeypatch.setattr(
-            engine_loop_module.dist, "broadcast_object_list", broadcast_object_list
+            EngineLoop, "_broadcast_decision", broadcast_decision_to_peer
+        )
+        # The result port's broadcast in `RequestDispatcher.setup`.
+        monkeypatch.setattr(
+            engine_loop_module.dist, "broadcast_object_list", lambda *a, **k: None
         )
         engine_loop.policy_version = 3  # rank 0 stamps it at admission
         engine_loop.start()

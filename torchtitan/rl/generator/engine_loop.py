@@ -12,9 +12,10 @@ import asyncio
 import concurrent.futures
 import enum
 import logging
+import pickle
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TypeVar
 
 import torch
@@ -85,7 +86,7 @@ class EngineLoop:
         generate(prompt_1): enqueue prompt_1, await reply_1   ┘ (other ranks are no-op)
 
         # meanwhile, the engine loop, which is its own coroutine, is continuously running.
-        rank 0   _decide_next_action -> LoopDecision(STEP, [prompt_0, prompt_1])─┐  broadcast_object_list (gloo)
+        rank 0   _decide_next_action -> LoopDecision(STEP, [prompt_0, prompt_1])─┐  _broadcast_decision (gloo)
         rank 1   (blocked inside the broadcast) ─────────────────────────────────┘  decision from rank0 is broadcast
 
         # The loop now executes the decision. In this example: STEP.
@@ -315,24 +316,14 @@ class EngineLoop:
                     else None
                 )
 
-                # Barrier(gloo, CPU): Ship rank 0's decision (incl. prompts) to every TP rank via gloo/CPU, off the
-                # NCCL stream. broadcast_object_list mutates a list in place; `to_thread` runs the
-                # blocking call in a worker so the event loop can still serve generate/load/close.
+                # Barrier(gloo, CPU): Ship rank 0's decision (incl. prompts) to every rank via gloo/CPU, off the
+                # NCCL stream. `to_thread` runs the blocking call in a worker so the event loop can still serve
+                # generate/load/close.
                 # TODO(perf): overlap this broadcast with the step burst (pipeline the next decision) so
                 # gloo transfer hides behind GPU compute.
-                # TODO(perf): swap broadcast_object_list (double serialization of pickle+broadcast) for a byte
-                # broadcast, to cut pickle overhead. i.e. serialize the decision to bytes on rank 0, then broadcast.
-                # TODO: Revisit when enabling DP>1
-                decision_broadcast_container = [decision] if self._rank == 0 else [None]
-                await asyncio.to_thread(
-                    dist.broadcast_object_list,
-                    decision_broadcast_container,
-                    src=0,
-                    group=self._broadcast_group,
-                    device=torch.device("cpu"),
+                decision, own_requests = await asyncio.to_thread(
+                    self._broadcast_decision, decision
                 )
-                # get rank 0's broadcasted decision
-                decision = decision_broadcast_container[0]  # [num_ranks]
 
                 if decision.action is LoopAction.CLOSE:
                     if self._rank == 0:
@@ -370,9 +361,12 @@ class EngineLoop:
                     # Admit only this rank's DP replica slice. TP ranks in the same
                     # replica compute the same dp_rank, so they add the identical
                     # set in the same FCFS order.
-                    rejected_requests = self._engine.add_requests(
-                        decision.requests_per_dp_rank[self._request_dispatcher.dp_rank]
-                    )
+                    rejected_requests = self._engine.add_requests(own_requests)
+
+                    # The engine owns the requests now. If this name kept them, the ones the engine has
+                    # finished by the next broadcast would be freed right after it, while every rank waits.
+                    del own_requests
+
                     if rejected_requests:
                         self._request_dispatcher.process_rejected_requests(
                             rejected_requests
@@ -406,6 +400,48 @@ class EngineLoop:
             raise
         finally:
             await self._release_resources()
+
+    def _broadcast_decision(
+        self, decision: LoopDecision | None
+    ) -> tuple[LoopDecision, list[EngineRequest]]:
+        """Broadcast rank 0's decision. Return it, and the requests of this rank's DP rank.
+
+        Rank 0 pickles each DP rank's requests on their own, so a rank unpickles only the ones it
+        admits.
+
+        Example, DP 2:
+
+            payload                [decision | DP rank 0's requests | DP rank 1's requests]
+            DP rank 1 unpickles     decision                          DP rank 1's requests
+        """
+        dp_rank = self._request_dispatcher.dp_rank
+        dp_degree = self._request_dispatcher.dp_degree
+        if self._rank == 0:
+            # CLOSE and LOAD_MODEL_STATE_DICT decisions carry no requests.
+            requests_per_dp_rank = decision.requests_per_dp_rank or [[]] * dp_degree
+            pickles = [
+                pickle.dumps(replace(decision, requests_per_dp_rank=None)),
+                *(pickle.dumps(requests) for requests in requests_per_dp_rank),
+            ]
+            pickle_sizes = torch.tensor([len(data) for data in pickles])
+            payload = torch.frombuffer(bytearray().join(pickles), dtype=torch.uint8)
+        else:
+            pickle_sizes = torch.empty(1 + dp_degree, dtype=torch.int64)
+        dist.broadcast(pickle_sizes, src=0, group=self._broadcast_group)
+
+        if self._rank != 0:
+            payload = torch.empty(int(pickle_sizes.sum()), dtype=torch.uint8)
+        dist.broadcast(payload, src=0, group=self._broadcast_group)
+
+        # Rank 0 has both already.
+        if self._rank == 0:
+            return decision, requests_per_dp_rank[dp_rank]
+
+        decision_pickle, *request_pickles = payload.split(pickle_sizes.tolist())
+        return (
+            pickle.loads(decision_pickle.numpy()),
+            pickle.loads(request_pickles[dp_rank].numpy()),
+        )
 
     async def _rank0_close_and_fail_queue(self, exc: Exception) -> None:
         """RANK 0: after the loop crashed, close the queue so later calls raise, and fail the
@@ -711,15 +747,15 @@ class LoopAction(enum.Enum):
 
 @dataclass(kw_only=True, slots=True)
 class LoopDecision:
-    """The per-iteration decision rank 0 broadcasts so every rank acts identically.
-    This is broadcasted (pickled) in the engine loop"""
+    """The per-iteration decision rank 0 broadcasts so every rank acts identically
+    (`EngineLoop._broadcast_decision`)."""
 
     action: LoopAction
 
     requests_per_dp_rank: list[list[EngineRequest]] | None = None
     # Per-DP-rank requests to admit before a STEP burst; index == DP rank, fixed
     # length data_parallel_degree. Each rank admits only its own DP-rank slice.
-    # (empty unless any queued)
+    # (empty unless any queued; None on the ranks that receive the broadcast)
 
     load_version: int | None = None
     # set iff action is LOAD_MODEL_STATE_DICT
