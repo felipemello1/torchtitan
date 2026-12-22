@@ -89,7 +89,8 @@ class ForwardBackwardResult(NamedTuple):
 
     3 groups: event 0 | group 0 | event 1 | group 1 | event 2 | group 2 | event 3
 
-    Empty on CPU and with accelerator graphs.
+    Recorded only with ``TrainingEngine(time_microbatch_groups=True)``. Empty on CPU and
+    with accelerator graphs.
     """
 
 
@@ -330,6 +331,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
     _accelerator_graph_per_microbatch_group_enabled: bool
     _global_routing_token_counts: torch.Tensor
     _microbatch_group_events: list[torch.Event]
+    """The current ``forward_backward`` call's ``ForwardBackwardResult.microbatch_group_events``."""
     _dist_moe_runtime: "DistMoeRuntime | None"
 
     def __init__(
@@ -340,6 +342,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         precision: PrecisionConfig,
         max_num_documents: int | None,
         output_dir: str,
+        time_microbatch_groups: bool = False,
     ) -> None:
         torch._C._log_api_usage_once("torchtitan.train")
 
@@ -353,6 +356,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         self.num_completed_steps = 0
         self.ntokens_seen = 0
         self._forward_backward_num_flops = 0
+        self._time_microbatch_groups = time_microbatch_groups
         self.sdc_replayer = None
         self._forward_backward_accelerator_graph_enabled = False
         self._accelerator_graph_per_microbatch_group_enabled = False
@@ -635,7 +639,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 preprocess_microbatch_groups_lazily=(
                     self.config.training.preprocess_microbatch_groups_lazily
                 ),
-                record_microbatch_group_events=self.device.type != "cpu",
+                time_microbatch_groups=(
+                    self._time_microbatch_groups and self.device.type != "cpu"
+                ),
             )
             return
 
@@ -850,7 +856,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         *,
         defer_fsdp_gradient_reduction: bool,
         preprocess_microbatch_groups_lazily: bool = False,
-        record_microbatch_group_events: bool = False,
+        time_microbatch_groups: bool = False,
     ) -> LossAndMetrics:
         """Run all microbatch groups in one graphable call."""
 
@@ -858,7 +864,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         loss_metrics: list[list[dict[str, torch.Tensor]]] = []
         num_accumulation_steps = len(microbatch_groups)
 
-        if record_microbatch_group_events:
+        if time_microbatch_groups:
             # SDC replay runs this body more than once per step: keep one run's events.
             self._microbatch_group_events = []
             self._record_microbatch_group_event()
@@ -929,14 +935,14 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 ]
             )
 
-            if record_microbatch_group_events:
+            if time_microbatch_groups:
                 self._record_microbatch_group_event()
 
         assert accumulated_loss is not None
         return accumulated_loss, loss_metrics
 
     def _record_microbatch_group_event(self) -> None:
-        event = torch.Event(self.device, enable_timing=True)
+        event = torch.Event(device=self.device, enable_timing=True)
         event.record()
         self._microbatch_group_events.append(event)
 

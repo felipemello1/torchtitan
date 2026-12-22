@@ -228,6 +228,7 @@ def test_engine_builds_dist_moe_runtime_with_eager_pp_schedule() -> None:
     runtime_schedule = SimpleNamespace()
     engine.pp_schedule = runtime_schedule
     engine.device = torch.device("cuda")
+    engine._time_microbatch_groups = False
     engine._dist_moe_runtime = None
     engine._forward_backward_body = Mock()
 

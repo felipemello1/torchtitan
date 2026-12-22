@@ -126,6 +126,7 @@ class Trainer(Configurable):
             precision=precision,
             max_num_documents=max_num_documents,
             output_dir=output_dir,
+            time_microbatch_groups=True,
         )
         engine = self.engine
         self._resume_state = MirroredState()
@@ -407,8 +408,9 @@ class Trainer(Configurable):
             has_quantization=engine.has_quantization,
         )
 
-        # Groups hold equal token counts, so max far above median is a stall: a kernel
-        # compile, an allocator retry, a late read, or another rank's (this rank waits for it).
+        # This rank's device time per microbatch group, host waits included (a kernel compile,
+        # an allocator retry, a read). Healthy groups differ too: the first one also waits
+        # for the step's first read.
         microbatch_group_metrics: dict[str, float] = {}
         if self._microbatch_group_events:
             self._microbatch_group_events[-1].synchronize()
@@ -418,7 +420,8 @@ class Trainer(Configurable):
             ]
             key = "timing/trainer/device_forward_backward_per_microbatch_group"
             microbatch_group_metrics = {
-                f"{key}/median": statistics.median(group_s),
+                # With 2 groups, a plain median is their mean, which hides a slow one.
+                f"{key}/median": statistics.median_low(group_s),
                 f"{key}/max": max(group_s),
             }
 
