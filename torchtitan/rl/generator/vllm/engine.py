@@ -220,8 +220,9 @@ class VLLMEngine(GenerationEngine):
         """Keep each multi-turn session's KV on GPU between its turns. None: don't.
 
         - `VLLMSessionKVHolder`: a vLLM request per turn; holds the cached blocks of the session's
-          last prompt. The next turn computes the last reply again. With SimpleCPU offload
-          configured, also sends CPU cache release hints when sessions end.
+          last prompt. The next turn starts at the last cached block boundary, so it computes the
+          tokens after it again, the last reply included. With SimpleCPU offload configured, also
+          sends CPU cache release hints when sessions end.
         - `VLLMSessionRequests`: one vLLM request per session. The next turn computes only its new
           tokens. Each session takes one of `max_num_seqs` until it ends. No KV offload."""
 
@@ -238,8 +239,10 @@ class VLLMEngine(GenerationEngine):
                     "SimpleCPUOffloadConnector requires prefix caching: it saves and "
                     "loads KV blocks by their prefix hashes."
                 )
-            # TODO: support it: `KVOffloadScheduler` matches KV transfers by one shared id per
-            # request, and a session's request serves many turns.
+            # TODO: let session requests offload KV. Two things block it: `KVOffloadScheduler` matches
+            # KV transfers by one shared id per request, but a session's request serves many turns.
+            # And with a KV connector, vLLM keeps stepping while a request is in no queue, which
+            # every idle session's request is.
             if self.kv_offload is not None and isinstance(
                 self.session_kv_holder, VLLMSessionRequests.Config
             ):
@@ -574,7 +577,6 @@ class VLLMEngine(GenerationEngine):
         vLLM rejected."""
         rejected_requests: list[tuple[str, Exception]] = []
         holder = self._session_kv_holder
-        runs_sessions = isinstance(holder, VLLMSessionRequests)
         for request in requests:
             # Rejected, not raised: the request's `generate` call fails and the engine keeps
             # serving. Both checks run before LLMEngine.add_request registers the request,
@@ -587,7 +589,13 @@ class VLLMEngine(GenerationEngine):
             # rank, so all ranks reject the same ones; otherwise their collectives hang.
             try:
                 sampling_params = _build_sampling_params(request.sampling)
-                if runs_sessions and holder.add_turn(request, sampling_params):
+                priority = max(request.group_id, -1)
+                if isinstance(holder, VLLMSessionRequests) and holder.add_turn(
+                    request,
+                    sampling_params,
+                    priority=priority,
+                    cache_salt=self._get_cache_salt(request),
+                ):
                     continue
 
                 if self._coordinate_kv_offload:
@@ -604,9 +612,9 @@ class VLLMEngine(GenerationEngine):
                     prompt=self._prompt_to_engine_input(request),
                     params=sampling_params,
                     arrival_time=request.arrival_time,
-                    priority=max(request.group_id, -1),
+                    priority=priority,
                 )
-                if holder is not None and not runs_sessions:
+                if isinstance(holder, VLLMSessionKVHolder):
                     holder.track(
                         internal_request_id,
                         request.routing_session_id,
@@ -616,15 +624,16 @@ class VLLMEngine(GenerationEngine):
                 rejected_requests.append((request.request_id, exc))
         return rejected_requests
 
+    def _get_cache_salt(self, request: EngineRequest) -> str | None:
+        """Salt by the pinned version so a request only reuses KV computed under that version."""
+        if self._reset_kv_cache_on_model_state_dict_load:
+            return None
+        return str(request.min_policy_version)
+
     def _prompt_to_engine_input(self, request: EngineRequest) -> EngineInput:
         """vLLM's engine input for ``request``: its token ids, plus the pixel values of an
         image prompt."""
-        # Salt by the pinned version so a request only reuses KV computed under that version.
-        cache_salt = (
-            None
-            if self._reset_kv_cache_on_model_state_dict_load
-            else str(request.min_policy_version)
-        )
+        cache_salt = self._get_cache_salt(request)
         if request.prompt.images:
             return image_prompt_to_engine_input(
                 request.prompt, self._preprocess_images(request), cache_salt=cache_salt

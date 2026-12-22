@@ -94,10 +94,7 @@ class VLLMSessionKVHolder(Configurable):
         self._coordinator = kv_cache_manager.coordinator
         self._block_pool = kv_cache_manager.block_pool
         self._num_kv_cache_groups = kv_cache_manager.num_kv_cache_groups
-        self.free_floor_blocks = kv_cache_manager.watermark_blocks + sum(
-            cdiv(scheduler.max_num_scheduled_tokens, group.block_size)
-            for group in kv_cache_manager.kv_cache_config.kv_cache_groups
-        )
+        self.free_floor_blocks = get_free_floor_blocks(scheduler)
         # Requests in vLLM: internal request id -> (request, session, group, prefill seen).
         # The request object outlives scheduler cleanup, so CPU release can read its final
         # block hashes, decode blocks included.
@@ -168,6 +165,8 @@ class VLLMSessionKVHolder(Configurable):
         released: its hold is all that keeps those blocks, and keeping it once memory is full stops
         every waiting request from starting.
         """
+        # TODO: also keep room for the first waiting request, as `VLLMSessionRequests` does. A prompt that
+        # needs more than the floor waits until nothing runs, while idle sessions hold its blocks.
         running = self._scheduler.running
         # GRPO siblings decode in lockstep, so all running requests can cross a boundary together.
         floor = self.free_floor_blocks + self._num_kv_cache_groups * len(running)
@@ -275,3 +274,13 @@ class VLLMSessionKVHolder(Configurable):
         if blocks is not None:
             self.num_sessions -= 1
             self._block_pool.free_blocks(reversed(blocks))
+
+
+def get_free_floor_blocks(scheduler: Any) -> int:
+    """KV cache blocks to keep free for the next step: vLLM's watermark plus one prefill chunk in every
+    KV cache group. A block per group and running request comes on top."""
+    kv_cache_manager = scheduler.kv_cache_manager
+    return kv_cache_manager.watermark_blocks + sum(
+        cdiv(scheduler.max_num_scheduled_tokens, group.block_size)
+        for group in kv_cache_manager.kv_cache_config.kv_cache_groups
+    )

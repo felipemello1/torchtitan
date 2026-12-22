@@ -208,7 +208,9 @@ class _Engine:
         max_num_seqs: int = 8,
         max_num_batched_tokens: int = 256,
         max_model_len: int = 1024,
+        watermark: float = 0.1,
         async_scheduling: bool = True,
+        async_scheduling_depth: int = 2,
     ) -> None:
         (tmp_path / "config.json").write_text(
             json.dumps(
@@ -241,8 +243,9 @@ class _Engine:
                 is_encoder_decoder=False,
                 enable_chunked_prefill=True,
                 policy="priority",
-                watermark=0.1,
+                watermark=watermark,
                 async_scheduling=async_scheduling,
+                async_scheduling_depth=async_scheduling_depth,
                 scheduler_cls=(
                     "torchtitan.rl.generator.vllm.session_requests.create_session_scheduler"
                     if holder == "requests"
@@ -284,6 +287,7 @@ class _Engine:
         *,
         group_id: int = 0,
         version: int = 0,
+        max_tokens: int | None = None,
     ) -> str:
         """Add one turn, whose reply will be `reply`. It ends on `STOP`, or at its length."""
         self.model.replies[tuple(prompt)] = reply
@@ -292,7 +296,7 @@ class _Engine:
             request_id=f"{session_id}/request={self.num_requests}",
             prompt=Prompt(token_ids=prompt),
             sampling=RequestSampling(
-                max_tokens=len(reply) + (reply[-1] == STOP),
+                max_tokens=max_tokens or len(reply) + (reply[-1] == STOP),
                 stop_token_ids=[STOP],
                 num_topk_logprobs=0,
                 seed=None,
@@ -340,22 +344,23 @@ NEW_TOKENS = _tokens(200, 5)
 
 @pytest.mark.parametrize("holder", [None, "blocks", "requests"])
 @pytest.mark.parametrize("async_scheduling", [False, True])
-@pytest.mark.parametrize("stops_on_token", [False, True])
+@pytest.mark.parametrize("reply_ends", ["stop token", "length", "both at once"])
 def test_a_turn_computes_only_its_new_tokens(
-    tmp_path, holder, async_scheduling, stops_on_token
+    tmp_path, holder, async_scheduling, reply_ends
 ) -> None:
     """Prompt 50, reply 8, then 5 new tokens. A request per turn starts from the block boundary at 48."""
     engine = _Engine(tmp_path, holder=holder, async_scheduling=async_scheduling)
-    reply = REPLY if stops_on_token else _tokens(100, 8)
+    reply = _tokens(100, 8) if reply_ends == "length" else REPLY
     second_reply = [*_tokens(300, 5), STOP]
 
-    first, _ = engine.run_turn("s", PROMPT, reply)
+    max_tokens = 20 if reply_ends == "stop token" else len(reply)
+    first, _ = engine.run_turn("s", PROMPT, reply, max_tokens=max_tokens)
     second, prefill = engine.run_turn("s", [*PROMPT, *reply, *NEW_TOKENS], second_reply)
 
     assert first.token_ids == reply and second.token_ids == second_reply
     if holder != "requests":
         assert prefill == [(48, 63)]
-    elif async_scheduling and stops_on_token:
+    elif async_scheduling and reply_ends == "stop token":
         # The step after the stop token already ran it: the state counts it, so it can't run again.
         assert prefill == [(58, 63)]
     else:
@@ -373,13 +378,15 @@ def _run_random_sessions(engine: _Engine, rng: random.Random) -> int:
     ready = list(prompts)
     num_resumed_turns = 0
 
-    for _ in range(3000):
+    for step in range(5000):
         if not ready and not running:
             break
+        # Turns come in bursts, which fill the blocks. In between, most sessions idle and then go on.
+        arrival_rate = 0.5 if step // 100 % 2 == 0 else 0.05
         rng.shuffle(ready)
-        while ready and rng.random() < 0.5:
+        while ready and rng.random() < arrival_rate:
             session_id = ready.pop()
-            reply = [rng.randrange(1000, 1 << 19) for _ in range(rng.randint(1, 150))]
+            reply = [rng.randrange(1000, 1 << 19) for _ in range(rng.randint(1, 100))]
             reply += [STOP] if rng.random() < 0.7 else []
             num_sessions = engine.sessions.num_sessions
             request_id = engine.add_turn(
@@ -413,8 +420,8 @@ def _run_random_sessions(engine: _Engine, rng: random.Random) -> int:
 
 @pytest.mark.parametrize("seed", range(6))
 def test_sessions_under_pressure_keep_every_token_right(tmp_path, seed) -> None:
-    """12 sessions share 6 slots and too few blocks: turns resume, sessions get evicted, and vLLM preempts
-    requests. `_FakeExecutor` checks every block read. At the end nothing is left.
+    """12 sessions share too few blocks: turns resume, sessions get evicted, and vLLM preempts requests.
+    `_FakeExecutor` checks every block read. At the end nothing is left.
 
     Two ranks run it. vLLM gives a request another random id on each, and a TP forward needs both to
     schedule the same tokens in every step."""
@@ -422,9 +429,10 @@ def test_sessions_under_pressure_keep_every_token_right(tmp_path, seed) -> None:
     for _ in range(2):
         engine = _Engine(
             tmp_path,
-            num_blocks=70,
-            max_num_seqs=6,
+            num_blocks=110,
+            max_num_seqs=12,
             max_num_batched_tokens=64,
+            watermark=0.0,
             async_scheduling=seed % 2 == 0,
         )
         num_resumed_turns = _run_random_sessions(engine, random.Random(seed))
@@ -466,6 +474,20 @@ def test_sessions_idle_longest_make_room_for_waiting_requests(tmp_path) -> None:
     assert prefill == [(48, 63)]
 
 
+def test_idle_sessions_give_up_their_slots_while_a_request_runs(tmp_path) -> None:
+    engine = _Engine(tmp_path, max_num_seqs=3)
+    _run_first_turns(engine, num_sessions=3)
+
+    for i in range(2):
+        engine.add_turn(f"new{i}", _tokens(90_000 + 1000 * i, 5), _tokens(500, 30))
+    for _ in range(5):
+        engine.engine.step()
+
+    # Both new requests run together: neither waits for the other's slot.
+    assert len(engine.scheduler.running) == 2
+    assert set(engine.sessions._sessions) == {"s2", "new0", "new1"}
+
+
 def test_idle_sessions_end_when_free_blocks_run_short(tmp_path) -> None:
     engine = _Engine(tmp_path)
     _run_first_turns(engine, num_sessions=3)
@@ -490,6 +512,27 @@ def test_an_ended_session_leaves_only_right_states_in_the_prefix_cache(
 
     _, prefill = engine.run_turn("s0", history + _tokens(400, 1) + NEW_TOKENS, REPLY)
     assert prefill == [(64, 80), (80, 84)]
+
+
+def test_idle_sessions_make_room_for_a_long_prompt_while_a_request_runs(
+    tmp_path,
+) -> None:
+    """vLLM starts the 600-token prompt only when all of it fits, and 5 idle sessions hold the blocks. It
+    must not wait for the running request to end."""
+    engine = _Engine(tmp_path, num_blocks=150, max_num_batched_tokens=64)
+    for i in range(5):
+        engine.run_turn(f"s{i}", _tokens(10_000 * i, 250), REPLY, group_id=i)
+    running = engine.add_turn("running", _tokens(60_000, 20), _tokens(70_000, 100))
+    engine.engine.step()
+    assert engine.num_free_blocks < 600 // BLOCK + engine.sessions.free_floor_blocks
+
+    long_prompt = engine.add_turn("long", _tokens(80_000, 600), REPLY)
+    finished = []
+    while engine.engine.has_unfinished_requests():
+        finished += [request.request_id for request in engine.engine.step()]
+
+    assert finished == [long_prompt, running]
+    assert 0 < engine.sessions.num_evicted < 5
 
 
 def test_waiting_turns_that_hold_every_block_do_not_deadlock(tmp_path) -> None:
@@ -598,10 +641,18 @@ def test_an_image_prompt_ends_its_idle_session(tmp_path) -> None:
         arrival_time=0.0,
     )
 
-    assert not engine.sessions.add_turn(image_request, sampling_params=None)
+    assert not engine.sessions.add_turn(
+        image_request, sampling_params=None, priority=0, cache_salt="0"
+    )
 
     assert engine.sessions.num_sessions == 0
     assert engine.num_free_blocks == engine.num_free_blocks_at_start
+
+
+def test_session_requests_reject_a_second_step_in_flight(tmp_path) -> None:
+    """The second step would run a token sampled after the stop token, and the state can't drop it."""
+    with pytest.raises(ValueError, match="max_concurrent_batches=3"):
+        _Engine(tmp_path, async_scheduling_depth=3)
 
 
 def test_session_requests_reject_kv_offload() -> None:

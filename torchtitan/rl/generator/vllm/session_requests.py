@@ -14,7 +14,6 @@ from typing import Any
 
 from vllm import LLMEngine, SamplingParams
 from vllm.config import VllmConfig
-from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.metrics.stats import PrefillStats
@@ -22,6 +21,7 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 
 from torchtitan.config import Configurable
 from torchtitan.rl.generator.types import EngineRequest
+from torchtitan.rl.generator.vllm.session_kv_holder import get_free_floor_blocks
 
 
 @dataclass(slots=True)
@@ -39,13 +39,13 @@ class VLLMSessionRequests(Configurable):
     With a request per turn, the next turn starts from a cached block boundary, so it computes old
     tokens again. Example with 16-token blocks: a 50-token prompt, an 8-token reply, then 5 new tokens:
 
-        a request per turn    turn 2 computes tokens 48-63
-        one request (this)    turn 2 computes tokens 58-63
+        a request per turn    turn 2 computes tokens 48 to 62
+        one request (this)    turn 2 computes tokens 58 to 62
 
     What `add_turn` does with a prompt:
 
         history + new tokens             the session's request goes on with the new tokens
-        another text prompt              the request ends, and a new one computes the whole prompt
+        another text prompt              the request ends, and a new one starts as a request per turn does
         a prompt with images             the request ends; returns False: the caller adds an ordinary request
         the last turn still generates    returns False: the caller adds an ordinary request
 
@@ -69,27 +69,33 @@ class VLLMSessionRequests(Configurable):
         scheduler = engine.engine_core.engine_core.scheduler
         if scheduler.vllm_config.speculative_config is not None:
             raise ValueError("session requests do not support speculative decoding")
+        # A second step in flight would run a token sampled after the stop token.
+        max_concurrent_batches = scheduler.vllm_config.max_concurrent_batches
+        if max_concurrent_batches > 2:
+            raise ValueError(
+                "session requests support one step in flight when a turn ends, got "
+                f"max_concurrent_batches={max_concurrent_batches} "
+                "(async_scheduling_depth > 2 or pipeline parallel)"
+            )
         self._engine = engine
         self._scheduler: SessionScheduler = scheduler
         self._sessions: dict[str, _Session] = {}
         self.num_evicted = 0
 
-        # Blocks to keep free for the next step, as in `VLLMSessionKVHolder`: vLLM's watermark plus
-        # one prefill chunk.
-        kv_cache_manager = scheduler.kv_cache_manager
-        self._block_pool = kv_cache_manager.block_pool
-        self._num_kv_cache_groups = kv_cache_manager.num_kv_cache_groups
-        self.free_floor_blocks = kv_cache_manager.watermark_blocks + sum(
-            cdiv(scheduler.max_num_scheduled_tokens, group.block_size)
-            for group in kv_cache_manager.kv_cache_config.kv_cache_groups
-        )
+        self._kv_cache_manager = scheduler.kv_cache_manager
+        self.free_floor_blocks = get_free_floor_blocks(scheduler)
 
     @property
     def num_sessions(self) -> int:
         return len(self._sessions)
 
     def add_turn(
-        self, engine_request: EngineRequest, sampling_params: SamplingParams
+        self,
+        engine_request: EngineRequest,
+        sampling_params: SamplingParams,
+        *,
+        priority: int,
+        cache_salt: str | None,
     ) -> bool:
         """Add the session's next turn. Returns False, with nothing added, if the turn needs an
         ordinary request: its session still generates, or its prompt has images."""
@@ -98,7 +104,8 @@ class VLLMSessionRequests(Configurable):
         if session is not None and not self._is_idle(session):
             return False
 
-        # TODO: resume image prompts too: the update needs the new images' features.
+        # TODO: resume image prompts too, so their turns also compute only new tokens. vLLM's update takes
+        # the new images' features, which `VLLMEngine._prompt_to_engine_input` builds for whole prompts.
         if engine_request.prompt.images:
             if session is not None:
                 # Later prompts keep the image, so this request would never go on.
@@ -107,9 +114,8 @@ class VLLMSessionRequests(Configurable):
 
         # ======== Go on with the session's request, or start a new one ========
         prompt_token_ids = engine_request.prompt.token_ids
-        # Salt by the pinned version so a turn only reuses KV computed under that version.
-        cache_salt = str(engine_request.min_policy_version)
         input_token_ids = prompt_token_ids
+
         if session is not None:
             history = session.request.all_token_ids[:]
             continues_history = (
@@ -123,7 +129,8 @@ class VLLMSessionRequests(Configurable):
                 self._end(session_id)
                 session = None
 
-        # ======== `LLMEngine.add_request`, with `resumable` ========
+        # ======== The steps of vLLM's `LLMEngine.add_request`, with `resumable` ========
+        # Recheck them on a vLLM upgrade.
         engine = self._engine
         [engine_input] = engine.renderer.render_cmpl(
             [{"prompt_token_ids": input_token_ids, "cache_salt": cache_salt}]
@@ -134,7 +141,7 @@ class VLLMSessionRequests(Configurable):
             sampling_params,
             supported_tasks=engine.get_supported_tasks(),
             arrival_time=engine_request.arrival_time,
-            priority=max(engine_request.group_id, -1),
+            priority=priority,
             resumable=True,
         )
         if session is None:
@@ -161,8 +168,8 @@ class VLLMSessionRequests(Configurable):
         scheduler = self._scheduler
         num_running, num_waiting = scheduler.get_request_counts()
         if num_running == 0 and num_waiting > 0:
-            # vLLM refused the first waiting request for lack of blocks. If the batch just drained
-            # instead, one session ends early.
+            # Nothing runs and a request waits: vLLM had no blocks or no slot for it. The same holds for
+            # one step after the last running request ends.
             if scheduler.idle_requests:
                 self._evict_longest_idle()
             elif scheduler.kv_holding_waiting:
@@ -170,9 +177,13 @@ class VLLMSessionRequests(Configurable):
 
         # Running requests can all cross a block boundary in one step. Every request takes a slot, idle
         # ones too.
-        free_floor = self.free_floor_blocks + self._num_kv_cache_groups * num_running
+        free_floor = (
+            self.free_floor_blocks
+            + self._kv_cache_manager.num_kv_cache_groups * num_running
+            + scheduler.get_num_blocks_for_first_waiting_request()
+        )
         while scheduler.idle_requests and (
-            self._block_pool.get_num_free_blocks() < free_floor
+            self._kv_cache_manager.block_pool.get_num_free_blocks() < free_floor
             or num_running + num_waiting + len(scheduler.idle_requests)
             > scheduler.max_num_active_reqs
         ):
@@ -225,7 +236,8 @@ class SessionScheduler(Scheduler):
 
     - A turn's last token runs once. With async scheduling, the step after the stop token is already in
       flight when the turn ends. KV can take that token again; a recurrent state would count it twice.
-    - Idle requests leave the queues, which `schedule` walks on every step.
+    - Idle requests leave the queues, which `schedule` walks on every step: with 64 idle requests it takes
+      0.03 ms instead of 0.13 ms.
     - A resumed turn reports the tokens it did not compute as cached.
 
     TODO(https://github.com/vllm-project/vllm/issues/75149): vLLM runs that token twice. Drop the
@@ -246,8 +258,8 @@ class SessionScheduler(Scheduler):
         self.finish_requests(request_id, RequestStatus.FINISHED_ABORTED)
 
     def recompute_last_waiting_request(self) -> None:
-        """Free the blocks of the last waiting request that holds some. It keeps its place among the
-        waiting requests, and computes its whole prompt."""
+        """Free the blocks of the lowest-priority waiting request that holds some, so that the others can
+        start. It then waits like a new request, and starts from the prefix cache."""
         *_, request = self.kv_holding_waiting
         self.kv_holding_waiting.remove_request(request)
         self._free_request_blocks(request)
@@ -255,6 +267,26 @@ class SessionScheduler(Scheduler):
         # The worker frees the request's slot, as for a preempted request.
         self.reset_preempted_req_ids.add(request.request_id)
         self.waiting.add_request(request)
+
+    def get_num_blocks_for_first_waiting_request(self) -> int:
+        """How many blocks vLLM wants free, besides its watermark, to start the request it tries next. It
+        starts a request only when the whole prompt fits, and tries no other before that."""
+        waiting = self.kv_holding_waiting or self.waiting
+        if not waiting:
+            return 0
+        request = waiting.peek_request()
+        # The arguments of `KVCacheManager.allocate_slots`' check, without prefix cache hits.
+        return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate(
+            request_id=request.request_id,
+            num_tokens=request.num_tokens,
+            new_computed_blocks=self.kv_cache_manager.empty_kv_cache_blocks.blocks,
+            num_encoder_tokens=0,
+            total_computed_tokens=request.num_computed_tokens,
+            num_local_computed_tokens=request.num_computed_tokens,
+            num_tokens_main_model=request.num_tokens,
+            apply_admission_cap=True,
+            prefill_end=request.num_prompt_tokens,
+        )
 
     def get_num_unfinished_requests(self) -> int:
         # vLLM subtracts the idle requests from its queues, which don't hold them here.

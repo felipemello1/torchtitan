@@ -56,6 +56,10 @@ from torchtitan.rl.generator.vllm.engine import (
     VLLMEngine,
 )
 from torchtitan.rl.generator.vllm.session_kv_holder import VLLMSessionKVHolder
+from torchtitan.rl.generator.vllm.session_requests import (
+    create_session_scheduler,
+    VLLMSessionRequests,
+)
 from torchtitan.rl.generator.vllm.simple_cpu_offload_connector import (
     SimpleCPUOffloadConnector,
 )
@@ -80,6 +84,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logprobs import FlatLogprobs, Logprob
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.cache import LRUCache
+from vllm.utils.import_utils import resolve_obj_by_qualname
 
 
 class _FakeRenderer:
@@ -414,7 +419,7 @@ def test_admission_preserves_priority_arrival_time_and_shared_id(coordinate_kv_o
 
 def test_session_kv_holder_tracks_admitted_requests_and_releases_sessions():
     engine = _vllm_engine()
-    holder = Mock()
+    holder = Mock(spec=VLLMSessionKVHolder)
     engine._session_kv_holder = holder
     engine._engine.add_request = Mock(return_value="r0-internal")
     engine._engine.step = lambda: []
@@ -1033,6 +1038,23 @@ def test_simple_cpu_offload_uses_shared_coordination_without_store_settings(
         )
     else:
         holder_build.assert_not_called()
+
+
+def test_session_requests_run_on_their_own_scheduler(monkeypatch, tmp_path):
+    build = Mock()
+    monkeypatch.setattr(VLLMSessionRequests.Config, "build", build)
+    kwargs = _build_engine_kwargs(
+        monkeypatch,
+        tmp_path,
+        Generator.Config(
+            model=_MODEL_CONFIG,
+            engine=VLLMEngine.Config(session_kv_holder=VLLMSessionRequests.Config()),
+        ),
+    )
+    assert resolve_obj_by_qualname(kwargs["scheduler_cls"]) is create_session_scheduler
+    build.assert_called_once_with(
+        engine=vllm_engine_module.LLMEngine.from_engine_args.return_value
+    )
 
 
 def test_mooncake_store_requires_cache_prefix():
