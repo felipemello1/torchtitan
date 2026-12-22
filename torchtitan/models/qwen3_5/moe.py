@@ -6,7 +6,7 @@
 
 """Qwen3.5-specific MoE components."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 import spmd_types as spmd
 import torch
@@ -30,11 +30,18 @@ class SigmoidGatedFeedForward(DenseFeedForward):
     class Config(DenseFeedForward.Config):
         gate: Linear.Config
 
+        def replicate_across_tp(self) -> "TPReplicatedSigmoidGatedFeedForward.Config":
+            # slots=True rebuilds the class, which breaks zero-argument super().
+            replicated = DenseFeedForward.Config.replicate_across_tp(self)
+            return TPReplicatedSigmoidGatedFeedForward.Config(
+                **{f.name: getattr(replicated, f.name) for f in fields(replicated)}
+            )
+
     def __init__(self, config: Config):
         super().__init__(config)
         self.gate = config.gate.build()
 
-    def _gather_shared_input_and_compute_projections(
+    def _compute_input_projections(
         self, x_TD: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Gather the shared input once, then compute both input projections."""
@@ -67,11 +74,27 @@ class SigmoidGatedFeedForward(DenseFeedForward):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # w13, gate, and w2 declare their own remat regions.
-        gate_up_T2F, gate_out_T1 = self._gather_shared_input_and_compute_projections(x)
+        gate_up_T2F, gate_out_T1 = self._compute_input_projections(x)
         remat.recompute_needs_tensor(gate_up_T2F)
         out_TD = self.w2(self.activation_fn(gate_up_T2F))
         remat.recompute_needs_tensor(out_TD, gate_out_T1)
         return sigmoid_gate(gate_out_T1, out_TD)
+
+
+class TPReplicatedSigmoidGatedFeedForward(SigmoidGatedFeedForward):
+    """``SigmoidGatedFeedForward`` with all weights on every TP rank.
+
+    Each rank projects its own tokens, so the shared input is not gathered.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(SigmoidGatedFeedForward.Config):
+        pass
+
+    def _compute_input_projections(
+        self, x_TD: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.w13(x_TD), self.gate(x_TD)
 
 
 @local_compile("shared_expert_gate", is_batch_invariant=True, is_bitwise=False)
@@ -80,4 +103,4 @@ def sigmoid_gate(gate_T1: torch.Tensor, out_TD: torch.Tensor) -> torch.Tensor:
     return torch.sigmoid(gate_T1) * out_TD
 
 
-__all__ = ["SigmoidGatedFeedForward"]
+__all__ = ["SigmoidGatedFeedForward", "TPReplicatedSigmoidGatedFeedForward"]

@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 
 import torch
 import torch_remat as remat
@@ -12,7 +12,15 @@ import torch_remat as remat
 from torchtitan.models.base.module import Module
 
 from torchtitan.models.common.activation import BinaryActivationFn, SwiGLU
-from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.decoder_sharding import (
+    dense_sequence_parallel_placement,
+    replicated_state_sharding_config,
+)
+from torchtitan.models.common.linear import (
+    ColumnParallelLinear,
+    Linear,
+    RowParallelLinear,
+)
 
 # Shape suffix legend:
 #   T = token dimensions, D = model dimension, F = feed-forward hidden dimension
@@ -57,6 +65,53 @@ class DenseFeedForward(FeedForward):
         w13: Linear.Config
         w2: Linear.Config
         activation_fn: BinaryActivationFn.Config = field(default_factory=SwiGLU.Config)
+
+        def replicate_across_tp(self) -> "DenseFeedForward.Config":
+            """Return this FFN with all weights on every TP rank and no TP collectives.
+
+            The input must be token-sharded over TP (sequence parallelism).
+
+            Example, 8 tokens and TP 2:
+                self       each rank: all 8 tokens x half of the hidden units
+                returned   each rank: its own 4 tokens x all hidden units
+            """
+            # If every TP rank saw all tokens, each would compute the full weight
+            # gradient, and FSDP would add up TP copies of it.
+            sharding = self.sharding_config
+            input_shardings = None if sharding is None else sharding.input_shardings
+            if input_shardings != {"x": dense_sequence_parallel_placement()}:
+                raise ValueError(
+                    "Replicating an FFN across TP requires sequence parallelism "
+                    "(enable_sequence_parallel=True), so that its input is "
+                    f"token-sharded over TP. Got input_shardings={input_shardings}."
+                )
+
+            linears = {}
+            for name, linear, parent, _ in self.traverse(Linear.Config):
+                if parent is not self:
+                    raise ValueError(
+                        f"Cannot replicate {name!r} across TP: it is not a direct "
+                        f"field of {type(self).__qualname__}."
+                    )
+
+                if type(linear) not in (
+                    Linear.Config,
+                    ColumnParallelLinear.Config,
+                    RowParallelLinear.Config,
+                ):
+                    raise ValueError(
+                        f"Cannot replicate {name!r} across TP: "
+                        f"{type(linear).__qualname__} is not a stock Linear config. "
+                        "Replicate it before another transform converts it, or pass "
+                        "both transforms to one apply_transforms call."
+                    )
+
+                values = {f.name: getattr(linear, f.name) for f in fields(linear)}
+                values["sharding_config"] = replicated_state_sharding_config(
+                    "weight", "bias"
+                )
+                linears[name] = Linear.Config(**values)
+            return replace(self, **linears)
 
     def __init__(self, config: Config):
         super().__init__()

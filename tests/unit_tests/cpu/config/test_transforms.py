@@ -24,6 +24,7 @@ from torchtitan.config.transform import (
     MXFP8LinearTransform,
     NVFP4LinearTransform,
     QuantizationTransform,
+    ReplicateSharedExpertsTransform,
     TokenDispatcherTransform,
     transform_model_config_,
     TransformRelations,
@@ -880,6 +881,49 @@ class _StandInLinearQuantization(QuantizationTransform):
             else:
                 setattr(parent, attr, new_config)
         return model
+
+
+class TestReplicateSharedExpertsTransform(unittest.TestCase):
+    @staticmethod
+    def _model_config(**parallelism):
+        from torchtitan.models.deepseek_v3 import build_model_config
+
+        return build_model_config(
+            "debugmodel", parallelism=ParallelismConfig(**parallelism)
+        )
+
+    def test_runs_before_transforms_that_replace_linears(self):
+        for replaces_linears in (
+            AsyncTensorParallelTransform(
+                enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
+            ),
+            _StandInLinearQuantization(fqns=["shared_experts"]),
+            LoRATransform(),
+        ):
+            with self.subTest(transform=type(replaces_linears).__name__):
+                # In one call, replication runs first, whatever the list order.
+                transform_model_config_(
+                    self._model_config(),
+                    [replaces_linears, ReplicateSharedExpertsTransform()],
+                )
+
+                # In a later call, it is too late.
+                model = transform_model_config_(
+                    self._model_config(), [replaces_linears]
+                )
+                with self.assertRaisesRegex(ValueError, "not a stock Linear config"):
+                    transform_model_config_(model, [ReplicateSharedExpertsTransform()])
+
+    def test_rejects_unsupported_models(self):
+        from torchtitan.models.llama3 import build_model_config
+
+        without_sp = self._model_config(enable_sequence_parallel=False)
+        with self.assertRaisesRegex(ValueError, "requires sequence parallelism"):
+            ReplicateSharedExpertsTransform().transform(without_sp)
+
+        dense = build_model_config("debugmodel", parallelism=ParallelismConfig())
+        with self.assertRaisesRegex(ValueError, "no MoE with shared experts"):
+            ReplicateSharedExpertsTransform().transform(dense)
 
 
 class TestQuantizationAndLMHeadRelations(unittest.TestCase):

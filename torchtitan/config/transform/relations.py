@@ -19,6 +19,7 @@ from .quantization import (
     NVFP4LinearTransform,
     QuantizationTransform,
 )
+from .replicate_shared_experts import ReplicateSharedExpertsTransform
 from .token_dispatcher import TokenDispatcherTransform
 
 TransformType: TypeAlias = type[ModelConfigTransform]
@@ -44,6 +45,12 @@ _BUILTIN_PRECEDES: tuple[PrecedenceRelation, ...] = (
     # Quantization and the fp32 lm_head must target different Linears. Running
     # quantization first lets the lm_head transform reject a quantized lm_head.
     (QuantizationTransform, LMHeadFP32OutputTransform),
+    # Replicating the shared experts rebuilds their stock projections as plain
+    # Linears. It raises on a converted projection, so it runs before the transforms
+    # that convert them. Async TP skips plain Linears: they have no TP collective.
+    (ReplicateSharedExpertsTransform, AsyncTensorParallelTransform),
+    (ReplicateSharedExpertsTransform, QuantizationTransform),
+    (ReplicateSharedExpertsTransform, LoRATransform),
 )
 
 # Each pair is unordered.
