@@ -296,10 +296,14 @@ class Trainer(Configurable):
         microbatches = [
             microbatch for group in microbatch_groups for microbatch in group
         ]
-        # The training batch builder pads every microbatch to the same token count.
-        self._step_num_tokens_per_dp_rank = (
-            len(microbatches)
-            * self.config.training.num_tokens_per_microbatch_per_dp_rank
+        # Microbatches can differ in length (`TrainingBatchBuilder.Config.microbatch_pad_multiple`).
+        self._step_num_tokens_per_dp_rank = sum(
+            (
+                microbatch.fields["labels"]
+                if isinstance(microbatch, RDMAMicrobatch)
+                else microbatch.labels
+            ).shape[0]
+            for microbatch in microbatches
         )
         uses_rdma = bool(microbatches) and isinstance(microbatches[0], RDMAMicrobatch)
         if uses_rdma:

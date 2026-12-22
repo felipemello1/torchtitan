@@ -7,6 +7,7 @@
 """CPU tests for training batch builder packing (fixed-bin LPT, FFD fallback) and image microbatches."""
 
 import dataclasses
+import math
 import random
 from pathlib import Path
 
@@ -27,8 +28,15 @@ from torchtitan.models.common.attention.attention import (
 from torchtitan.models.qwen3_5 import QWEN3_5_VISION_PROCESSOR_KWARGS
 from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
 
-from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
-from torchtitan.rl.trainer.training_sample_builder import TrainingSample
+from torchtitan.rl.trainer.training_batch_builder import (
+    fill_bins,
+    TrainingBatch,
+    TrainingBatchBuilder,
+)
+from torchtitan.rl.trainer.training_sample_builder import (
+    TrainingSample,
+    TrainingSampleGroup,
+)
 
 
 def _make_samples(lengths: list[int]) -> list[TrainingSample]:
@@ -257,6 +265,143 @@ def test_packing_preserves_all_samples_and_capacity_constraints() -> None:
             for rank_samples in row
             for sample in rank_samples
         ) == list(range(len(samples)))
+
+
+def test_fill_bins_leaves_no_gap_where_first_fit_needs_another_bin() -> None:
+    assert fill_bins([4, 4, 3, 3, 3, 3], [10, 10]) == [[0, 2, 3], [1, 4, 5]]
+    # One token over capacity, or a sample longer than every bin.
+    assert fill_bins([4, 4, 4, 3, 3, 3], [10, 10]) is None
+    assert fill_bins([7], [6, 6]) is None
+
+
+def test_fill_bins_places_every_sample_of_a_nearly_full_batch() -> None:
+    rng = random.Random(0)
+    sample_lens = sorted((rng.randint(100, 1000) for _ in range(400)), reverse=True)
+    # 4 bins of 1,024 tokens, and as many of 2,048 as leave under 2% spare.
+    num_large_bins = math.ceil((1.01 * sum(sample_lens) - 4 * 1024) / 2048)
+    bin_capacities = [1024] * 4 + [2048] * num_large_bins
+
+    bins = fill_bins(sample_lens, bin_capacities)
+
+    assert bins is not None
+    assert sorted(index for bin_ in bins for index in bin_) == list(range(400))
+    for bin_, capacity in zip(bins, bin_capacities, strict=True):
+        assert sum(sample_lens[index] for index in bin_) <= capacity
+
+
+def _trained_samples(batch: TrainingBatch) -> list[list[tuple[float, ...]]]:
+    """Each packed sample's non-padding (input, label, logprob, advantage, is_loss) rows, sorted."""
+    samples = []
+    for [row] in batch.microbatch_groups:
+        for microbatch in row:
+            fields = torch.stack(
+                [
+                    microbatch.input,
+                    microbatch.labels,
+                    microbatch.generator_logprobs,
+                    microbatch.advantages,
+                    microbatch.loss_mask,
+                ],
+                dim=-1,
+            )
+            starts = (microbatch.positions == 0).nonzero()[1:].flatten().tolist()
+            for sample, is_padding in zip(
+                fields.tensor_split(starts),
+                microbatch.padding_mask.tensor_split(starts),
+                strict=True,
+            ):
+                if not is_padding.all():
+                    samples.append(
+                        [tuple(token) for token in sample[~is_padding].tolist()]
+                    )
+    return sorted(samples)
+
+
+@pytest.mark.parametrize(
+    ("lengths", "dp_degree", "config", "full_lens", "padded_lens"),
+    [
+        # [13 | 11 5], [10 6 | 9 7], [3 | 3]: two full microbatches and one of 4 tokens.
+        pytest.param(
+            [13, 11, 10, 9, 7, 6, 5, 3, 3],
+            2,
+            {},
+            [16] * 3,
+            [16, 16, 4],
+            id="last_smaller",
+        ),
+        pytest.param([8, 8] + [4] * 4, 1, {}, [16] * 2, [16, 16], id="no_padding"),
+        pytest.param(
+            [7, 7, 6, 6, 3, 3], 1, {}, [16] * 3, [16, 16], id="one_microbatch_fewer"
+        ),
+        pytest.param([16, 16, 16, 5, 3], 3, {}, [16] * 2, [16, 8], id="idle_rank"),
+        pytest.param([5], 2, {}, [16], [8], id="short_sample"),
+        pytest.param([15], 2, {}, [16], [16], id="sample_near_capacity"),
+        pytest.param(
+            [4] * 6, 1, {"max_num_documents": 2}, [16] * 3, [8] * 3, id="document_limit"
+        ),
+        pytest.param(
+            [5, 5, 3],
+            1,
+            {"per_sample_pad_multiple": 4},
+            [16] * 2,
+            [8, 12],
+            id="padded_samples",
+        ),
+    ],
+)
+def test_microbatch_pad_multiple_trains_the_same_samples_with_less_padding(
+    lengths, dp_degree, config, full_lens, padded_lens
+) -> None:
+    samples = _make_samples(lengths)
+    for index, sample in enumerate(samples):
+        num_tokens = len(sample.token_ids)
+        sample.token_ids = 100 * index + np.arange(num_tokens)
+        sample.logprobs = -np.arange(num_tokens, dtype=np.float32)
+        sample.advantage = np.full(num_tokens, index + 1, dtype=np.float32)
+        sample.loss_mask[1] = False
+    batches = []
+    for microbatch_pad_multiple in (None, 4):
+        training_batch_builder = TrainingBatchBuilder.Config(
+            microbatch_pad_multiple=microbatch_pad_multiple,
+            rdma_min_tensor_bytes=None,
+            **config,
+        ).build(
+            num_tokens_per_microbatch_per_dp_rank=16,
+            max_context_length=16,
+            num_prompts_per_train_step=1,
+            dp_degree=dp_degree,
+            pad_id=0,
+            temperature=1.0,
+            num_topk_logprobs=0,
+            replays_kept_sets=False,
+        )
+        # A group whose samples were all filtered out rides along with the next one.
+        for group_id, group_samples in enumerate([[], samples]):
+            batch, _ = training_batch_builder.add_training_samples(
+                training_sample_group=TrainingSampleGroup(
+                    group_id=group_id, training_samples=group_samples, metrics=[]
+                )
+            )
+        batches.append(batch)
+
+    full, padded = batches
+    for batch, microbatch_lens in ((full, full_lens), (padded, padded_lens)):
+        assert [
+            [len(microbatch.input) for microbatch in row]
+            for [row] in batch.microbatch_groups
+        ] == [[num_tokens] * dp_degree for num_tokens in microbatch_lens]
+        [padding_frac] = [
+            metric.value.value
+            for metric in batch.metrics
+            if metric.key == "train_batch/padding_frac"
+        ]
+        assert padding_frac == pytest.approx(
+            1 - sum(lengths) / (dp_degree * sum(microbatch_lens))
+        )
+        assert batch.group_ids == [0, 1]
+    assert _trained_samples(padded) == _trained_samples(full)
+    assert len(_trained_samples(padded)) == len(lengths)
+    assert torch.equal(padded.global_loss_token_counts, full.global_loss_token_counts)
 
 
 @pytest.mark.parametrize("pad_multiple", [1, 4, 8])

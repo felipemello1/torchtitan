@@ -807,6 +807,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                         **self.preprocess_inputs_kwargs,
                     )
                 )
+            # TODO: count the microbatch's own tokens. RL can pad one to fewer
+            # (`microbatch_pad_multiple`), but only the supervised trainer reads this count
+            # today, and Flux's labels do not hold one entry per token.
             self.ntokens_seen += (
                 self.config.training.num_tokens_per_microbatch_per_dp_rank
                 // self.parallelism_context.cp
