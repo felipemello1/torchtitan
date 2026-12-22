@@ -83,13 +83,15 @@ def swap_token_dispatcher(routed_experts_config, pad_multiple: int) -> None:
 
 def has_quantization(model_config) -> bool:
     """Check if any module in the model config has quantization applied."""
-    from .mxfp8 import MXFP8Linear
+    from .mxfp8 import MXFP8BackwardLinear, MXFP8Linear
     from .mxfp8.experts import _mxfp8_grouped_linear_cache
     from .nvfp4 import _nvfp4_grouped_linear_cache, NVFP4Linear
 
     quant_linear_types: list[type] = []
     if MXFP8Linear is not None:
         quant_linear_types.append(MXFP8Linear.Config)
+    if MXFP8BackwardLinear is not None:
+        quant_linear_types.append(MXFP8BackwardLinear.Config)
     if NVFP4Linear is not None:
         quant_linear_types.append(NVFP4Linear.Config)
 

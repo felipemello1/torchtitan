@@ -11,6 +11,7 @@ MXFP8 training can provide substantial training speedups for models where the ma
   - [FSDP-Managed Dense Weights](#fsdp-managed-dense-weights)
 - [MXFP8 for Linear Modules](#mxfp8-for-linear-modules)
   - [Input Activation Storage](#input-activation-storage)
+  - [Backward Only](#backward-only)
   - [Usage](#usage)
 - [MXFP8 for Grouped GEMMs (MoE)](#mxfp8-for-grouped-gemms-moe)
   - [Usage](#usage-1)
@@ -41,8 +42,8 @@ MXFP8 differs from standard Float8 training in its scaling approach:
   can either retain the high-precision input and quantize it columnwise in
   backward, or retain a columnwise MXFP8 operands produced in forward.
   Neither choice affects causal forward outputs.
-- **FSDP-managed dense weights**: After FSDP all-gathers a dense Linear weight
-  in BF16, TorchTitan's post-all-gather hook quantizes it with square 32x32
+- **FSDP-managed dense weights**: After FSDP all-gathers a dense `MXFP8Linear`
+  weight in BF16, TorchTitan's post-all-gather hook quantizes it with square 32x32
   scale tiles to create FPROP and DGRAD operands. FSDP owns those
   buffers, so their lifetime follows the normal reshard-after-forward and
   reshard-after-backward policies. The temporary BF16 all-gather output is
@@ -57,8 +58,8 @@ orientations.
 
 #### FSDP-Managed Dense Weights
 
-The FSDP post-all-gather hook quantizes each unsharded BF16 weight and returns
-independent MXFP8 qdata and scale tensors for FSDP to manage. There is no
+The FSDP post-all-gather hook quantizes each unsharded BF16 `MXFP8Linear` weight
+and returns independent MXFP8 qdata and scale tensors for FSDP to manage. There is no
 separate module-level or autograd-level weight cache. The unsharded tensor
 therefore follows the normal FSDP lifecycle:
 
@@ -136,6 +137,53 @@ The built-in policies currently select:
 
 All other converted linears save BF16 inputs. Trainer and GraphTrainer share
 these model policies.
+
+#### Backward Only
+
+`backward_only=True` converts the selected linears to `MXFP8BackwardLinear`
+instead of `MXFP8Linear`:
+
+| | `MXFP8Linear` | `MXFP8BackwardLinear` |
+| --- | --- | --- |
+| Forward | MXFP8 | BF16, bitwise equal to `Linear` |
+| Input and weight gradients | MXFP8 | MXFP8 |
+| Weight under FSDP | Quantized after the all-gather and cached until the reshard | Stays BF16, quantized in every backward that computes the input gradient |
+| Saved input | BF16 or MXFP8 | BF16 |
+
+Use it when the forward must match a BF16 model. For example, an RL trainer's
+logprobs must match those of a generator that serves the model in BF16:
+
+```python
+config.trainer = apply_transforms(
+    config.trainer,
+    [MXFP8LinearTransform(fqns=["feed_forward"], backward_only=True)],
+)
+```
+
+List only large projections in `fqns`: a small one can run slower than in BF16.
+Forward plus backward on one GB300 with CUDA graphs, 4,096 to 40,960 tokens,
+against `Linear`:
+
+| Layer (in x out) | Time |
+| --- | --- |
+| 4,096 x 4,096, 8,192 or 12,288 | 14% to 27% less |
+| 4,096 x 1,024 | 13% more to 4% less |
+| 1,024 x 1,024 | 17% to 30% more |
+
+These times need CUDA graphs. Without them (`disable_accelerator_graphs=True`, as
+in the RL recipes), the layer also pays CPU time to launch more kernels than
+`Linear`. Timed alone, a large layer then gains only at large microbatches. Time
+against `Linear`, lowest and highest of two runs on a shared host:
+
+| Tokens | 4,096 x 4,096 | 4,096 x 8,192 | 4,096 x 12,288 |
+| --- | --- | --- | --- |
+| 40,960 | 19% to 20% less | 24% less | 22% less |
+| 16,384 | 34% to 85% more | 5% to 13% more | 10% to 14% less |
+| 8,192 | 109% to 144% more | 21% to 68% more | 24% to 38% more |
+| 4,096 | 177% to 186% more | 107% to 108% more | 110% to 126% more |
+
+The two smaller layers take 126% to 259% more at every size. Measure your trainer
+before you turn this on.
 
 #### Usage
 

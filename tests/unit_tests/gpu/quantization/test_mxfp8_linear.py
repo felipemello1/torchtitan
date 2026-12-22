@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from functools import partial
+
 import pytest
 import torch
 import torch.nn as nn
@@ -14,8 +16,12 @@ pytest.importorskip("torchao")
 pytest.importorskip("torchao.prototype.moe_training.kernels.mxfp8")
 
 import torchtitan.quantization.mxfp8.linear as mxfp8_linear  # noqa: E402
+from torchtitan.models.common.linear import Linear  # noqa: E402
 from torchtitan.quantization._fsdp_tensor import _UnshardedFSDPTensor  # noqa: E402
-from torchtitan.quantization.mxfp8.linear import MXFP8Linear  # noqa: E402
+from torchtitan.quantization.mxfp8.linear import (  # noqa: E402
+    MXFP8BackwardLinear,
+    MXFP8Linear,
+)
 from torchtitan.quantization.mxfp8.tensor import (  # noqa: E402
     _LinearShardedTensorWithMXFP8Compute,
 )
@@ -72,6 +78,15 @@ def _make_mxfp8_linear(
             bias=bias,
             input_activation_format_for_backward=input_activation_format_for_backward,
         )
+    )
+
+
+def _make_mxfp8_backward_linear(*, bias: bool = True) -> MXFP8BackwardLinear:
+    return (
+        MXFP8BackwardLinear.Config(in_features=128, out_features=96, bias=bias)
+        .build()
+        .cuda()
+        .bfloat16()
     )
 
 
@@ -320,23 +335,28 @@ def test_mxfp8_linear_gradient_reaches_the_unsharded_tensor():
     assert linear.weight.grad.dtype == torch.bfloat16
 
 
-@pytest.mark.parametrize("input_activation_format_for_backward", ["bf16", "mxfp8"])
+_MAKE_LINEAR = pytest.mark.parametrize(
+    "make_linear",
+    [
+        partial(_make_mxfp8_linear, input_activation_format_for_backward="bf16"),
+        partial(_make_mxfp8_linear, input_activation_format_for_backward="mxfp8"),
+        _make_mxfp8_backward_linear,
+    ],
+    ids=["bf16", "mxfp8", "backward-only"],
+)
+
+
+@_MAKE_LINEAR
 @pytest.mark.parametrize("execution_mode", ["compile", "activation_checkpoint"])
-def test_mxfp8_linear_runs_outside_plain_eager(
-    execution_mode,
-    input_activation_format_for_backward,
-):
+def test_mxfp8_linear_runs_outside_plain_eager(execution_mode, make_linear):
     """Both non-eager entry points must reach the weight gradient.
 
     Each one re-enters forward in a way that can lose the saved activation
     state: compile traces it, and non-reentrant checkpointing discards it and
-    recreates it during recompute. The saved state differs per format, so both
-    formats are exercised under both.
+    recreates it during recompute. The saved state differs per format and per
+    class, so each is exercised under both.
     """
-    linear = _make_mxfp8_linear(
-        bias=False,
-        input_activation_format_for_backward=input_activation_format_for_backward,
-    )
+    linear = make_linear(bias=False)
     x = torch.randn(
         64,
         linear.in_features,
@@ -358,6 +378,26 @@ def test_mxfp8_linear_runs_outside_plain_eager(
     assert linear.weight.grad is not None
     # The gradient is a plain tensor, not the unsharded wrapper.
     assert type(linear.weight.grad) is torch.Tensor
+
+
+@_MAKE_LINEAR
+def test_mxfp8_linear_compiles_one_graph_for_all_row_counts(make_linear):
+    """A row count read as a Python int would recompile for every new count."""
+    linear = make_linear(bias=False)
+    linear.inplace_wgrad_accum = False
+    torch._dynamo.reset()
+    torch._dynamo.utils.counters.clear()
+    compiled_linear = torch.compile(linear, fullgraph=True, dynamic=True)
+
+    for num_rows in (64, 96, 160):
+        x = torch.randn(
+            num_rows, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        output = compiled_linear(x)
+        output.backward(torch.randn_like(output))
+        assert x.grad.shape == x.shape
+
+    assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == 1
 
 
 def test_mxfp8_input_activation_formats_for_backward_match():
@@ -517,10 +557,10 @@ def test_fsdp_hooks_support_a_non_zero_shard_dim():
 
 
 def _make_mxfp8_linear_for_wgrad_accum(
-    num_linears: int, grad_dtype: torch.dtype
-) -> MXFP8Linear:
+    linear_cls: type[Linear], num_linears: int, grad_dtype: torch.dtype
+) -> Linear:
     linear = (
-        MXFP8Linear.Config(
+        linear_cls.Config(
             in_features=128,
             out_features=64,
             num_linears=num_linears,
@@ -530,7 +570,8 @@ def _make_mxfp8_linear_for_wgrad_accum(
         .cuda()
         .bfloat16()
     )
-    linear = _install_unsharded_weight(linear)
+    if linear_cls is MXFP8Linear:
+        linear = _install_unsharded_weight(linear)
     # Stand in for FSDP setting the unsharded parameter's grad_dtype to the
     # reduce dtype.
     linear.weight.grad_dtype = grad_dtype
@@ -541,12 +582,16 @@ _GRAD_DTYPES = pytest.mark.parametrize(
     "grad_dtype", [torch.bfloat16, torch.float32], ids=["bf16-grad", "fp32-grad"]
 )
 _NUM_LINEARS = pytest.mark.parametrize("num_linears", [1, 2], ids=["single", "stacked"])
+_LINEAR_CLASSES = pytest.mark.parametrize(
+    "linear_cls", [MXFP8Linear, MXFP8BackwardLinear], ids=["full", "backward-only"]
+)
 
 
 @_GRAD_DTYPES
 @_NUM_LINEARS
+@_LINEAR_CLASSES
 def test_mxfp8_fused_wgrad_accum_folds_into_the_running_gradient(
-    monkeypatch, num_linears, grad_dtype
+    monkeypatch, linear_cls, num_linears, grad_dtype
 ):
     """A later backward accumulates into the existing .grad in place.
 
@@ -554,7 +599,7 @@ def test_mxfp8_fused_wgrad_accum_folds_into_the_running_gradient(
     reattach the same buffer rather than copy it.
     """
     torch.manual_seed(0)
-    linear = _make_mxfp8_linear_for_wgrad_accum(num_linears, grad_dtype)
+    linear = _make_mxfp8_linear_for_wgrad_accum(linear_cls, num_linears, grad_dtype)
     x = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
     grad_out = torch.randn(
         64, num_linears * 64, device="cuda", dtype=torch.bfloat16
@@ -591,7 +636,10 @@ def test_mxfp8_fused_wgrad_accum_folds_into_the_running_gradient(
 
 @_GRAD_DTYPES
 @_NUM_LINEARS
-def test_mxfp8_fused_wgrad_accum_matches_ordinary_accumulation(num_linears, grad_dtype):
+@_LINEAR_CLASSES
+def test_mxfp8_fused_wgrad_accum_matches_ordinary_accumulation(
+    linear_cls, num_linears, grad_dtype
+):
     """Fused accumulation must match separately materialized contributions.
 
     Folding the second contribution into the first buffer changes scheduling,
@@ -611,13 +659,13 @@ def test_mxfp8_fused_wgrad_accum_matches_ordinary_accumulation(num_linears, grad
         grads = [grad.squeeze(1) for grad in grads]
 
     torch.manual_seed(1)
-    linear = _make_mxfp8_linear_for_wgrad_accum(num_linears, grad_dtype)
+    linear = _make_mxfp8_linear_for_wgrad_accum(linear_cls, num_linears, grad_dtype)
     for x, grad_out in zip(inputs, grads, strict=True):
         linear(x).backward(grad_out)
     fused = linear.weight.grad.float()
 
     torch.manual_seed(1)
-    linear = _make_mxfp8_linear_for_wgrad_accum(num_linears, grad_dtype)
+    linear = _make_mxfp8_linear_for_wgrad_accum(linear_cls, num_linears, grad_dtype)
     contributions = []
     for x, grad_out in zip(inputs, grads, strict=True):
         linear.weight.grad = None
@@ -627,3 +675,75 @@ def test_mxfp8_fused_wgrad_accum_matches_ordinary_accumulation(num_linears, grad
 
     relative_error = (fused - ordinary).norm() / ordinary.norm()
     assert relative_error < 1e-2, f"relative L2 error {relative_error:.5f}"
+
+
+@_NUM_LINEARS
+@pytest.mark.parametrize("num_rows", [37, 64])
+@pytest.mark.parametrize("bias", [False, True])
+def test_mxfp8_backward_linear_matches_linear_forward_and_mxfp8_linear_gradients(
+    num_linears, num_rows, bias
+):
+    """One layer, two bitwise references: ``Linear`` forward, ``MXFP8Linear`` backward."""
+    dims = dict(in_features=128, out_features=96, num_linears=num_linears, bias=bias)
+    linear, bf16_reference, mxfp8_reference = (
+        linear_cls.Config(**dims).build().cuda().bfloat16()
+        for linear_cls in (MXFP8BackwardLinear, Linear, MXFP8Linear)
+    )
+    # Load before the unshard: an unsharded weight has no storage to copy into.
+    bf16_reference.load_state_dict(linear.state_dict())
+    mxfp8_reference.load_state_dict(linear.state_dict())
+    _install_unsharded_weight(mxfp8_reference)
+
+    x = torch.randn(
+        num_rows, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    x_reference = x.detach().clone().requires_grad_()
+    output = linear(x)
+    grad_out = torch.randn_like(output)
+    output.backward(grad_out)
+    mxfp8_reference(x_reference).backward(grad_out)
+
+    assert torch.equal(output, bf16_reference(x))
+    assert torch.equal(x.grad, x_reference.grad)
+    for name, parameter in linear.named_parameters():
+        assert torch.equal(
+            parameter.grad, mxfp8_reference.get_parameter(name).grad
+        ), name
+
+
+@pytest.mark.parametrize(
+    ("input_requires_grad", "weight_requires_grad", "num_weight_quantizations"),
+    [(True, False, 1), (False, True, 0)],
+    ids=["frozen-weight", "no-input-gradient"],
+)
+def test_mxfp8_backward_linear_computes_only_the_requested_gradient(
+    monkeypatch, input_requires_grad, weight_requires_grad, num_weight_quantizations
+):
+    """Only DGRAD reads the weight, so a backward without it skips the quantization."""
+    linear = _make_mxfp8_backward_linear(bias=False)
+    x = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
+    grad_out = torch.randn(64, 96, device="cuda", dtype=torch.bfloat16)
+    x_reference = x.clone().requires_grad_()
+    linear(x_reference).backward(grad_out)
+    weight_grad_reference = linear.weight.grad
+    linear.weight.grad = None
+
+    original_quantize_weight = mxfp8_linear._quantize_mxfp8_weight
+    quantized_shapes = []
+
+    def record_quantize_weight(weight_NK):
+        quantized_shapes.append(weight_NK.shape)
+        return original_quantize_weight(weight_NK)
+
+    monkeypatch.setattr(mxfp8_linear, "_quantize_mxfp8_weight", record_quantize_weight)
+    x.requires_grad_(input_requires_grad)
+    linear.weight.requires_grad_(weight_requires_grad)
+    linear(x).backward(grad_out)
+
+    assert len(quantized_shapes) == num_weight_quantizations
+    if input_requires_grad:
+        assert torch.equal(x.grad, x_reference.grad)
+        assert linear.weight.grad is None
+    else:
+        assert x.grad is None
+        assert torch.equal(linear.weight.grad, weight_grad_reference)

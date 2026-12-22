@@ -22,7 +22,11 @@ from torchtitan.models.common.linear import (
     RowParallelLinear,
 )
 from torchtitan.models.common.moe import RoutedExperts
-from torchtitan.quantization.mxfp8 import _mxfp8_linear_import_error, MXFP8Linear
+from torchtitan.quantization.mxfp8 import (
+    _mxfp8_linear_import_error,
+    MXFP8BackwardLinear,
+    MXFP8Linear,
+)
 from torchtitan.quantization.mxfp8.experts import _get_mxfp8_grouped_linear_cls
 from torchtitan.quantization.nvfp4 import _get_nvfp4_grouped_linear_cls, NVFP4Linear
 from torchtitan.quantization.utils import get_quantized_linear, swap_token_dispatcher
@@ -109,7 +113,7 @@ def _torchao_nightly_install_command() -> str:
 
 @dataclass(kw_only=True, slots=True)
 class MXFP8LinearTransform(QuantizationTransform):
-    """Replace matching Linear.Config with MXFP8Linear.Config."""
+    """Replace matching Linear.Config with an MXFP8 one; ``backward_only`` picks which."""
 
     fqns: list[str] = field(default_factory=list)
     """
@@ -146,15 +150,33 @@ class MXFP8LinearTransform(QuantizationTransform):
     with this list.
     """
 
+    backward_only: bool = False
+    """Which class each matching Linear becomes.
+
+    False: ``MXFP8Linear``. Forward and backward run in MXFP8, and FSDP
+           quantizes the weight once per unshard.
+    True:  ``MXFP8BackwardLinear``. The forward is bitwise equal to ``Linear``'s
+           and only the backward runs in MXFP8. Every backward quantizes the
+           weight again. List only large projections in ``fqns``: a small one,
+           or any layer at low token counts without CUDA graphs, can run slower
+           than in BF16.
+    """
+
     def __post_init__(self) -> None:
         if any(not fqn for fqn in self.linears_saving_inputs_for_backward_in_mxfp8):
             raise ValueError(
                 "MXFP8 linears_saving_inputs_for_backward_in_mxfp8 cannot "
                 "contain an empty FQN selector."
             )
+        if self.backward_only and self.linears_saving_inputs_for_backward_in_mxfp8:
+            raise ValueError(
+                "MXFP8 backward_only=True always saves BF16 inputs, so "
+                "linears_saving_inputs_for_backward_in_mxfp8 must be empty; got "
+                f"{self.linears_saving_inputs_for_backward_in_mxfp8}."
+            )
 
     def transform(self, model):
-        if MXFP8Linear is None:
+        if MXFP8Linear is None or MXFP8BackwardLinear is None:
             raise ImportError(
                 "MXFP8 linear layers need torchao's 32x32 swizzled cast "
                 "kernels, which are not in any release up to v0.18.0, so a "
@@ -198,11 +220,17 @@ class MXFP8LinearTransform(QuantizationTransform):
         mxfp8_fqns = {
             fqn for fqn in target_fqns if any(selector in fqn for selector in selectors)
         }
+        quantized_cls = MXFP8BackwardLinear if self.backward_only else MXFP8Linear
         for fqn, config, parent, attr in targets:
             _validate_quantizable_linear(config, fqn)
             owner = config._owner
             assert owner is not None and issubclass(owner, Linear)
-            config_cls = get_quantized_linear(MXFP8Linear, owner).Config
+            config_cls = get_quantized_linear(quantized_cls, owner).Config
+            saved_input_kwargs = {}
+            if not self.backward_only:
+                saved_input_kwargs["input_activation_format_for_backward"] = (
+                    "mxfp8" if fqn in mxfp8_fqns else "bf16"
+                )
             new_config = config_cls(
                 in_features=config.in_features,
                 out_features=config.out_features,
@@ -210,10 +238,8 @@ class MXFP8LinearTransform(QuantizationTransform):
                 bias=config.bias,
                 param_init=config.param_init,
                 sharding_config=config.sharding_config,
-                input_activation_format_for_backward=(
-                    "mxfp8" if fqn in mxfp8_fqns else "bf16"
-                ),
                 inplace_wgrad_accum=config.inplace_wgrad_accum,
+                **saved_input_kwargs,
             )
             if parent is None:
                 model = new_config
@@ -225,7 +251,8 @@ class MXFP8LinearTransform(QuantizationTransform):
         num_mxfp8 = len(mxfp8_fqns)
         num_bf16 = len(targets) - num_mxfp8
         logger.info(
-            "Converted Linear layers to MXFP8Linear with saved input activation "
+            f"Converted Linear layers to {quantized_cls.__name__} "
+            f"(backward_only={self.backward_only}) with saved input activation "
             f"formats: {num_bf16} bf16, {num_mxfp8} mxfp8"
         )
         logger.debug(f"Linears saving MXFP8 input activations: {sorted(mxfp8_fqns)}")

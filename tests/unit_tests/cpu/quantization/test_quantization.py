@@ -47,7 +47,7 @@ from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.common.moe import RoutedExperts
 from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.models.gpt_oss.moe import GptOssGroupedLinear
-from torchtitan.quantization import MXFP8Linear, NVFP4Linear
+from torchtitan.quantization import MXFP8BackwardLinear, MXFP8Linear, NVFP4Linear
 from torchtitan.quantization.mxfp8.experts import _get_mxfp8_grouped_linear_cls
 from torchtitan.quantization.nvfp4.experts import _get_nvfp4_grouped_linear_cls
 from torchtitan.quantization.utils import get_quantized_linear, has_quantization
@@ -132,6 +132,7 @@ def test_mxfp8_transform_rejects_router_gate(monkeypatch):
         transform.transform(_router_config_for_quantization(128))
 
 
+@pytest.mark.parametrize("backward_only", [False, True])
 @pytest.mark.parametrize(
     ("config_cls", "parallel_cls"),
     [
@@ -140,16 +141,18 @@ def test_mxfp8_transform_rejects_router_gate(monkeypatch):
     ],
 )
 def test_mxfp8_transform_preserves_tensor_parallel_role(
-    monkeypatch, config_cls, parallel_cls
+    monkeypatch, config_cls, parallel_cls, backward_only
 ):
     if MXFP8Linear is None:
         pytest.skip("torchao MXFP8Linear is unavailable")
     monkeypatch.setattr(quantization_transform, "has_cuda_capability", lambda *_: True)
-    transform = MXFP8LinearTransform()
+    transform = MXFP8LinearTransform(backward_only=backward_only)
     converted = transform.transform(config_cls(in_features=128, out_features=128))
 
     assert converted._owner is not None
-    assert issubclass(converted._owner, MXFP8Linear)
+    assert issubclass(
+        converted._owner, MXFP8BackwardLinear if backward_only else MXFP8Linear
+    )
     assert issubclass(converted._owner, parallel_cls)
 
 
@@ -468,6 +471,8 @@ def test_qwen3_recipes_resolve(monkeypatch, recipe):
             "fused_binary_activation",
             "rope",
             "fp32_to_bf16_split",
+            "score_scale",
+            "residual_sum_and_norm",
         ]
 
 
@@ -778,6 +783,14 @@ def test_mxfp8_transform_rejects_empty_saved_input_fqn():
         )
 
 
+def test_mxfp8_transform_backward_only_rejects_mxfp8_saved_inputs():
+    with pytest.raises(ValueError, match=r"must be empty; got \['w2'\]"):
+        MXFP8LinearTransform(
+            backward_only=True,
+            linears_saving_inputs_for_backward_in_mxfp8=["w2"],
+        )
+
+
 @pytest.mark.parametrize(
     "config_factory, mxfp8_fqns",
     [
@@ -1072,3 +1085,88 @@ def test_deepseek_nvfp4_recipes_preserve_quantization_and_routing(
             assert routed.token_dispatcher.non_blocking_capacity_factor == (
                 0.1875 if recipe == "deepseek_v3_16b_nvfp4_ffn_mxfp8_attn" else 0.03125
             )
+
+
+def test_mxfp8_transform_backward_only_converts_matching_fqns(monkeypatch):
+    if MXFP8Linear is None:
+        pytest.skip("torchao MXFP8Linear is unavailable")
+    monkeypatch.setattr(quantization_transform, "has_cuda_capability", lambda *_: True)
+
+    converted = MXFP8LinearTransform(fqns=["w2"], backward_only=True).transform(
+        _dense_feed_forward_config()
+    )
+
+    assert type(converted.w2) is MXFP8BackwardLinear.Config
+    assert type(converted.w13) is Linear.Config
+    assert has_quantization(converted)
+
+
+def test_mxfp8_backward_linear_rejects_unsupported_shapes_and_dtypes():
+    if MXFP8Linear is None:
+        pytest.skip("torchao MXFP8Linear is unavailable")
+    with pytest.raises(ValueError, match="in_features divisible by 32"):
+        MXFP8BackwardLinear.Config(in_features=127, out_features=128)
+    with pytest.raises(ValueError, match="out_features divisible by 32"):
+        MXFP8BackwardLinear.Config(in_features=128, out_features=127)
+
+    linear = MXFP8BackwardLinear.Config(in_features=128, out_features=32).build()
+    input = torch.randn(4, 128)
+    with pytest.raises(ValueError, match="requires BF16 activations and weights"):
+        linear(input)
+
+    # TP 2 leaves each rank 16 of the 32 output features.
+    local_weight = linear.weight.bfloat16()[:16]
+    with pytest.raises(ValueError, match="local out_features divisible by 32; got 16"):
+        linear._linear(input.bfloat16(), local_weight.detach(), None)
+
+
+@pytest.mark.parametrize("num_linears", [1, 2])
+@pytest.mark.parametrize("bias", [False, True])
+def test_mxfp8_backward_linear_forward_is_bitwise_equal_to_linear(num_linears, bias):
+    if MXFP8Linear is None:
+        pytest.skip("torchao MXFP8Linear is unavailable")
+    dims = dict(in_features=64, out_features=32, num_linears=num_linears, bias=bias)
+    reference = Linear.Config(**dims).build().bfloat16()
+    linear = MXFP8BackwardLinear.Config(**dims).build().bfloat16()
+    linear.load_state_dict(reference.state_dict())
+    input = torch.randn(19, 64, dtype=torch.bfloat16)
+
+    assert torch.equal(linear(input), reference(input))
+    # FSDP hands forward BF16 storage only for a plain parameter.
+    assert type(linear.weight.data) is torch.Tensor
+
+
+@pytest.mark.parametrize(
+    ("input_requires_grad", "weight_requires_grad", "expected_saved"),
+    [
+        (True, True, ["input", "weight"]),
+        (True, False, ["weight"]),
+        (False, True, ["input"]),
+    ],
+    ids=["both-gradients", "frozen-weight", "no-input-gradient"],
+)
+def test_mxfp8_backward_linear_saves_only_what_backward_reads(
+    input_requires_grad, weight_requires_grad, expected_saved
+):
+    """A frozen weight (LoRA's base) must not keep the BF16 input alive until backward."""
+    if MXFP8Linear is None:
+        pytest.skip("torchao MXFP8Linear is unavailable")
+    linear = (
+        MXFP8BackwardLinear.Config(in_features=64, out_features=32).build().bfloat16()
+    )
+    linear.weight.requires_grad_(weight_requires_grad)
+    input = torch.randn(96, 64, dtype=torch.bfloat16, requires_grad=input_requires_grad)
+    name_by_storage = {
+        input.untyped_storage()._cdata: "input",
+        linear.weight.untyped_storage()._cdata: "weight",
+    }
+    saved = []
+
+    def pack_hook(tensor):
+        saved.append(name_by_storage[tensor.untyped_storage()._cdata])
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack_hook, lambda tensor: tensor):
+        linear(input)
+
+    assert saved == expected_saved

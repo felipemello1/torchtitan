@@ -6,11 +6,12 @@
 
 """Quantized module and tensor building blocks."""
 
-from .mxfp8 import MXFP8Linear
+from .mxfp8 import MXFP8BackwardLinear, MXFP8Linear
 from .nvfp4 import NVFP4Linear
 
 
 __all__ = [
+    "MXFP8BackwardLinear",
     "MXFP8Linear",
     "NVFP4Linear",
 ]
