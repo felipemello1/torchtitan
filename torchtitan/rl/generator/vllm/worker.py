@@ -107,6 +107,34 @@ class TorchTitanCudaGraphManager(ModelCudaGraphManager):
 class TorchTitanGPUModelRunner(GPUModelRunner):
     """vLLM's V2 runner with FULL decode graphs next to FULL mixed graphs."""
 
+    def profile_run(self, randomize_inputs: bool = False) -> None:
+        """Run vLLM's profile step, then one with half its tokens, so Inductor tunes on a large step.
+
+        1. A compiled region gets static kernels at its first token count, and dynamic-shape
+           kernels at its second.
+        2. Inductor times a dynamic kernel's launch configs once, on that second step.
+        3. vLLM's own second step has 2 tokens per sequence. On few tokens, a config that is slow
+           on large steps can win.
+        4. Inductor's on-disk cache keeps the choice, so only a start with an empty cache tunes.
+
+        Example, token counts in startup order at max_num_batched_tokens=4096:
+
+            max_num_seqs=64      vLLM: 4096, 128, 64, ...       with this step: 4096, 2048, 128, ...
+            max_num_seqs=1024    vLLM: 4096, 2048, 1024, ...    with this step: the same
+        """
+        super().profile_run(randomize_inputs=randomize_inputs)
+
+        # TODO: drop this step once Inductor tunes fused dynamic-shape kernels per size range. Its
+        # `multi_kernel_hints` does that only for template kernels such as matmul.
+        if self.max_num_tokens > 1:
+            # Like vLLM's profile step, it skips attention: there is no KV cache yet.
+            self._dummy_run(
+                self.max_num_tokens // 2,
+                skip_attn=True,
+                is_profile=True,
+                randomize_inputs=randomize_inputs,
+            )
+
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, is_profiling: bool = False, **kwargs
     ) -> None:
