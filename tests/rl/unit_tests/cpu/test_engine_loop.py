@@ -52,6 +52,7 @@ from torchtitan.rl.generator.types import (
     RequestMetricsInputs,
     RequestSampling,
 )
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import Prompt
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
 from torchtitan.rl.routing.strategies import (
@@ -951,6 +952,9 @@ def test_generate_endpoint_queues_the_request_with_its_sampling(
             _TIMEOUT_S,
         )
         assert completion.request_id == "r1"
+        # The fake engine reports no cached tokens, so the whole prompt is uncached.
+        metrics = m.MetricsProcessor._aggregate_metrics(completion.metrics)
+        assert metrics["generator/num_uncached_tokens/mean"] == 3
         [request] = admitted
         assert request.prompt.token_ids == [1, 2, 3]
         assert request.sampling is sampling

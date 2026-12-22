@@ -63,7 +63,7 @@ class MetricsProcessor(Configurable):
                 "generator/inter_token_latency_ms/mean",
                 "generator/queue_time_ms/mean",
                 "generator/decode_time_ms/mean",
-                "generator/num_cached_tokens/mean",
+                "generator/num_uncached_tokens/mean",
                 # --- learning signals (not perf, but you want them in the same glance) ---
                 "loss/mean",
                 "rollout_reward/_mean",

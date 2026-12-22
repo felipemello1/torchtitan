@@ -115,13 +115,15 @@ class RequestDispatcher:
         self,
         request_id: str,
         reply: concurrent.futures.Future[Completion],
+        *,
+        num_prompt_tokens: int,
     ) -> None:
         """RANK 0: register a generation taken off the queue, whose ``reply`` is resolved with
         ``request_id``'s completion."""
         if request_id in self._rank0_outstanding_generations:
             raise AssertionError(f"request_id {request_id!r} is already in flight")
         self._rank0_outstanding_generations[request_id] = OutstandingGeneration(
-            reply=reply
+            reply=reply, num_prompt_tokens=num_prompt_tokens
         )
 
     def rank0_num_outstanding_generations(self) -> int:
@@ -264,7 +266,9 @@ class RequestDispatcher:
             )
             generation = self._rank0_outstanding_generations.pop(finished.request_id)
 
-            metrics = _prepare_generation_request_metrics(finished.metrics_inputs)
+            metrics = _prepare_generation_request_metrics(
+                finished.metrics_inputs, num_prompt_tokens=generation.num_prompt_tokens
+            )
             for metric_type in [m.Max, m.Mean]:
                 metrics.append(
                     m.Metric(
@@ -346,6 +350,7 @@ class OutstandingGeneration:
     the `Completion`, and what it needs to build that `Completion`."""
 
     reply: concurrent.futures.Future[Completion]
+    num_prompt_tokens: int
     min_policy_version: int = field(init=False)
     """Policy version the request was admitted (sampled) under; the max is read at finish (see `Completion`)."""
 
@@ -366,7 +371,9 @@ class _RejectedRequests:
     requests: list[tuple[str, Exception]]
 
 
-def _prepare_generation_request_metrics(inputs: RequestMetricsInputs) -> list[m.Metric]:
+def _prepare_generation_request_metrics(
+    inputs: RequestMetricsInputs, *, num_prompt_tokens: int
+) -> list[m.Metric]:
     """Prepare per-request generation metrics from the raw inputs.
 
     Each key describes this request only; validation renames every `generator/*` key it carries.
@@ -391,6 +398,13 @@ def _prepare_generation_request_metrics(inputs: RequestMetricsInputs) -> list[m.
     metric_values: dict[str, float] = {}
     if inputs.num_cached_tokens is not None:
         metric_values["generator/num_cached_tokens"] = inputs.num_cached_tokens
+
+        # Prompt tokens the request's first prefill computed; a second prefill after a
+        # preemption is not counted. A jump in a multi-turn rollout means a turn could not
+        # reuse its earlier turns' KV (evicted, reset, or the history was edited).
+        metric_values["generator/num_uncached_tokens"] = (
+            num_prompt_tokens - inputs.num_cached_tokens
+        )
 
     if inputs.has_stats:
         metric_values["generator/queue_time_ms"] = (
