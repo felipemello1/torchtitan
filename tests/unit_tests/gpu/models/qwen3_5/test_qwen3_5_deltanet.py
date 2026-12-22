@@ -154,6 +154,7 @@ class ReferenceGatedDeltaKernel(nn.Module):
         beta_TH: torch.Tensor,
         *,
         cu_seqlens: torch.Tensor | None = None,
+        shared_prefix: None = None,
     ) -> torch.Tensor:
         if xq_THK.shape[1] != xv_THV.shape[1]:
             assert xv_THV.shape[1] % xq_THK.shape[1] == 0
