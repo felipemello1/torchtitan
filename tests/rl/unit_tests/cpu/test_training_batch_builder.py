@@ -274,12 +274,23 @@ def test_fill_bins_leaves_no_gap_where_first_fit_needs_another_bin() -> None:
     assert fill_bins([7], [6, 6]) is None
 
 
-def test_fill_bins_places_every_sample_of_a_nearly_full_batch() -> None:
+def test_fill_bins_stops_at_the_sample_limit() -> None:
+    assert fill_bins([2] * 6, [12, 12]) == [[0, 1, 2, 3, 4, 5], []]
+    assert fill_bins([2] * 6, [12, 12], max_samples_per_bin=3) == [
+        [0, 1, 2],
+        [3, 4, 5],
+    ]
+    assert fill_bins([2] * 7, [12, 12], max_samples_per_bin=3) is None
+
+
+# About 4 and 60 samples per bin.
+@pytest.mark.parametrize("large_capacity", [2048, 32768])
+def test_fill_bins_places_every_sample_of_a_nearly_full_batch(large_capacity) -> None:
     rng = random.Random(0)
     sample_lens = sorted((rng.randint(100, 1000) for _ in range(400)), reverse=True)
-    # 4 bins of 1,024 tokens, and as many of 2,048 as leave under 2% spare.
-    num_large_bins = math.ceil((1.01 * sum(sample_lens) - 4 * 1024) / 2048)
-    bin_capacities = [1024] * 4 + [2048] * num_large_bins
+    # 4 bins of 1,024 tokens, and as few large ones as leave at least 1% spare.
+    num_large_bins = math.ceil((1.01 * sum(sample_lens) - 4 * 1024) / large_capacity)
+    bin_capacities = [1024] * 4 + [large_capacity] * num_large_bins
 
     bins = fill_bins(sample_lens, bin_capacities)
 
@@ -320,7 +331,6 @@ def _trained_samples(batch: TrainingBatch) -> list[list[tuple[float, ...]]]:
 @pytest.mark.parametrize(
     ("lengths", "dp_degree", "config", "full_lens", "padded_lens"),
     [
-        # [13 | 11 5], [10 6 | 9 7], [3 | 3]: two full microbatches and one of 4 tokens.
         pytest.param(
             [13, 11, 10, 9, 7, 6, 5, 3, 3],
             2,
@@ -402,6 +412,60 @@ def test_microbatch_pad_multiple_trains_the_same_samples_with_less_padding(
     assert _trained_samples(padded) == _trained_samples(full)
     assert len(_trained_samples(padded)) == len(lengths)
     assert torch.equal(padded.global_loss_token_counts, full.global_loss_token_counts)
+
+
+@pytest.mark.parametrize(
+    ("config", "num_pp_microbatches", "error"),
+    [
+        ({"microbatch_pad_multiple": 5}, 1, r"\(5\) must divide"),
+        ({"microbatch_pad_multiple": 4}, 2, "needs num_pp_microbatches=1, got 2"),
+        ({"microbatch_pad_multiple": 1, "num_mtp_layers": 2}, 1, "at least num_mtp"),
+    ],
+)
+def test_microbatch_pad_multiple_rejects_lengths_that_cannot_train(
+    config, num_pp_microbatches, error
+) -> None:
+    with pytest.raises(ValueError, match=error):
+        TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None, **config).build(
+            num_tokens_per_microbatch_per_dp_rank=16,
+            max_context_length=16,
+            num_prompts_per_train_step=1,
+            dp_degree=1,
+            num_pp_microbatches=num_pp_microbatches,
+            pad_id=0,
+            temperature=1.0,
+            num_topk_logprobs=0,
+            replays_kept_sets=False,
+        )
+
+
+def test_ranks_take_turns_at_the_heaviest_repacked_bin() -> None:
+    training_batch_builder = TrainingBatchBuilder.Config(
+        microbatch_pad_multiple=4, rdma_min_tensor_bytes=None
+    ).build(
+        num_tokens_per_microbatch_per_dp_rank=16,
+        max_context_length=16,
+        num_prompts_per_train_step=1,
+        dp_degree=2,
+        pad_id=0,
+        temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
+    )
+
+    grid = training_batch_builder._assign_training_samples_to_microbatches(
+        _make_samples([13, 11, 10, 9, 7, 6, 5, 3, 3])
+    )
+
+    assert [
+        [[len(sample.token_ids) - 1 for sample in samples] for samples in row]
+        for row in grid
+    ] == [[[13], [11, 5]], [[9, 7], [10, 6]], [[3], [3]]]
+    full_bin_workloads = [
+        [training_batch_builder._attention_workload(samples) for samples in row]
+        for row in grid[:2]
+    ]
+    assert full_bin_workloads == [[178, 146], [130, 136]]
 
 
 @pytest.mark.parametrize("pad_multiple", [1, 4, 8])
@@ -693,9 +757,15 @@ def test_placeholder_count_must_match_the_grid(image_paths) -> None:
         training_batch_builder._pack_training_samples([_image_sample(0, [(image, placeholder)], 12)])
 
 
-def test_packing_keeps_samples_of_an_image_together(image_paths) -> None:
-    # Two groups of three samples, one image per group: each group fits one microbatch.
-    training_batch_builder = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
+@pytest.mark.parametrize("microbatch_pad_multiple", [None, 4])
+def test_packing_keeps_samples_of_an_image_together(
+    image_paths, microbatch_pad_multiple
+) -> None:
+    # Two groups of three samples, one image per group: each group fits one microbatch. Splitting
+    # the groups would pad the microbatch to 56 tokens instead of 60.
+    training_batch_builder = TrainingBatchBuilder.Config(
+        microbatch_pad_multiple=microbatch_pad_multiple, rdma_min_tensor_bytes=None
+    ).build(
         num_tokens_per_microbatch_per_dp_rank=64,
         max_context_length=64,
         num_prompts_per_train_step=1,
@@ -710,7 +780,7 @@ def test_packing_keeps_samples_of_an_image_together(image_paths) -> None:
     samples = []
     for group, image in enumerate(images):
         samples += [
-            _image_sample(3 * group + index, [image], 18 + index * 2 - group)
+            _image_sample(3 * group + index, [image], 18 + index * 2 - 4 * group)
             for index in range(3)
         ]
 

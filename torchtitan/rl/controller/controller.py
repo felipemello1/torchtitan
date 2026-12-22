@@ -546,7 +546,16 @@ class Controller(Configurable):
                         "accelerator graphs do not support. Set it to None, or set "
                         "pipeline_parallel_degree=1 and disable_accelerator_graphs=True."
                     )
-                # The trainer splits each microbatch evenly over TP and CP ranks, then over loss chunks.
+                num_tokens = self.trainer.training.num_tokens_per_microbatch_per_dp_rank
+                if num_tokens % pad_multiple:
+                    raise ValueError(
+                        "async_loop.training_batch_builder.microbatch_pad_multiple "
+                        f"({pad_multiple}) must divide "
+                        "trainer.training.num_tokens_per_microbatch_per_dp_rank "
+                        f"({num_tokens})."
+                    )
+                # TP ranks (sequence parallel, Dist-MoE), CP ranks and loss chunks each split tokens
+                # evenly. A multiple of their product always works.
                 loss = self.trainer.loss
                 num_token_splits = (
                     parallelism.tensor_parallel_degree

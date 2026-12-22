@@ -224,22 +224,23 @@ _DTYPES: dict[str, torch.dtype] = {
     "advantages": torch.float32,
 }
 
-# Samples each bin of `fill_bins` chooses from. More make packing slower and barely cut padding.
-_MAX_CANDIDATES_PER_BIN = 32
-
 
 def fill_bins(
-    sample_lens: list[int], bin_capacities: list[int]
+    sample_lens: list[int],
+    bin_capacities: list[int],
+    *,
+    max_samples_per_bin: int | None = None,
 ) -> list[list[int]] | None:
     """Split samples over bins and leave every bin nearly full; None if some sample is left over.
 
-    The spare tokens (capacity minus samples) are shared equally: each bin may leave a gap of at
-    most its share. Of the sets of samples that do, a bin takes the one with the longest samples,
-    because short samples are the easiest to place later.
+    Each bin may leave a gap up to an equal share of the spare tokens (capacity minus samples), or
+    its smallest reachable gap if that is larger. It takes the longest samples that keep such a gap
+    reachable, because short samples are the easiest to place later.
 
     Args:
         sample_lens: Tokens of each sample, longest first.
         bin_capacities: Tokens each bin can hold.
+        max_samples_per_bin: None for no limit.
 
     Returns:
         Each bin's indices into ``sample_lens``.
@@ -254,11 +255,18 @@ def fill_bins(
     num_spare_tokens = sum(bin_capacities) - sum(sample_lens)
     bins: list[list[int]] = []
     for bin_index, capacity in enumerate(bin_capacities):
-        if num_spare_tokens < 0:
+        num_bins_left = len(bin_capacities) - bin_index
+        has_too_many_samples = (
+            max_samples_per_bin is not None
+            and len(remaining) > num_bins_left * max_samples_per_bin
+        )
+        if num_spare_tokens < 0 or has_too_many_samples:
             return None
+        gap_share = num_spare_tokens // num_bins_left
 
-        # Choose from evenly spaced samples, so both long and short ones are on offer.
-        stride = max(1, math.ceil(len(remaining) / _MAX_CANDIDATES_PER_BIN))
+        # Trying every sample for every bin is slow. Offer evenly spaced ones, long and short: about
+        # 32, or twice what an average bin holds if that is more.
+        stride = max(1, min(math.ceil(len(remaining) / 32), num_bins_left // 2))
         candidates = remaining[::stride]
 
         # Bit n of reachable_sums[i] is set if some of candidates[i:] add up to n tokens.
@@ -271,14 +279,14 @@ def fill_bins(
         reachable_sums.reverse()
 
         smallest_gap = capacity - (reachable_sums[0].bit_length() - 1)
-        max_gap = max(
-            smallest_gap, num_spare_tokens // (len(bin_capacities) - bin_index)
-        )
+        max_gap = max(gap_share, smallest_gap)
 
         # Longest first, take each sample that the shorter ones can complete to a small enough gap.
         bin_: list[int] = []
         room = capacity
         for index, shorter_sums in zip(candidates, reachable_sums[1:], strict=True):
+            if len(bin_) == max_samples_per_bin:
+                break
             room_after = room - sample_lens[index]
             if room_after < 0:
                 continue
@@ -385,15 +393,16 @@ class TrainingBatchBuilder(Configurable):
         microbatch_pad_multiple: int | None = None
         """Pad each microbatch to the smallest multiple of this many tokens that holds its samples on
         every DP rank. None pads every microbatch to ``num_tokens_per_microbatch_per_dp_rank`` (T).
-        When set, samples are packed into full microbatches and one smaller one if that pads less.
+        When set, samples without images are packed into full microbatches and one smaller one if
+        that pads less.
 
             T = 8192, a step with 20,000 tokens per DP rank
             None   8192 + 8192 + 8192    24,576 tokens, 19% padding
             1024   8192 + 8192 + 4096    20,480 tokens, 2% padding
 
-        Must divide T. A smaller multiple pads less, but the trainer sees more microbatch sizes, and
-        the first microbatch of each size is slower (compilation, memory allocation). Consider T / 8.
-        Samples that show the same image may land in different microbatches."""
+        Must divide T. Consider T / 8: smaller multiples pad little less and give the trainer more
+        microbatch lengths. Compiled regions compile again at the second length and mostly reuse
+        that graph for later ones."""
         max_num_documents: int | None = None
         """Maximum non-padding document segments per local trainer microbatch.
 
@@ -417,11 +426,15 @@ class TrainingBatchBuilder(Configurable):
                 raise ValueError("num_mtp_layers must be non-negative")
             if self.per_sample_pad_multiple < 1:
                 raise ValueError("per_sample_pad_multiple must be positive")
+            # MTP shifts a microbatch's targets by up to num_mtp_layers tokens.
             if (
                 self.microbatch_pad_multiple is not None
-                and self.microbatch_pad_multiple < 1
+                and self.microbatch_pad_multiple < max(1, self.num_mtp_layers)
             ):
-                raise ValueError("microbatch_pad_multiple must be positive")
+                raise ValueError(
+                    f"microbatch_pad_multiple ({self.microbatch_pad_multiple}) must be positive "
+                    f"and at least num_mtp_layers ({self.num_mtp_layers})"
+                )
             if self.max_num_documents is not None and self.max_num_documents <= 0:
                 raise ValueError("max_num_documents must be positive")
             if (
@@ -460,14 +473,15 @@ class TrainingBatchBuilder(Configurable):
                 f"({num_tokens_per_microbatch_per_dp_rank}) must be at least "
                 f"max_context_length ({max_context_length})."
             )
-        if (
-            config.microbatch_pad_multiple is not None
-            and num_tokens_per_microbatch_per_dp_rank % config.microbatch_pad_multiple
+        if config.microbatch_pad_multiple is not None and (
+            num_tokens_per_microbatch_per_dp_rank % config.microbatch_pad_multiple
+            or num_pp_microbatches > 1
         ):
             raise ValueError(
                 f"microbatch_pad_multiple ({config.microbatch_pad_multiple}) must divide "
                 "num_tokens_per_microbatch_per_dp_rank "
-                f"({num_tokens_per_microbatch_per_dp_rank})."
+                f"({num_tokens_per_microbatch_per_dp_rank}) and needs num_pp_microbatches=1, "
+                f"got {num_pp_microbatches}."
             )
         self._num_tokens_per_microbatch = num_tokens_per_microbatch_per_dp_rank
         self.pad_id = pad_id
@@ -792,6 +806,10 @@ class TrainingBatchBuilder(Configurable):
         fallback ignores image affinity). Both paths
         have the same grid size and therefore the same total padding fraction.
 
+        With ``microbatch_pad_multiple`` and no images, return full microbatches and one smaller one
+        instead when that takes fewer tokens, padding included
+        (``_pack_with_one_smaller_microbatch``).
+
         Sort the bins by padding-aware attention cost (see
         ``_attention_workload``), group consecutive bins into D-wide rows, and
         greedily assign each row's heaviest bin to the rank with the least
@@ -865,7 +883,11 @@ class TrainingBatchBuilder(Configurable):
             [bins[sorted_bin_indices[index]] for index in rank_indices]
             for rank_indices in bin_indices_by_rank
         ]
-        if self._microbatch_pad_multiple is None:
+        # TODO: repack samples with images too, once `fill_bins` keeps those of one image together.
+        # Today it would spread them, and the trainer encodes an image once per microbatch showing it.
+        if self._microbatch_pad_multiple is None or any(
+            sample.images for sample in training_samples
+        ):
             return grid
 
         # Step 7: try full microbatches and one smaller one. Keep the grid with fewer tokens, padding
@@ -873,11 +895,11 @@ class TrainingBatchBuilder(Configurable):
         def grid_cost(grid: list[list[list[TrainingSample]]]) -> tuple[int, int]:
             return sum(self._padded_num_tokens(row) for row in grid), len(grid)
 
-        max_num_tokens, _ = grid_cost(grid)
+        max_num_step_tokens, _ = grid_cost(grid)
         repacked_grid = self._pack_with_one_smaller_microbatch(
             ordered_samples,
             pad_multiple=self._microbatch_pad_multiple,
-            max_num_tokens=max_num_tokens,
+            max_num_step_tokens=max_num_step_tokens,
         )
         return (
             grid if repacked_grid is None else min(grid, repacked_grid, key=grid_cost)
@@ -888,48 +910,59 @@ class TrainingBatchBuilder(Configurable):
         ordered_samples: list[TrainingSample],
         *,
         pad_multiple: int,
-        max_num_tokens: int,
+        max_num_step_tokens: int,
     ) -> list[list[list[TrainingSample]]] | None:
-        """Pack samples into full microbatches and at most one smaller one, the last, with as few
-        tokens as possible. None if that takes more than ``max_num_tokens`` per DP rank.
+        """Pack samples into full microbatches and at most one smaller one, the last, with the fewest
+        tokens per DP rank that `fill_bins` manages. None if it needs over ``max_num_step_tokens``.
 
         Example:
             # T = 8192, pad_multiple = 1024, 20,000 sample tokens per DP rank
             # try 20,480 tokens per rank: 8192 + 8192 + 4096
-            # then 21,504:                8192 + 8192 + 5120, and so on up to max_num_tokens
+            # then 21,504:                8192 + 8192 + 5120, and so on up to max_num_step_tokens
         """
-        num_tokens_per_rank = self._num_tokens_per_microbatch
+        num_tokens_per_microbatch = self._num_tokens_per_microbatch
         sample_lens = [self.num_tokens_to_pack(sample) for sample in ordered_samples]
-        fewest_tokens = round_up(
+        fewest_step_tokens = round_up(
             math.ceil(sum(sample_lens) / self._dp_degree), pad_multiple
         )
-        for num_tokens in range(fewest_tokens, max_num_tokens + 1, pad_multiple):
-            num_full, num_smaller_tokens = divmod(num_tokens, num_tokens_per_rank)
+        # At most 17 tries, so that a small multiple does not make packing slow.
+        try_every = round_up(
+            max(1, math.ceil((max_num_step_tokens - fewest_step_tokens) / 16)),
+            pad_multiple,
+        )
+        for num_step_tokens in range(
+            fewest_step_tokens, max_num_step_tokens + 1, try_every
+        ):
+            num_full, num_smaller_tokens = divmod(
+                num_step_tokens, num_tokens_per_microbatch
+            )
             # The smaller bins go first: they take the long samples that still fit them.
             num_smaller_bins = self._dp_degree if num_smaller_tokens else 0
             bins = fill_bins(
                 sample_lens,
                 [num_smaller_tokens] * num_smaller_bins
-                + [num_tokens_per_rank] * (num_full * self._dp_degree),
+                + [num_tokens_per_microbatch] * (num_full * self._dp_degree),
+                max_samples_per_bin=self._max_num_documents,
             )
             if bins is None:
                 continue
-            if self._max_num_documents is not None and any(
-                len(bin_) > self._max_num_documents for bin_ in bins
-            ):
-                continue
 
-            # Ranks wait for each other every microbatch, so group full bins of similar attention work.
+            # As in steps 4-6, bins of similar attention work run together, the smaller bins last. The
+            # whole step is one group here, so each rank's total over all its microbatches is balanced.
             sample_bins = [[ordered_samples[index] for index in bin_] for bin_ in bins]
-            grid_bins = sorted(
-                sample_bins[num_smaller_bins:],
-                key=self._attention_workload,
-                reverse=True,
+            workloads = [self._attention_workload(bin_) for bin_ in sample_bins]
+            sorted_bin_indices = sorted(
+                range(len(bins)),
+                key=lambda index: (index < num_smaller_bins, -workloads[index]),
             )
-            grid_bins += sample_bins[:num_smaller_bins]
+            bin_indices_by_rank = assign_sorted_bins_to_dp_ranks(
+                [workloads[index] for index in sorted_bin_indices],
+                dp_degree=self._dp_degree,
+                num_pp_microbatches=len(bins) // self._dp_degree,
+            )
             return [
-                grid_bins[start : start + self._dp_degree]
-                for start in range(0, len(grid_bins), self._dp_degree)
+                [sample_bins[sorted_bin_indices[index]] for index in rank_indices]
+                for rank_indices in bin_indices_by_rank
             ]
         return None
 

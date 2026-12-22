@@ -125,6 +125,8 @@ def test_microbatch_pad_multiple_must_suit_the_trainer() -> None:
     with_pad_multiple(16)
     with pytest.raises(ValueError, match="must be divisible by 16"):
         with_pad_multiple(8)
+    with pytest.raises(ValueError, match=r"\(48\) must divide .* \(128\)"):
+        with_pad_multiple(48)
     with pytest.raises(ValueError, match="accelerator graphs do not support"):
         with_pad_multiple(
             16,
