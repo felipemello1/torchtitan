@@ -319,6 +319,48 @@ def test_ep_off_routed_experts_checked_as_dense() -> None:
         )
 
 
+def test_keep_routed_experts_unsharded_config_restrictions() -> None:
+    keep_experts = FullyShardConfig(keep_routed_experts_unsharded=True)
+
+    def validate(storage_sharding=keep_experts, *, per_group_graph=False, **degrees):
+        config = deepseek_v3_debugmodel(parallelism=ParallelismConfig(**degrees))
+        config.parallelism.storage_sharding = storage_sharding
+        config.training.accelerator_graph_per_microbatch_group = per_group_graph
+        with _accelerator_graphs_supported(False):
+            validate_model_training_config(
+                config.model,
+                parallelism=config.parallelism,
+                training=config.training,
+                debug=config.debug,
+                activation_remat=config.activation_remat,
+                max_num_documents=config.dataloader.max_num_documents,
+            )
+
+    validate(expert_parallel_degree=2)
+    # At EP 1, FSDP gathers a block's experts together with its attention.
+    with pytest.raises(ValueError, match="requires .*expert_parallel_degree > 1"):
+        validate()
+    with pytest.raises(ValueError, match="does not support pipeline parallelism"):
+        validate(expert_parallel_degree=2, pipeline_parallel_degree=2)
+    with pytest.raises(ValueError, match="accelerator_graph_per_microbatch_group"):
+        validate(expert_parallel_degree=2, per_group_graph=True)
+    with pytest.raises(
+        ValueError, match="does not support.*keep_routed_experts_unsharded=True"
+    ):
+        validate(
+            FlexShardConfig(keep_routed_experts_unsharded=True),
+            expert_parallel_degree=2,
+        )
+
+    parallelism = ParallelismConfig(expert_parallel_degree=2)
+    model = deepseek_v3_debugmodel(attn_backend="flex", parallelism=parallelism).model
+    parallelism.storage_sharding = keep_experts
+    with _accelerator_graphs_supported(False), pytest.raises(
+        ValueError, match="not supported with GraphTrainer"
+    ):
+        GraphTrainer.Config(model=model, parallelism=parallelism)
+
+
 def test_flux_pipeline_parallel_degree_gt1_raises() -> None:
     config = flux_debugmodel()
     config.parallelism.pipeline_parallel_degree = 2

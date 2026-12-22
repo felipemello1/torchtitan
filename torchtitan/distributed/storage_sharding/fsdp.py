@@ -24,7 +24,9 @@ from torchtitan.distributed.storage_sharding.protocol import StorageShardingConf
 if TYPE_CHECKING:
     from torch.distributed.fsdp import DataParallelMeshDims
 
-    from torchtitan.config import PrecisionConfig
+    from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.base.model import BaseModel
     from torchtitan.models.common.decoder import Decoder
 
 logger = logging.getLogger(__name__)
@@ -36,6 +38,36 @@ __all__ = ["FullyShardConfig"]
 class FullyShardConfig(StorageShardingConfig):
     """PyTorch's FSDP2 ``fully_shard``, configured by the fields of
     ``StorageShardingConfig``."""
+
+    def validate_model(
+        self,
+        model_config: BaseModel.Config,
+        *,
+        parallelism: ParallelismConfig,
+        training: TrainingConfig,
+        debug: DebugConfig,
+    ) -> None:
+        if not self.keep_routed_experts_unsharded:
+            return
+
+        option = "parallelism.storage_sharding.keep_routed_experts_unsharded"
+        if parallelism.expert_parallel_degree == 1:
+            raise ValueError(
+                f"{option} requires parallelism.expert_parallel_degree > 1. With "
+                "degree 1, a block's experts share one FSDP parameter group with "
+                "its other parameters."
+            )
+        if parallelism.pipeline_parallel_degree > 1:
+            raise ValueError(
+                f"{option} does not support pipeline parallelism: the pipeline "
+                "schedule decides when a stage's parameters are resharded."
+            )
+        if training.accelerator_graph_per_microbatch_group:
+            raise ValueError(
+                f"{option} does not support "
+                "training.accelerator_graph_per_microbatch_group: every replay of "
+                "that graph gathers the experts again."
+            )
 
     def apply_to_decoder(
         self,

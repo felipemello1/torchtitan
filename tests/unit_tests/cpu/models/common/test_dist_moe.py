@@ -33,6 +33,7 @@ from torchtitan.config.transform import (
     TokenDispatcherTransform,
 )
 from torchtitan.config.transform.dist_moe import DistMoeTransform
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.models.base.module import Module
 from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common.activation import ClampedSwiGLU, SiTUGLU
@@ -220,7 +221,7 @@ def test_engine_builds_dist_moe_runtime_with_eager_pp_schedule() -> None:
             preprocess_microbatch_groups_lazily=False,
         ),
         parallelism=SimpleNamespace(
-            storage_sharding=SimpleNamespace(defer_gradient_reduction=False),
+            storage_sharding=FullyShardConfig(),
         ),
     )
     engine.model_parts = [Mock()]

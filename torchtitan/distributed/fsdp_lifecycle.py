@@ -6,7 +6,7 @@
 
 """Runtime FSDP lifecycle helpers that isolate private upstream state."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any, cast, NamedTuple
 
@@ -15,6 +15,9 @@ import torch.nn as nn
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.fsdp._fully_shard._fsdp_common import FSDPMeshInfo
 from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
+from torch.distributed.tensor import DTensor
+
+from torchtitan.distributed.parallelism_context import MeshAxisName
 
 
 class _GroupPolicy(NamedTuple):
@@ -155,3 +158,68 @@ def fsdp_partial_backwards(
                 # Reshard releases weights; the autograd leaf retains gradients
                 # until outer backward or caller finalization reduces them.
                 policy.group.reshard()
+
+
+def routed_expert_param_groups(model: nn.Module) -> list[FSDPParamGroup]:
+    """Return the FSDP parameter groups that hold the routed experts.
+
+    With expert parallelism, an MoE block is one FSDP module with two groups::
+
+        attention, norms, router    dense mesh
+        routed experts              mesh with the ep axis    <- returned
+    """
+    # TODO: Use a public FSDP API to list the parameter groups of an FSDP module.
+    groups = []
+    for module in model.modules():
+        if not isinstance(module, FSDPModule):
+            continue
+        for group in module._get_fsdp_state()._fsdp_param_groups:
+            # All parameters of a group are on one mesh.
+            mesh = cast(DTensor, group.fsdp_params[0].sharded_param).device_mesh
+            if MeshAxisName.EP in (mesh.mesh_dim_names or ()):
+                groups.append(group)
+
+    if not groups:
+        raise ValueError(
+            "No FSDP parameter group is on a mesh with the ep axis, so there are no "
+            "routed experts to keep unsharded."
+        )
+    return groups
+
+
+@contextmanager
+def keep_param_groups_unsharded(groups: Sequence[FSDPParamGroup]) -> Iterator[None]:
+    """Gather each group once in this scope, and reshard it at the end.
+
+    As a decorator, it opens a new scope for each call.
+
+    Example, one group over 2 microbatches::
+
+        default       gather, forward, reshard, gather, backward, reshard,
+                      gather, forward, reshard, gather, backward, reshard
+        this scope    gather, forward, backward, forward, backward, reshard
+
+    End the scope before the optimizer step, which updates only the sharded
+    weights. The end also restores each group's policy, so other forwards (e.g.
+    validation) reshard as configured.
+    """
+    # TODO: Use public FSDP APIs. FSDPModule's setters change every group of an MoE
+    # block, attention included, and none saves and restores a policy
+    # (https://github.com/pytorch/pytorch/issues/203177).
+    policies = [
+        (group, group.post_forward_mesh_info, group.reshard_after_backward)
+        for group in groups
+    ]
+    try:
+        for group in groups:
+            group.post_forward_mesh_info = None
+            group.reshard_after_backward = False
+        yield
+    finally:
+        for group, post_forward_mesh_info, reshard_after_backward in policies:
+            group.post_forward_mesh_info = post_forward_mesh_info
+            group.reshard_after_backward = reshard_after_backward
+
+        # reshard() does nothing if forward raised under reshard_after_forward="never".
+        for group in groups:
+            group._to_sharded()
