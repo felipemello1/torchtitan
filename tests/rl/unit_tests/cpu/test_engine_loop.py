@@ -18,6 +18,8 @@ import concurrent.futures
 import contextvars
 import gc
 import logging
+import pickle
+import queue
 import threading
 import weakref
 from collections.abc import Callable
@@ -28,6 +30,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 import torchtitan.rl.generator.engine_loop as engine_loop_module
+from renderers import PlaceholderRange
 from torchtitan.rl.generator.dispatcher import (
     _FinishedRequests,
     _RejectedRequests,
@@ -52,7 +55,7 @@ from torchtitan.rl.generator.types import (
     RequestMetricsInputs,
     RequestSampling,
 )
-from torchtitan.rl.rollout.types import Prompt
+from torchtitan.rl.rollout.types import Prompt, PromptImage
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
 from torchtitan.rl.routing.strategies import (
     LeastLoadedRoutingStrategy,
@@ -73,6 +76,7 @@ def runner():
 def _dispatcher(
     *,
     rank: int = 0,
+    dp_rank: int = 0,
     tp_rank: int = 0,
     dp_size: int = 1,
     dp_routing_strategy: RoutingStrategy.Config | None = None,
@@ -80,7 +84,7 @@ def _dispatcher(
 ) -> RequestDispatcher:
     return RequestDispatcher(
         rank=rank,
-        dp_rank=0,
+        dp_rank=dp_rank,
         tp_rank=tp_rank,
         dp_degree=dp_size,
         broadcast_group=None,
@@ -1442,6 +1446,100 @@ def test_follower_applies_broadcast_decisions_on_the_engine_thread(
         assert engine.released_sessions == [([], []), (["s0"], [3])]
 
     asyncio.run(run())
+
+
+class _RaisesOnUnpickle:
+    def __reduce__(self):
+        return pickle.loads, (b"",)
+
+
+def test_dp_rank_unpickles_only_its_own_requests(engine_thread, monkeypatch) -> None:
+    broadcasts: queue.Queue[bytes] = queue.Queue()
+
+    def broadcast_object_list(container, **kwargs):
+        # As `dist` does: rank 0 pickles what it sends, and the follower unpickles it.
+        if container[0] is not None:
+            broadcasts.put(pickle.dumps(container[0]))
+        else:
+            container[0] = pickle.loads(broadcasts.get(timeout=_TIMEOUT_S))
+
+    monkeypatch.setattr(
+        engine_loop_module.dist, "broadcast_object_list", broadcast_object_list
+    )
+
+    class ResultReceiver:
+        async def recv(self):
+            await asyncio.Event().wait()
+
+    admitted_by_peer: list[EngineRequest] = []
+
+    class PeerEngine(_StuckEngine):
+        def admit(self, request: EngineRequest) -> None:
+            super().admit(request)
+            admitted_by_peer.append(request)
+
+    rank_0_request = _request("r0")
+    rank_0_request.sampling = _RaisesOnUnpickle()
+    peer_request = EngineRequest(
+        request_id="r1",
+        prompt=Prompt(
+            token_ids=[1, 9, 9, 2],
+            images=(
+                PromptImage(
+                    hash_value="9f2c",
+                    source_path="image.png",
+                    grid_thw=(1, 4, 2),
+                    data=b"png",
+                ),
+            ),
+            image_placeholders=(PlaceholderRange(offset=1, length=2),),
+        ),
+        sampling=RequestSampling(
+            temperature=0.7,
+            top_p=0.9,
+            top_k=20,
+            max_tokens=64,
+            stop_token_ids=[2],
+            num_topk_logprobs=32,
+            seed=7,
+        ),
+        group_id=5,
+        routing_session_id="s1",
+        arrival_time=12.5,
+    )
+
+    async def run() -> None:
+        rank_0 = engine_thread(
+            _FakeEngine(),
+            request_dispatcher=_dispatcher(
+                dp_size=2, open_result_channel=lambda: ("port", ResultReceiver())
+            ),
+        )
+        rank_0.policy_version = 3
+        peer = engine_thread(
+            PeerEngine(),
+            rank=1,
+            request_dispatcher=_dispatcher(rank=1, dp_rank=1, dp_size=2),
+        )
+        # Queued before the loops start, so one decision routes r0 to DP rank 0 and r1 to 1.
+        messages = [_message(rank_0_request), _message(peer_request)]
+        for message in messages:
+            rank_0._queue.put(message)
+        peer.start()
+        rank_0.start()
+
+        completion = await asyncio.wait_for(
+            asyncio.wrap_future(messages[0].reply), _TIMEOUT_S
+        )
+        assert completion.request_id == "r0"
+
+        await asyncio.wait_for(rank_0.close(), _TIMEOUT_S)
+        await asyncio.wait_for(peer.wait(), _TIMEOUT_S)
+
+    asyncio.run(run())
+    assert admitted_by_peer == [peer_request]
+    assert admitted_by_peer[0].min_policy_version == 3
+    assert admitted_by_peer[0].prompt.images[0].data == b"png"
 
 
 @pytest.mark.parametrize("peer_result", ["finished", "rejected", "unknown"])

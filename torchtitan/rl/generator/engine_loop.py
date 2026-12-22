@@ -12,9 +12,10 @@ import asyncio
 import concurrent.futures
 import enum
 import logging
+import pickle
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TypeVar
 
 import torch
@@ -322,8 +323,14 @@ class EngineLoop:
                 # gloo transfer hides behind GPU compute.
                 # TODO(perf): swap broadcast_object_list (double serialization of pickle+broadcast) for a byte
                 # broadcast, to cut pickle overhead. i.e. serialize the decision to bytes on rank 0, then broadcast.
-                # TODO: Revisit when enabling DP>1
-                decision_broadcast_container = [decision] if self._rank == 0 else [None]
+                decision_broadcast_container: list[LoopDecision | None] = [None]
+                if self._rank == 0:
+                    decision_broadcast_container[0] = replace(
+                        decision,
+                        requests_per_dp_rank=_PickledRequests(
+                            decision.requests_per_dp_rank
+                        ),
+                    )
                 await asyncio.to_thread(
                     dist.broadcast_object_list,
                     decision_broadcast_container,
@@ -331,8 +338,9 @@ class EngineLoop:
                     group=self._broadcast_group,
                     device=torch.device("cpu"),
                 )
-                # get rank 0's broadcasted decision
-                decision = decision_broadcast_container[0]  # [num_ranks]
+                # Rank 0 keeps its own decision, whose requests need no unpickling.
+                if self._rank != 0:
+                    decision = decision_broadcast_container[0]
 
                 if decision.action is LoopAction.CLOSE:
                     if self._rank == 0:
@@ -709,6 +717,25 @@ class LoopAction(enum.Enum):
     # stop the loop
 
 
+class _PickledRequests:
+    """A broadcast `LoopDecision`'s requests, pickled per DP rank: a rank unpickles only its own.
+
+    Example:
+
+        rank 0 decides     [[r0, r1], [r2]]
+        every rank gets    [bytes of [r0, r1], bytes of [r2]]
+        DP rank 1 reads    requests_per_dp_rank[1] -> [r2]    # r0 and r1 stay bytes
+    """
+
+    def __init__(self, requests_per_dp_rank: list[list[EngineRequest]]):
+        self._pickled_per_dp_rank = [
+            pickle.dumps(requests) for requests in requests_per_dp_rank
+        ]
+
+    def __getitem__(self, dp_rank: int) -> list[EngineRequest]:
+        return pickle.loads(self._pickled_per_dp_rank[dp_rank])
+
+
 @dataclass(kw_only=True, slots=True)
 class LoopDecision:
     """The per-iteration decision rank 0 broadcasts so every rank acts identically.
@@ -716,10 +743,10 @@ class LoopDecision:
 
     action: LoopAction
 
-    requests_per_dp_rank: list[list[EngineRequest]] | None = None
+    requests_per_dp_rank: list[list[EngineRequest]] | _PickledRequests | None = None
     # Per-DP-rank requests to admit before a STEP burst; index == DP rank, fixed
     # length data_parallel_degree. Each rank admits only its own DP-rank slice.
-    # (empty unless any queued)
+    # (empty unless any queued; `_PickledRequests` in the broadcast)
 
     load_version: int | None = None
     # set iff action is LOAD_MODEL_STATE_DICT
