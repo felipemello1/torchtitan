@@ -1508,6 +1508,7 @@ class TestBaseCheckpointManagerTracing(unittest.TestCase):
         manager.initial_load_path = None
         manager.initial_load_in_hf = False
         manager.initial_load_in_hf_quantized = False
+        manager.drop_page_cache_after_load = False
         # spec= turns this class attribute into a Mock, which load() treats as set.
         manager._resume_base_model_view = None
         manager.states = {}

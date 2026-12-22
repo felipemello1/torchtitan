@@ -371,6 +371,7 @@ class TorchCheckpointingManager(BaseCheckpointManager):
         self.initial_load_model_only = config.initial_load_model_only
         self.initial_load_in_hf = config.initial_load_in_hf
         self.initial_load_in_hf_quantized = config.initial_load_in_hf_quantized
+        self.drop_page_cache_after_load = config.drop_page_cache_after_load
         self.enable_first_step_checkpoint = config.enable_first_step_checkpoint
         self.last_save_model_only = config.last_save_model_only
         self.last_save_in_hf = config.last_save_in_hf

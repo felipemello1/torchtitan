@@ -14,9 +14,13 @@ identical.
 
 from __future__ import annotations
 
+import logging
 import os
 import posixpath
 import shutil
+import time
+
+logger = logging.getLogger(__name__)
 
 
 def is_remote(path: str | os.PathLike) -> bool:
@@ -101,6 +105,50 @@ def rmtree(path: str | os.PathLike) -> None:
             shutil.rmtree(path)
     except FileNotFoundError:
         pass
+
+
+def drop_page_cache(directory: str | os.PathLike) -> None:
+    """Free the RAM in which Linux caches the files directly in ``directory``.
+
+    The files stay on disk, so the next read of them is slower:
+
+        step-10/model_0.pt        cached -> dropped
+        step-10/model_1.pt        cached, mapped by a process -> stays cached
+        step-10/sharded/a.pt      in a subdirectory -> stays cached
+        gs://bucket/step-10       a URI, also file:// -> skipped
+
+    A file or directory that cannot be read is logged and skipped.
+    """
+    if is_remote(directory):
+        return
+
+    begin = time.monotonic()
+    try:
+        names = os.listdir(directory)
+    except OSError as error:
+        logger.warning("Could not drop the page cache of %s: %s", directory, error)
+        return
+
+    num_dropped = 0
+    for name in names:
+        path = os.path.join(directory, name)
+        # isfile() follows symlinks: Hugging Face snapshots link to their blobs.
+        if not os.path.isfile(path):
+            continue
+
+        try:
+            with open(path, "rb") as file:
+                os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            num_dropped += 1
+        except OSError as error:
+            logger.warning("Could not drop the page cache of %s: %s", path, error)
+
+    logger.info(
+        "Dropped the page cache of %d files in %s in %.2f seconds.",
+        num_dropped,
+        directory,
+        time.monotonic() - begin,
+    )
 
 
 def join(base: str | os.PathLike, name: str) -> str:

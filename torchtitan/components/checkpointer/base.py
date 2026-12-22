@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 import queue
 import re
@@ -301,6 +302,7 @@ class BaseCheckpointManager(Configurable, ABC):
     initial_load_model_only: bool
     initial_load_in_hf: bool
     initial_load_in_hf_quantized: bool
+    drop_page_cache_after_load: bool
     last_save_model_only: bool
     sd_adapter: BaseStateDictAdapter | None
     purge_exempt: Callable[[int], bool] | None = None
@@ -500,6 +502,16 @@ class BaseCheckpointManager(Configurable, ABC):
                     "Finished loading the checkpoint in %.2f seconds.",
                     time.monotonic() - begin,
                 )
+
+            if self.drop_page_cache_after_load:
+                # A rank that is still reading would cache its files again.
+                if dist.is_initialized():
+                    dist.barrier()
+
+                # Every rank drops, so that none returns before the files are gone.
+                for checkpoint_id, _, _ in loads:
+                    filesystem.drop_page_cache(checkpoint_id)
+
             # Reseed EMA from the just-loaded weights if it wasn't itself
             # restored (excluded, or a model_only load).
             if EMA in self.states and EMA not in loads[-1][2]:
@@ -799,6 +811,16 @@ class BaseCheckpointManager(Configurable, ABC):
         initial_load_in_hf_quantized: bool = False
         """Whether the initial Hugging Face checkpoint uses quantized keys."""
 
+        drop_page_cache_after_load: bool = False
+        """Whether ``load()`` frees the RAM in which Linux caches the files it read.
+
+        - True: frees up to the checkpoint's size per host, which leaves room for
+          pinned buffers in the RAM next to the GPU (its NUMA node). ``load()`` waits
+          for every rank, and the next load on this host reads the files from disk.
+        - False: the files stay in RAM, and the next load on this host reads them
+          from there.
+        """
+
         model_param_checkpoint_type_map: CallableFunction.Config | None = None
         """Where each model parameter is loaded from and saved to: a function from
         the canonical FQN to a ``ParamCheckpointType``. The base is
@@ -877,6 +899,12 @@ class BaseCheckpointManager(Configurable, ABC):
             ):
                 raise ValueError(
                     f"{LR_SCHEDULER} must be excluded when {OPTIMIZER} is excluded."
+                )
+
+            if self.drop_page_cache_after_load and not hasattr(os, "posix_fadvise"):
+                raise ValueError(
+                    "drop_page_cache_after_load requires os.posix_fadvise, which "
+                    "this platform does not have."
                 )
 
             if self.initial_load_path:
