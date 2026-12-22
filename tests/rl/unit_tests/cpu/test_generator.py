@@ -154,6 +154,7 @@ def _request_output(
 def _vllm_engine(*, reset_kv_cache_on_model_state_dict_load=False, model=None):
     """A `VLLMEngine` around a fake `LLMEngine` (no engine build)."""
     engine = VLLMEngine.__new__(VLLMEngine)
+    engine.config = VLLMEngine.Config()
     engine._engine = _FakeLLMEngine()
     engine._uses_kv_offload = False
     engine._coordinate_kv_offload = False
@@ -930,12 +931,14 @@ def test_engine_config_reaches_engine_args(monkeypatch, tmp_path):
             model=_MODEL_CONFIG,
             engine=VLLMEngine.Config(
                 watermark=0.03,
+                prefill_schedule_interval=8,
                 extra_engine_args={"long_prefill_token_threshold": 4096},
             ),
         ),
         max_num_topk_logprobs=32,
     )
     assert engine_kwargs["watermark"] == 0.03
+    assert engine_kwargs["prefill_schedule_interval"] == 8
     assert engine_kwargs["long_prefill_token_threshold"] == 4096
     assert engine_kwargs["scheduling_policy"] == "priority"
     # The requests' top-k, not the vocab size: vLLM's KV cache sizing reserves prompt
@@ -1060,6 +1063,10 @@ def test_kv_offload_without_prefix_caching_rejected_before_engine_creation():
         ),
         ("seed", r"use Generator\.Config\.debug\.seed"),
         ("watermark", r"use VLLMEngine\.Config\.watermark"),
+        (
+            "prefill_schedule_interval",
+            r"use VLLMEngine\.Config\.prefill_schedule_interval",
+        ),
         ("kv_transfer_config", r"use VLLMEngine\.Config\.kv_offload"),
     ],
 )
