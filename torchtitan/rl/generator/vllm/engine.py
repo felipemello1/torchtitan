@@ -198,13 +198,14 @@ class VLLMEngine(GenerationEngine):
         """
 
         prefill_schedule_interval: int = 1
-        """vLLM's ``EngineArgs.prefill_schedule_interval``, on the same steps on every DP rank:
-        while requests decode, prefill only on every N-th engine step after an admission. 1
-        (vLLM's default) prefills on every step.
+        """vLLM's ``EngineArgs.prefill_schedule_interval``, with one step count for all DP ranks:
+        a rank that is decoding prefills only on every N-th engine step after an engine loop
+        decision. 1 (vLLM's default) prefills on every step.
 
         The DP ranks run each step together, so a step costs its largest rank's tokens.
-        Example, prompt tokens per step on 2 DP ranks with 9,000 | 1,000 waiting,
-        ``max_num_batched_tokens=4096`` and the next admission at step 16:
+        Example, prompt tokens per step on 2 DP ranks that both have requests decoding, with
+        9,000 | 1,000 prompt tokens waiting, ``max_num_batched_tokens=4096`` and engine loop
+        decisions at steps 0 and 16:
 
             step    N=1              N=8
             0       4,096 | 1,000    4,096 | 1,000
@@ -213,10 +214,15 @@ class VLLMEngine(GenerationEngine):
             8       decode only      4,096 | 0
             16      new | new        808 + new | new
 
-        More DP ranks leave more leftovers to line up, but prompts wait longer: lower N, or
-        raise ``max_num_batched_tokens``, when ``generator/queue_time_ms`` grows. Each engine
-        loop decision counts as an admission, so N above
-        ``Generator.Config.max_engine_steps_between_decisions`` acts like that value.
+        How it differs from vLLM's own count:
+        (a) it restarts at every engine loop decision, so use an N that divides
+            ``Generator.Config.max_engine_steps_between_decisions``: with 16, N=12 prefills on
+            steps 0, 12, 16, 28.
+        (b) a rank that leaves prompts waiting still holds them until the next N-th step.
+        As in vLLM, a rank with nothing decoding prefills on every step.
+
+        Prompts wait longer: lower N when ``generator/queue_time_ms`` grows. It saves time only
+        when prompts span several steps, i.e. with a small ``max_num_batched_tokens``.
         """
 
         kv_offload: SimpleCPUKVOffloadConfig | MooncakeStoreKVOffloadConfig | None = (
@@ -360,7 +366,7 @@ class VLLMEngine(GenerationEngine):
         self._engine = LLMEngine.from_engine_args(
             engine_args, stat_loggers=stat_loggers
         )
-        self._num_steps_since_admission = 0
+        self._num_steps_since_decision = 0
         # Every rank holds the same blocks in its own scheduler; only the engine loop thread
         # touches them.
         self._session_kv_holder: VLLMSessionKVHolder | None = None
@@ -576,9 +582,10 @@ class VLLMEngine(GenerationEngine):
     ) -> list[tuple[str, Exception]]:
         """Admit ``requests`` in order and return the ``(request_id, error)`` of each request
         vLLM rejected."""
-        # Every rank gets this call on the same step, also with no requests of its own (see
-        # `GenerationEngine`), so the DP ranks restart `prefill_schedule_interval` together.
-        self._num_steps_since_admission = 0
+        # Restarts the `prefill_schedule_interval` count on every DP rank together: see
+        # `GenerationEngine.add_requests`.
+        self._num_steps_since_decision = 0
+
         rejected_requests: list[tuple[str, Exception]] = []
         for request in requests:
             # Rejected, not raised: the request's `generate` call fails and the engine keeps
@@ -732,9 +739,9 @@ class VLLMEngine(GenerationEngine):
             # TODO: drop this once vLLM's in-process engine counts DP steps together, as its
             # `DPEngineCoreProc` does, and can hold prefills while requests wait.
             core = self._engine.engine_core.engine_core
-            core.num_executed_steps = self._num_steps_since_admission
+            core.num_executed_steps = self._num_steps_since_decision
             core.scheduler.prefill_capacity_bound = False
-            self._num_steps_since_admission += 1
+            self._num_steps_since_decision += 1
 
         # With DP, a step that runs no forward (an idle replica, or KV-only work)
         # joins the other replicas' forward with a dummy batch inside

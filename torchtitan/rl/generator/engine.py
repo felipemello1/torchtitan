@@ -104,7 +104,10 @@ class GenerationEngine(Configurable, abc.ABC):
         self, requests: list[EngineRequest]
     ) -> list[tuple[str, Exception]]:
         """Admit ``requests`` in order and return the ``(request_id, error)`` of each request
-        the engine rejected. A rejected request must leave no engine state."""
+        the engine rejected. A rejected request must leave no engine state.
+
+        Every rank gets this call at each engine loop decision to step, on the same step. A DP rank
+        with no new requests gets an empty list."""
 
     @abc.abstractmethod
     def has_unfinished_requests(self) -> bool:
