@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import json
 import os
+import random
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +30,7 @@ from torchtitan.rl.examples.verifiers.r2e_gym.harness import (
     _EXIT_DIR,
     _EXIT_EXISTS,
     _EXIT_MISSING,
+    _EXIT_NOT_WRITTEN,
     _EXIT_TOO_LARGE,
     _local_endpoint,
     _MAX_FILE_BYTES,
@@ -81,6 +84,11 @@ class _FakeRuntime:
             if "base64 -d" in script and len(command) >= 6:
                 if f"exit {_EXIT_EXISTS}" in script and target in self.files:
                     return ProgramResult(exit_code=_EXIT_EXISTS, stdout="", stderr="")
+                # Gzipped writes are tested on a real shell below. Here they fail, which sends whole files.
+                if "gzip -d" in script:
+                    return ProgramResult(
+                        exit_code=_EXIT_NOT_WRITTEN, stdout="", stderr=""
+                    )
                 self.files[target] = base64.b64decode(command[5])
                 return ProgramResult(exit_code=0, stdout="", stderr="")
             if f"exit {_EXIT_EXISTS}" in script:
@@ -124,6 +132,43 @@ class _FakeRuntime:
                 stderr="",
             )
         return ProgramResult(exit_code=0, stdout="", stderr="")
+
+
+class _LocalShellRuntime:
+    """Runs commands in a real local shell and records them.
+
+    `shell` replaces the `sh` of each command. `env` overrides variables, e.g. PATH.
+    """
+
+    def __init__(self, shell: str = "sh", env: dict[str, str] | None = None) -> None:
+        self.shell = shell
+        self.env = env or {}
+        self.commands: list[list[str]] = []
+        self.write_calls = 0
+
+    async def run(self, command: list[str], env: dict[str, str]) -> ProgramResult:
+        self.commands.append(command)
+        if command[0] == "sh":
+            command = [self.shell, *command[1:]]
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env={**os.environ, **self.env, **env},
+        )
+        stdout, stderr = await process.communicate()
+        return ProgramResult(
+            exit_code=process.returncode or 0,
+            stdout=stdout.decode("utf-8", errors="replace"),
+            stderr=stderr.decode("utf-8", errors="replace"),
+        )
+
+    async def write(self, path: str, data: bytes) -> None:
+        self.write_calls += 1
+        # Write in place like Verifiers' Docker and subprocess backends, preserving mode.
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
 
 
 def test_parse_log_pytest_and_grade_with_ansi_colors() -> None:
@@ -372,33 +417,6 @@ def test_tool_executor_editor_and_bash_edge_cases() -> None:
 def test_tool_executor_editor_call_counts_on_real_shell(tmp_path: Path) -> None:
     """Exercise the real POSIX sh scripts for call counts, symlinks, FIFOs, and mode parity."""
 
-    class _LocalShellRuntime:
-        def __init__(self) -> None:
-            self.run_calls = 0
-            self.write_calls = 0
-
-        async def run(self, command: list[str], env: dict[str, str]) -> ProgramResult:
-            self.run_calls += 1
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env={**os.environ, **env},
-            )
-            stdout, stderr = await process.communicate()
-            return ProgramResult(
-                exit_code=process.returncode or 0,
-                stdout=stdout.decode("utf-8", errors="replace"),
-                stderr=stderr.decode("utf-8", errors="replace"),
-            )
-
-        async def write(self, path: str, data: bytes) -> None:
-            self.write_calls += 1
-            # Write in place like Verifiers' Docker and subprocess backends, preserving mode.
-            target = Path(path)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-
     runtime = _LocalShellRuntime()
     executor = _ToolExecutor(
         runtime=runtime,
@@ -409,12 +427,12 @@ def test_tool_executor_editor_call_counts_on_real_shell(tmp_path: Path) -> None:
     async def _exercise() -> None:
         # 1. create into a new nested directory takes 1 shell call and refuses overwrite.
         nested = tmp_path / "sub" / "hello.py"
-        before = runtime.run_calls
+        before = len(runtime.commands)
         reply = await executor.run_editor(
             {"command": "create", "path": str(nested), "file_text": "x = 1\n"}
         )
         assert "created successfully" in reply
-        assert runtime.run_calls - before == 1
+        assert len(runtime.commands) - before == 1
         assert runtime.write_calls == 0
         assert nested.read_text() == "x = 1\n"
 
@@ -424,15 +442,15 @@ def test_tool_executor_editor_call_counts_on_real_shell(tmp_path: Path) -> None:
         assert "File already exists" in duplicate_reply
 
         # 2. view file and view dir each take 1 shell call.
-        before = runtime.run_calls
+        before = len(runtime.commands)
         viewed = await executor.run_editor({"command": "view", "path": str(nested)})
         assert "x = 1" in viewed
-        assert runtime.run_calls - before == 1
+        assert len(runtime.commands) - before == 1
 
-        before = runtime.run_calls
+        before = len(runtime.commands)
         listed = await executor.run_editor({"command": "view", "path": str(tmp_path)})
         assert "hello.py" in listed
-        assert runtime.run_calls - before == 1
+        assert len(runtime.commands) - before == 1
 
         # 3. Non-regular paths (/dev/null, FIFO) do not hang cat.
         fifo = tmp_path / "pipe.fifo"
@@ -459,7 +477,7 @@ def test_tool_executor_editor_call_counts_on_real_shell(tmp_path: Path) -> None:
         small_script = tmp_path / "run_small.sh"
         small_script.write_bytes(b"#!/bin/sh\r\necho old")
         os.chmod(small_script, 0o755)
-        before = runtime.run_calls
+        before = len(runtime.commands)
         small_edit = await executor.run_editor(
             {
                 "command": "str_replace",
@@ -469,7 +487,7 @@ def test_tool_executor_editor_call_counts_on_real_shell(tmp_path: Path) -> None:
             }
         )
         assert "has been edited" in small_edit
-        assert runtime.run_calls - before == 2
+        assert len(runtime.commands) - before == 2
         assert runtime.write_calls == 0
         assert small_script.read_bytes() == b"#!/bin/sh\r\necho new"
         assert stat.S_IMODE(small_script.stat().st_mode) == 0o755
@@ -479,7 +497,7 @@ def test_tool_executor_editor_call_counts_on_real_shell(tmp_path: Path) -> None:
         assert len(big_body.encode("utf-8")) > INLINE_ARGV_MAX_BYTES
         big_script.write_text(big_body)
         os.chmod(big_script, 0o755)
-        before = runtime.run_calls
+        before = len(runtime.commands)
         big_edit = await executor.run_editor(
             {
                 "command": "str_replace",
@@ -489,20 +507,297 @@ def test_tool_executor_editor_call_counts_on_real_shell(tmp_path: Path) -> None:
             }
         )
         assert "has been edited" in big_edit
-        assert runtime.run_calls - before == 1
-        assert runtime.write_calls == 1
+        assert len(runtime.commands) - before == 2
+        assert runtime.write_calls == 0
         assert big_script.read_text() == big_body.replace("old", "new", 1)
+        assert stat.S_IMODE(big_script.stat().st_mode) == 0o755
 
-        # 6. create over 32 KiB writes via runtime.write and still refuses overwrite.
+        # 6. create over 32 KiB takes 1 shell call when it gzips well, and refuses overwrite.
+        before = len(runtime.commands)
         big_new = tmp_path / "big_new.py"
         assert "created successfully" in await executor.run_editor(
             {"command": "create", "path": str(big_new), "file_text": big_body}
         )
         assert big_new.read_text() == big_body
-        assert runtime.write_calls == 2
+        assert len(runtime.commands) - before == 1
+        assert runtime.write_calls == 0
         assert "File already exists" in await executor.run_editor(
             {"command": "create", "path": str(big_new), "file_text": big_body}
         )
+
+    asyncio.run(_exercise())
+
+
+def _random_text(num_chars: int) -> str:
+    """Text too large for one shell argument, even gzipped, when `num_chars` is 80,000."""
+    return "".join(
+        random.Random(0).choices("abcdefghijklmnopqrstuvwxyz012345", k=num_chars)
+    )
+
+
+def _executor(runtime: _LocalShellRuntime, tmp_path: Path) -> _ToolExecutor:
+    return _ToolExecutor(runtime=runtime, workspace=str(tmp_path), cwd=str(tmp_path))
+
+
+# sh is dash on Debian and Ubuntu images.
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+@pytest.mark.parametrize(
+    "old, new, sent",
+    [
+        pytest.param("a = 1\nb = 2\n", "a = 1\nb = 34\n", b"34", id="middle"),
+        pytest.param("a = 1\n", "b = 1\n", b"b", id="keeps_0_bytes_at_start"),
+        pytest.param("a = 1", "a = 2", b"2", id="keeps_0_bytes_at_end"),
+        pytest.param("a\n", "b", b"b", id="keeps_0_bytes"),
+        pytest.param("a = 1\nb = 2\n", "a = 1\n", b"", id="deletion"),
+        pytest.param("x\nx\n", "x\nx\nx\n", b"x\n", id="repeated_lines"),
+        pytest.param("a = 1\n", "a = 1\n", b"", id="identical"),
+        pytest.param("", "a = 1\n", b"a = 1\n", id="empty_old"),
+        pytest.param("a = 1\n", "", b"", id="empty_new"),
+        pytest.param("a\r\nb\r\nc", "a\r\nd\r\nc", b"d", id="crlf"),
+        # \u00e9 is c3 a9, \u00e8 is c3 a8, \u0169 is c5 a9: an edit can start or end inside a character.
+        pytest.param("\u00e9!", "\u00e8!", b"\xa8", id="same_first_byte_of_char"),
+        pytest.param("!\u00e9", "!\u0169", b"\xc5", id="same_last_byte_of_char"),
+    ],
+)
+def test_edit_sends_only_changed_bytes(
+    tmp_path: Path, shell: str, old: str, new: str, sent: bytes
+) -> None:
+    temp_dir = tmp_path / "temp"
+    temp_dir.mkdir()
+    path = tmp_path / "dir with space" / "it's.py"
+    path.parent.mkdir()
+    path.write_bytes(old.encode("utf-8"))
+    os.chmod(path, 0o755)
+    runtime = _LocalShellRuntime(shell=shell, env={"TMPDIR": str(temp_dir)})
+    executor = _executor(runtime, tmp_path)
+
+    async def _exercise() -> None:
+        assert await executor._read_file_checked(str(path)) == ("file", old)
+        assert await executor._write_file(str(path), new, overwrite=True)
+
+    asyncio.run(_exercise())
+    assert path.read_bytes() == new.encode("utf-8")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o755
+    assert len(runtime.commands) == 2
+    assert gzip.decompress(base64.b64decode(runtime.commands[-1][5])) == sent
+    assert not list(temp_dir.iterdir())
+
+
+@pytest.mark.parametrize(
+    "on_disk, sends_whole_file",
+    [
+        pytest.param(b"a = 9\nb = 2\n", True, id="same_size"),
+        pytest.param(b"", True, id="emptied"),
+        pytest.param(None, True, id="deleted"),
+        # The first 10 bytes and the last byte are still those of the new file.
+        pytest.param(b"a = 1\nb = 2\nc = 3\n", False, id="same_kept_bytes"),
+    ],
+)
+def test_edit_of_a_file_changed_since_the_read(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    on_disk: bytes | None,
+    sends_whole_file: bool,
+) -> None:
+    path = tmp_path / "a.py"
+    path.write_bytes(b"a = 1\nb = 2\n")
+    runtime = _LocalShellRuntime()
+    executor = _executor(runtime, tmp_path)
+
+    async def _exercise() -> None:
+        await executor._read_file_checked(str(path))
+        if on_disk is None:
+            path.unlink()
+        else:
+            path.write_bytes(on_disk)
+        assert await executor._write_file(str(path), "a = 1\nb = 34\n", overwrite=True)
+        assert path.read_bytes() == b"a = 1\nb = 34\n"
+
+        # The next edit starts from the file just written, so its changed bytes apply.
+        num_commands = len(runtime.commands)
+        assert await executor._write_file(str(path), "a = 1\nb = 5\n", overwrite=True)
+        assert len(runtime.commands) == num_commands + 1
+        assert path.read_bytes() == b"a = 1\nb = 5\n"
+
+    with caplog.at_level("INFO"):
+        asyncio.run(_exercise())
+    assert caplog.text.count("sending the whole file") == int(sends_whole_file)
+
+
+def test_large_edits_and_undo_on_real_shell(tmp_path: Path) -> None:
+    original = "first = 1\n" + _random_text(80_000) + "\nlast = 1\n"
+    path = tmp_path / "big.py"
+    path.write_text(original)
+    link = tmp_path / "link.py"
+    link.symlink_to(path)
+    (tmp_path / "other.py").write_text(original)
+    runtime = _LocalShellRuntime()
+    executor = _executor(runtime, tmp_path)
+
+    async def _edit(**args: Any) -> str:
+        return await executor.run_editor({"path": str(link), **args})
+
+    async def _exercise() -> None:
+        # Two edits and one undo of a file that doesn't fit in one shell argument, by symlink.
+        await _edit(command="str_replace", old_str="first = 1", new_str="first = 22")
+        await _edit(command="str_replace", old_str="last = 1", new_str="last = 22")
+        assert path.read_text() == original.replace(" = 1\n", " = 22\n")
+        await _edit(command="undo_edit")
+        assert path.read_text() == original.replace("first = 1", "first = 22")
+        assert runtime.write_calls == 0
+
+        # execute_bash changes the file: undo still restores the text from before the edit.
+        await executor.run_bash({"command": f"echo changed >> {path}"})
+        await _edit(command="undo_edit")
+        assert path.read_text() == original
+        assert runtime.write_calls == 1
+        assert "No edit history" in await _edit(command="undo_edit")
+
+        # Too large for one shell argument: runtime.write sends it, with no failed shell call first.
+        num_commands = len(runtime.commands)
+        await _edit(
+            command="str_replace", old_str="last = 1", new_str=_random_text(80_001)
+        )
+        assert path.read_text() == original.replace("last = 1", _random_text(80_001))
+        assert len(runtime.commands) == num_commands + 1
+        assert runtime.write_calls == 2
+
+        # Undo after viewing another file: its text is not a base for this edit, so send it whole.
+        await executor.run_editor(
+            {"command": "view", "path": str(tmp_path / "other.py")}
+        )
+        await _edit(command="undo_edit")
+        assert path.read_text() == original
+        assert len(runtime.commands) == num_commands + 2
+        assert runtime.write_calls == 3
+
+    asyncio.run(_exercise())
+    assert link.is_symlink()
+
+
+# sh is dash on Debian and Ubuntu images.
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+def test_create_sends_gzipped_file(tmp_path: Path, shell: str) -> None:
+    runtime = _LocalShellRuntime(shell=shell)
+    executor = _executor(runtime, tmp_path)
+    text = "\u00e9t\u00e9 = 1\r\n" * 2000
+
+    async def _create(path: Path, file_text: str) -> str:
+        return await executor.run_editor(
+            {"command": "create", "path": str(path), "file_text": file_text}
+        )
+
+    async def _exercise() -> None:
+        path = tmp_path / "new dir" / "a.py"
+        assert "created successfully" in await _create(path, text)
+        assert path.read_bytes() == text.encode("utf-8")
+        assert len(runtime.commands) == 1
+        assert len(runtime.commands[0][5]) < 1024
+
+        assert "File already exists" in await _create(path, text + "more")
+        assert path.read_bytes() == text.encode("utf-8")
+
+        # A symlink to a missing file stays a symlink, and the new file is its target.
+        link = tmp_path / "link.py"
+        link.symlink_to(tmp_path / "target.py")
+        assert "created successfully" in await _create(link, text)
+        assert link.is_symlink()
+        assert (tmp_path / "target.py").read_bytes() == text.encode("utf-8")
+        assert len(runtime.commands) == 3
+        assert runtime.write_calls == 0
+
+        # Too large for one shell argument, even gzipped: runtime.write sends it.
+        large = tmp_path / "large.txt"
+        assert "created successfully" in await _create(large, _random_text(80_000))
+        assert large.read_text() == _random_text(80_000)
+        assert runtime.write_calls == 1
+
+    asyncio.run(_exercise())
+
+
+def _fake_gzip_env(tmp_path: Path, script: str) -> dict[str, str]:
+    """Return the environment of a shell whose `gzip` command runs `script`."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gzip").write_text(f"#!/bin/sh\n{script}\n")
+    os.chmod(bin_dir / "gzip", 0o755)
+    return {"PATH": f"{bin_dir}:{os.environ['PATH']}", "TMPDIR": str(tmp_path)}
+
+
+@pytest.mark.parametrize(
+    "gzip_script",
+    [
+        pytest.param("echo 'gzip: not found' >&2; exit 127", id="missing"),
+        pytest.param(
+            "echo partial; echo 'gzip: crc error' >&2; exit 1", id="partial_output"
+        ),
+    ],
+)
+def test_broken_gzip_in_the_sandbox_sends_whole_files(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, gzip_script: str
+) -> None:
+    runtime = _LocalShellRuntime(env=_fake_gzip_env(tmp_path, gzip_script))
+    executor = _executor(runtime, tmp_path)
+    path = tmp_path / "a.py"
+    text = "a = 1\n" * 1000
+
+    async def _exercise() -> None:
+        created = await executor.run_editor(
+            {"command": "create", "path": str(path), "file_text": text}
+        )
+        assert "created successfully" in created
+        assert path.read_text() == text
+
+        # A failing script must not turn into permission to overwrite an existing file.
+        duplicate = await executor.run_editor(
+            {"command": "create", "path": str(path), "file_text": text + "more"}
+        )
+        assert "File already exists" in duplicate
+        assert path.read_text() == text
+
+        await executor.run_editor(
+            {
+                "command": "insert",
+                "path": str(path),
+                "insert_line": 500,
+                "new_str": "b = 2",
+            }
+        )
+        assert path.read_text() == "a = 1\n" * 500 + "b = 2\n" + "a = 1\n" * 500
+
+    with caplog.at_level("INFO"):
+        asyncio.run(_exercise())
+    assert caplog.text.count("sending the whole file") == 2
+    assert "gzip: " in caplog.text
+
+
+def test_shell_killed_during_a_write(tmp_path: Path) -> None:
+    runtime = _LocalShellRuntime(
+        env=_fake_gzip_env(tmp_path, "echo partial; kill -9 $PPID")
+    )
+    executor = _executor(runtime, tmp_path)
+
+    async def _exercise() -> None:
+        # The killed create left a partial file: report the failure, not "File already exists".
+        path = tmp_path / "new.py"
+        reply = await executor.run_editor(
+            {"command": "create", "path": str(path), "file_text": "a = 1\n" * 1000}
+        )
+        assert reply == f"ERROR: write {str(path)!r}: exit -9"
+        assert path.read_text() == "partial\n"
+
+        # An edit knows the full new text, so it sends the whole file.
+        path.write_text("a = 1\n")
+        reply = await executor.run_editor(
+            {
+                "command": "str_replace",
+                "path": str(path),
+                "old_str": "1",
+                "new_str": "2",
+            }
+        )
+        assert "has been edited" in reply
+        assert path.read_text() == "a = 2\n"
 
     asyncio.run(_exercise())
 
