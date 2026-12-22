@@ -124,7 +124,7 @@ def test_async_loop_config_rejects_bad_windowed_fifo_batches() -> None:
         AsyncLoopConfig(window_fraction=0.3)  # type: ignore[call-arg]
 
 
-def _make_stub_rl_trainer(tmp_path):
+def _make_stub_rl_trainer(tmp_path, *, num_prestarted_groups: int = 0):
     """Create an Controller with a minimal stub config (no Generator validation)."""
     from torchtitan.rl.observability import metrics as m
 
@@ -136,7 +136,7 @@ def _make_stub_rl_trainer(tmp_path):
             pass
 
     class _StubConfig:
-        async_loop = AsyncLoopConfig()
+        async_loop = AsyncLoopConfig(num_prestarted_groups=num_prestarted_groups)
         metrics = m.MetricsProcessor.Config()
         dump_folder = str(tmp_path)
         rollout_recorder = RolloutSampleRecorder.Config()
@@ -216,11 +216,23 @@ def test_rl_trainer_shutdown_is_noop_before_meshes_spawn(tmp_path):
     assert trainer.actor_system is None
 
 
-def test_controller_builds_rollouter_with_training_rollouts_in_flight(tmp_path):
-    controller = _make_stub_rl_trainer(tmp_path)
+@pytest.mark.parametrize(
+    "num_prestarted_groups, max_rollouts_in_flight",
+    [
+        # Default AsyncLoopConfig: (3 + 1) x 8 = 32 groups in flight, x 8 rollouts per group
+        (0, 256),
+        # The worker pool also runs the 8 prestarted groups: 40 x 8
+        (8, 320),
+    ],
+)
+def test_controller_builds_rollouter_with_training_rollouts_in_flight(
+    tmp_path, num_prestarted_groups, max_rollouts_in_flight
+):
+    controller = _make_stub_rl_trainer(
+        tmp_path, num_prestarted_groups=num_prestarted_groups
+    )
 
-    # Default AsyncLoopConfig: (3 + 1) x 8 = 32 groups in flight, x 8 rollouts per group
-    assert controller._rollouter.max_rollouts_in_flight == 256
+    assert controller._rollouter.max_rollouts_in_flight == max_rollouts_in_flight
 
 
 def test_main_reraises_cancellation_after_shutdown(monkeypatch):

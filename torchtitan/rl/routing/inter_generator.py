@@ -58,6 +58,15 @@ class InterGeneratorRouter(Configurable):
         caller sends the generate call there directly, then calls
         ``release_reservation``.
 
+    Held groups:
+        A group may start its envs before it may generate. ``reserve`` holds such a group's
+        calls, so the rollout workers need no signal of their own::
+
+            hold_group(7)          group 7's envs start
+            reserve(...)           its first model calls wait here
+            admit_group(7)         they get their generators
+            or drop_held_groups()  they fail, and group 7's envs close
+
     Singleton:
         Routing decisions read and write mutable states such as
         ``_GeneratorHandle.draining``, and so on. These states are not backed by
@@ -121,10 +130,37 @@ class InterGeneratorRouter(Configurable):
 
         self._strategy = config.strategy.build()
         self._reservations: dict[str, _GeneratorHandle] = {}
+        # Held groups: True once the group may generate, False if it never will.
+        self._held_groups: dict[int, asyncio.Future[bool]] = {}
 
-    def reserve(self, request_id: str, *, routing_session_id: str | None) -> Any:
+    def hold_group(self, group_id: int) -> None:
+        """Make the group's ``reserve`` calls wait until ``admit_group`` or ``drop_held_groups``."""
+        self._held_groups[group_id] = asyncio.get_running_loop().create_future()
+
+    def admit_group(self, group_id: int) -> None:
+        """Let a held group's ``reserve`` calls through, waiting and later ones."""
+        self._held_groups.pop(group_id).set_result(True)
+
+    def drop_held_groups(self) -> None:
+        """Fail the ``reserve`` calls of every held group, waiting and later ones."""
+        for admitted in self._held_groups.values():
+            if not admitted.done():
+                admitted.set_result(False)
+
+    async def reserve(
+        self, request_id: str, *, group_id: int, routing_session_id: str | None
+    ) -> Any:
         """Pick a generator for one generate call, reserve one load unit on it, and
-        return its rank-0 handle."""
+        return its rank-0 handle. Waits first while the group is held."""
+        admitted = self._held_groups.get(group_id)
+        if admitted is not None:
+            # Shielded: a cancelled call must not end the hold for the group's other calls.
+            may_generate = await asyncio.shield(admitted)
+            if not may_generate:
+                raise RuntimeError(
+                    f"training ended before group {group_id} got an active slot"
+                )
+
         assert (
             request_id not in self._reservations
         ), f"request_id {request_id!r} already has a reservation"
@@ -282,4 +318,7 @@ class InterGeneratorRouter(Configurable):
 
     async def close_generators(self) -> list[Any | BaseException]:
         """Close every generator, returning each one's result or exception."""
+        # A crashed run gets here with groups still held. Named through the class: on the Monarch actor,
+        # `self.drop_held_groups` is an endpoint, which can't be called.
+        InterGeneratorRouter.drop_held_groups(self)
         return await self._fanout("close", return_exceptions=True)

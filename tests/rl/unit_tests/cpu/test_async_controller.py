@@ -142,7 +142,11 @@ def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
     controller.generator_router = SimpleNamespace(
         release_groups=SimpleNamespace(call_one=AsyncMock())
     )
-    group_buffer = SimpleNamespace(claim_next=claim_next, finalize_work=finalize_work)
+    group_buffer = SimpleNamespace(
+        claim_next=claim_next,
+        finalize_work=finalize_work,
+        is_prestarted=lambda group_id: False,
+    )
 
     asyncio.run(
         controller._rollout_loop(
@@ -985,6 +989,7 @@ def _run_with_generator_watcher(
             num_training_steps=1,
             max_active_rollout_groups=1,
             window_size=None,
+            num_prestarted_groups=0,
             target_offpolicy_steps=0,
             windowed_fifo_batches=None,
             max_offpolicy_steps=None,
@@ -1205,7 +1210,7 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
         )
 
     # The session reaches both routing layers: the router and the generator's DP routing.
-    reserve.assert_awaited_once_with("r0", routing_session_id="s0")
+    reserve.assert_awaited_once_with("r0", group_id=0, routing_session_id="s0")
     generate_call.assert_awaited_once_with(
         prompt,
         request_id="r0",

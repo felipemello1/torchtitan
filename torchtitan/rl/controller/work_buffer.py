@@ -66,12 +66,15 @@ class RolloutGroupWorkBuffer(Configurable):
     NOTE: a work slot is **NOT** released when marked as FINALIZED or taken by the controller's
     `_training_batch_builder_loop`. Instead, it is only released on `release_active_groups` calls by
     the trainer or data filtering. This is done this way so that we can guarantee we never have more
-    than `max_active_rollout_groups` in the entire pipeline (buffer+queue+training).
-    Otherwise, we would produce born-stale examples.
+    than `max_active_rollout_groups` that generate or wait for training in the entire pipeline
+    (buffer+queue+training). Otherwise, we would produce born-stale examples.
 
     Entry lifecycle vs active slot:
         entry:        WAITING -> CLAIMED -> FINALIZED -> removed by take_finalized()
         active slot:  charged by add_work() ............ freed by release_active_groups()
+
+    Prestarted groups: once every slot is taken, up to `num_prestarted_groups` more groups enter
+    without one. They can be claimed at once, and take a slot in order as slots free up.
 
     Example:
         # target_offpolicy_steps=1, num_prompts_per_train_step=2 -> capacity=4
@@ -90,11 +93,19 @@ class RolloutGroupWorkBuffer(Configurable):
         """No tunables: capacity and window size are derived by the controller."""
 
     def __init__(
-        self, config: Config, *, max_active_rollout_groups: int, window_size: int | None
+        self,
+        config: Config,
+        *,
+        max_active_rollout_groups: int,
+        window_size: int | None,
+        num_prestarted_groups: int = 0,
     ) -> None:
         self._max_active_rollout_groups = max_active_rollout_groups
         self._window_size = window_size
+        self._num_prestarted_groups = num_prestarted_groups
         self._active_rollout_groups = 0
+        # Groups in the buffer without an active slot, oldest first (a dict keeps that order).
+        self._prestarted_group_ids: dict[int, None] = {}
         # metric: Per-flush peak active slots; reset on `.metrics()` call.
         self._active_rollout_groups_peak_since_flush = 0
         self._work_by_group_id: collections.OrderedDict[
@@ -103,8 +114,8 @@ class RolloutGroupWorkBuffer(Configurable):
         # TODO(async-rl): Current we use a condition that alerts ALL rollout workers. There is no need to
         # alert all of them. Consider changing it to an async queue + event.
 
-        # One Condition guards all three waits (slot-free / claimable-WAITING / takeable-FINALIZED):
-        # every mutation notify_all()s and waiters re-check their predicate.
+        # One Condition guards all four waits (slot-free / claimable-WAITING / takeable-FINALIZED /
+        # prestarted-now-active): every mutation notify_all()s and waiters re-check their predicate.
         self._condition = asyncio.Condition()
         self._closed = False
         # TODO(async-rl): warm start -- admit a small number of groups at first and grow the
@@ -114,8 +125,14 @@ class RolloutGroupWorkBuffer(Configurable):
     def _has_active_slot_available(self) -> bool:
         return self._active_rollout_groups < self._max_active_rollout_groups
 
+    def _can_add_work(self) -> bool:
+        return (
+            self._has_active_slot_available()
+            or len(self._prestarted_group_ids) < self._num_prestarted_groups
+        )
+
     async def wait_for_slot(self) -> bool:
-        """Wait until one more rollout group may enter the active buffer.
+        """Wait until one more rollout group may enter the buffer, active or prestarted.
 
         Example:
             # False means the buffer was closed, so the data input loop exits.
@@ -125,25 +142,41 @@ class RolloutGroupWorkBuffer(Configurable):
                 group_index += 1
         """
         async with self._condition:
-            await self._condition.wait_for(
-                lambda: self._closed or self._has_active_slot_available()
-            )
+            await self._condition.wait_for(lambda: self._closed or self._can_add_work())
             return not self._closed
 
     async def add_work(self, work: RolloutGroupWork) -> None:
-        """Admit one rollout group as WAITING and charge one active slot."""
+        """Admit one rollout group as WAITING and charge one active slot. Without a free slot, the
+        group is prestarted: `release_active_groups` charges its slot later."""
         async with self._condition:
-            if not self._has_active_slot_available():
+            if not self._can_add_work():
                 raise RuntimeError(
-                    "RolloutGroupWorkBuffer.add_work called without an active slot"
+                    "RolloutGroupWorkBuffer.add_work called on a full buffer: "
+                    f"{self._active_rollout_groups}/{self._max_active_rollout_groups} active, "
+                    f"{len(self._prestarted_group_ids)}/{self._num_prestarted_groups} prestarted"
                 )
-            self._active_rollout_groups += 1
-            self._active_rollout_groups_peak_since_flush = max(
-                self._active_rollout_groups_peak_since_flush,
-                self._active_rollout_groups,
-            )
+            if self._has_active_slot_available():
+                self._active_rollout_groups += 1
+                self._active_rollout_groups_peak_since_flush = max(
+                    self._active_rollout_groups_peak_since_flush,
+                    self._active_rollout_groups,
+                )
+            else:
+                self._prestarted_group_ids[work.group_id] = None
             self._work_by_group_id[work.group_id] = work
             self._condition.notify_all()
+
+    def is_prestarted(self, group_id: int) -> bool:
+        """Whether the group is in the buffer without an active slot."""
+        return group_id in self._prestarted_group_ids
+
+    async def wait_until_active(self, group_id: int) -> bool:
+        """Rollout loop: wait until a prestarted group has its active slot. False once closed."""
+        async with self._condition:
+            await self._condition.wait_for(
+                lambda: self._closed or not self.is_prestarted(group_id)
+            )
+            return not self._closed
 
     async def claim_next(self) -> RolloutGroupWork | None:
         """Rollout loop: claim the oldest WAITING group (WAITING -> CLAIMED). None once closed."""
@@ -211,8 +244,9 @@ class RolloutGroupWorkBuffer(Configurable):
                 await self._condition.wait()  # nothing finalized inside the window -> stall
 
     async def release_active_groups(self, count: int, *, reason: str) -> None:
-        """Free active slots: the trainer releases trained slots after its model state dict pull;
-        `_training_batch_builder_loop` releases untrainable/filtered slots immediately.
+        """Free active slots; the oldest prestarted groups take them. The trainer releases trained
+        slots after its model state dict pull; `_training_batch_builder_loop` releases
+        untrainable/filtered slots immediately.
 
         Args:
             count:  Number of rollout groups leaving the active slots.
@@ -234,14 +268,17 @@ class RolloutGroupWorkBuffer(Configurable):
                     f"release_active_groups({count}) exceeds active count {self._active_rollout_groups}"
                 )
             self._active_rollout_groups -= count
+            while self._prestarted_group_ids and self._has_active_slot_available():
+                del self._prestarted_group_ids[next(iter(self._prestarted_group_ids))]
+                self._active_rollout_groups += 1
             sl.log_trace_scalar({f"rollout_buffer/released/{reason}": float(count)})
             self._condition.notify_all()
 
     async def close(self) -> None:
         """run() shutdown calls this once. Sets `_closed`, drops buffered work, and wakes every waiter.
 
-        After this, all four waiters unblock and exit their loops: wait_for_slot() returns False, and
-        claim_next()/take_finalized() return None.
+        After this, every waiter unblocks and exits its loop: wait_for_slot() and wait_until_active()
+        return False, and claim_next()/take_finalized() return None.
         """
         async with self._condition:
             self._closed = True
@@ -260,6 +297,11 @@ class RolloutGroupWorkBuffer(Configurable):
             m.Metric(
                 "rollout_buffer/num_groups_claimed",
                 m.NoReduce(float(states.count(state_enum.CLAIMED))),
+            ),
+            # Held until a slot frees. num_groups_waiting and num_groups_claimed count them too.
+            m.Metric(
+                "rollout_buffer/num_groups_prestarted",
+                m.NoReduce(float(len(self._prestarted_group_ids))),
             ),
             m.Metric(
                 "rollout_buffer/num_groups_finalized",

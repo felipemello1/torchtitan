@@ -29,8 +29,9 @@ RolloutGroupWorkBuffer
 | n = num_prompts_per_train_step                                                                                    |
 |                                                                                                                   |
 | caller                        group_buffer call                              state / active slot                  |
-| _data_input_loop              add_work(RolloutGroupWork)                     WAITING; slot acquired               |
+| _data_input_loop              add_work(RolloutGroupWork)                     WAITING; slot acquired or prestarted |
 | _rollout_loop[N]              claim_next()                                   WAITING -> CLAIMED                   |
+| _rollout_loop[N]              wait_until_active(group_id)                    prestarted group: slot acquired      |
 | _rollout_loop[N]              finalize_work(RolloutGroup)                    CLAIMED -> FINALIZED                 |
 | _training_batch_builder_loop  RolloutGroup = take_finalized()                FINALIZED -> taken (slot still held) |
 | _training_batch_builder_loop  release_active_groups(1, "untrainable_group")  slot released                        |
@@ -63,7 +64,7 @@ _trainer_loop
 Backpressure (each loop: what it consumes/produces, and what gates each side):
 _data_input_loop
   produces: RolloutGroupWork into group_buffer
-    waits for:    a free active slot (group_buffer.wait_for_slot)
+    waits for:    a free active slot, or room for one more prestarted group (group_buffer.wait_for_slot)
     unblocked by: _trainer_loop release_active_groups(num_prompts_per_train_step, "trained") after the pull
                   (and _training_batch_builder_loop release_active_groups(1,"untrainable_group"))
 _rollout_loop[N]
@@ -71,8 +72,8 @@ _rollout_loop[N]
     waits for:    a claimable WAITING entry
     unblocked by: _data_input_loop group_buffer.add_work()
   produces: RolloutGroup (group_buffer.finalize_work)
-    waits for:    nothing (admits its own claimed slot)
-    unblocked by: n/a
+    waits for:    an active slot, if the group is prestarted (group_buffer.wait_until_active)
+    unblocked by: _trainer_loop / _training_batch_builder_loop release_active_groups
 
 _training_batch_builder_loop
   consumes: the oldest FINALIZED group inside the window (group_buffer.take_finalized)
@@ -262,6 +263,26 @@ class AsyncLoopConfig(Configurable.Config):
     `target_offpolicy_steps + n`. A value of 1 is FIFO by batch. See
     ``torchtitan/rl/controller/WINDOWED_FIFO.md``."""
 
+    num_prestarted_groups: int = 0
+    """Groups that start their envs (e.g. boot their sandboxes) while they wait for an active slot.
+    Their model calls wait for the slot, so `max_active_rollout_groups` and `max_offpolicy_steps`
+    still hold.
+
+    Example, 4 active slots, `num_prompts_per_train_step=2`, `num_prestarted_groups=2`:
+
+        start               groups 0-3 generate    groups 4-5 start their envs
+        groups 0-1 trained  groups 2-5 generate    groups 6-7 start their envs
+
+    Use it when the trainer waits for batches (`timing/step/wait_for_training_batch`). Start with
+    `num_prompts_per_train_step`: a train step frees that many slots. Raise it while the envs take
+    longer to start than `rollout/prestart_to_active_slot_s` (prestarted groups only).
+
+    Costs:
+    - That many more groups' envs run at once, and the rollouter starts more workers for them.
+    - An env's own rollout timeout may count the wait.
+    - The mean policy age can rise toward `target_offpolicy_steps`: a group takes its policy version at
+      its first model call, and that call now comes as soon as the slot opens."""
+
     group_buffer: RolloutGroupWorkBuffer.Config = field(
         default_factory=RolloutGroupWorkBuffer.Config
     )
@@ -288,6 +309,10 @@ class AsyncLoopConfig(Configurable.Config):
             raise ValueError(
                 f"windowed_fifo_batches must be None or >= 1, got {self.windowed_fifo_batches}"
             )
+        if self.num_prestarted_groups < 0:
+            raise ValueError(
+                f"num_prestarted_groups must be >= 0, got {self.num_prestarted_groups}"
+            )
 
     @property
     def max_active_rollout_groups(self) -> int:
@@ -295,7 +320,7 @@ class AsyncLoopConfig(Configurable.Config):
 
     @property
     def max_rollouts_in_flight(self) -> int:
-        """The most training rollouts in flight at once: groups in flight x group size."""
+        """The most training rollouts that hold an active slot at once. Prestarted ones come on top."""
         return self.max_active_rollout_groups * self.num_samples_per_prompt
 
     @property
@@ -700,8 +725,11 @@ class Controller(Configurable):
             num_topk_logprobs=config.num_topk_logprobs,
             seed=config.generator.debug.seed,
         )
+        async_loop = config.async_loop
         self._rollouter: Rollouter = config.rollouter.build(
-            max_rollouts_in_flight=config.async_loop.max_rollouts_in_flight
+            # Prestarted rollouts run on the rollout workers too.
+            max_rollouts_in_flight=async_loop.max_rollouts_in_flight
+            + async_loop.num_prestarted_groups * async_loop.num_samples_per_prompt
         )
         self.rollout_recorder = config.rollout_recorder.build(
             dump_dir=config.dump_folder
@@ -798,10 +826,11 @@ class Controller(Configurable):
             sampling_config: RequestSampling,
         ) -> Completion | None:
             # TODO: a cancelled caller releases while the generator still runs its call,
-            #   and a caller that dies never releases. Moot today: nothing cancels a
+            #   one cancelled while its group is held never releases what `reserve` takes
+            #   later, and a caller that dies never releases. Moot today: nothing cancels a
             #   generate call, and a dead rollout worker fails the run.
             generator = await generator_router.reserve.call_one(
-                request_id, routing_session_id=routing_session_id
+                request_id, group_id=group_id, routing_session_id=routing_session_id
             )
             try:
                 return await generator.generate.call_one(
@@ -1123,6 +1152,7 @@ class Controller(Configurable):
           group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _training_batch_builder_loop blocked on the buffer)
           -> task.cancel()      (wakes anything blocked on training_batch_queue.put/get; close does NOT wake these)
           -> gather(..., return_exceptions=True)
+          -> generator_router.drop_held_groups()  (prestarted groups' model calls fail, so their envs close)
           -> _maybe_validate_after_training()  (logs ended validations; runs the one after training)
         Shutdown (crash):    any loop raises -> appears in `done` -> run() re-raises -> same finally.
         """
@@ -1150,12 +1180,14 @@ class Controller(Configurable):
             f"max_active_rollout_groups={max_active_rollout_groups}, "
             f"target_offpolicy_steps={async_loop.target_offpolicy_steps}, "
             f"windowed_fifo_batches={async_loop.windowed_fifo_batches}, "
-            f"max_offpolicy_steps={async_loop.max_offpolicy_steps}"
+            f"max_offpolicy_steps={async_loop.max_offpolicy_steps}, "
+            f"num_prestarted_groups={async_loop.num_prestarted_groups}"
         )
 
         self._group_buffer = async_loop.group_buffer.build(
             max_active_rollout_groups=max_active_rollout_groups,
             window_size=window_size,
+            num_prestarted_groups=async_loop.num_prestarted_groups,
         )
 
         # training_batch_queue
@@ -1167,7 +1199,7 @@ class Controller(Configurable):
         generate_fn = self._make_generate_fn()
         release_session_fn = self._make_release_session_fn()
 
-        # One rollout loop per group that can be in flight at once (`max_active_rollout_groups`).
+        # One rollout loop per group that can be in the buffer at once, active or prestarted.
         # A loop is an asyncio task: it rolls out one group at a time, on the worker the rollouter picks.
         # TODO: support warm start
         rollout_tasks = [
@@ -1179,7 +1211,9 @@ class Controller(Configurable):
                 ),
                 name=f"rollout_loop_{loop_index}",
             )
-            for loop_index in range(max_active_rollout_groups)
+            for loop_index in range(
+                max_active_rollout_groups + async_loop.num_prestarted_groups
+            )
         ]
 
         # data_input_loop
@@ -1263,6 +1297,9 @@ class Controller(Configurable):
             )
             self._event_loop_lag.close()
 
+        if async_loop.num_prestarted_groups > 0:
+            # Prestarted groups get no slot anymore: close their envs before the validation after training.
+            await self.generator_router.drop_held_groups.call_one()
         await self._maybe_validate_after_training(step=num_training_steps)
 
     async def _generator_loop(self) -> None:
@@ -1329,7 +1366,8 @@ class Controller(Configurable):
 
     async def _data_input_loop(self, group_buffer: RolloutGroupWorkBuffer) -> None:
         """produces a RolloutGroupWork into group_buffer.
-        waits for:    a free active slot (group_buffer.wait_for_slot)
+        waits for:    a free active slot, or room for one more prestarted group
+            (group_buffer.wait_for_slot)
         unblocked by: _trainer_loop release_active_groups(num_prompts_per_train_step, "trained")
             after the pull (and _training_batch_builder_loop
             release_active_groups(1,"untrainable_group"))
@@ -1372,14 +1410,23 @@ class Controller(Configurable):
             waits for:    a claimable WAITING entry
             unblocked by: _data_input_loop group_buffer.add_work()
         produces: RolloutGroup (group_buffer.finalize_work)
-            waits for:    nothing (admits its own claimed slot)
-            unblocked by: n/a
+            waits for:    an active slot, if the group is prestarted (group_buffer.wait_until_active)
+            unblocked by: _trainer_loop / _training_batch_builder_loop release_active_groups
         """
         while True:
             work = await group_buffer.claim_next()
             if work is None:  # group_buffer closed/shutdown signal
                 logger.info("Buffer closed; rollout loop stopping")
                 return
+
+            admit_task: asyncio.Task[float] | None = None
+            if group_buffer.is_prestarted(work.group_id):
+                # Hold before the rollouts start: an env may call the model at once.
+                await self.generator_router.hold_group.call_one(work.group_id)
+                admit_task = asyncio.create_task(
+                    self._admit_group_once_active(group_buffer, work.group_id)
+                )
+
             try:
                 with sl.log_trace_span("rollout_group"):
                     group = await self._rollouter.run_group_rollouts(
@@ -1406,12 +1453,35 @@ class Controller(Configurable):
                     rollouts=[],
                     metrics=[m.Metric("rollout/group_failures", m.Sum(1.0))],
                 )
+
+            if admit_task is not None:
+                # Also when the rollouts ended early (e.g. no env started): dropping the group frees
+                # an active slot, so it must hold one.
+                group.metrics.append(
+                    m.Metric(
+                        "rollout/prestart_to_active_slot_s", m.Mean(await admit_task)
+                    )
+                )
+
             # The group makes no more generation calls, so its cache salts can go.
             await self.generator_router.release_groups.call_one([work.group_id])
             await group_buffer.finalize_work(group)
 
             # Drop both refs (work.rollout_group is the group too): held groups made every full GC slow.
             del group, work
+
+    async def _admit_group_once_active(
+        self, group_buffer: RolloutGroupWorkBuffer, group_id: int
+    ) -> float:
+        """Let a held group generate once it has its active slot. Returns the seconds it waited."""
+        start = time.perf_counter()
+        is_active = await group_buffer.wait_until_active(group_id)
+        wait_s = time.perf_counter() - start
+
+        # Not active: the buffer closed, and `run` or `close` drops the held groups.
+        if is_active:
+            await self.generator_router.admit_group.call_one(group_id)
+        return wait_s
 
     async def _training_batch_builder_loop(
         self,
