@@ -84,6 +84,13 @@ class ForwardBackwardResult(NamedTuple):
     identical across CP ranks. Trainers average it over the DP mesh; CP ranks
     hold the same value, so CP is not reduced.
     """
+    microbatch_group_events: tuple[torch.Event, ...] = ()
+    """Device events around each microbatch group, to time each group without syncing the host.
+
+    3 groups: event 0 | group 0 | event 1 | group 1 | event 2 | group 2 | event 3
+
+    Empty on CPU and with accelerator graphs.
+    """
 
 
 # Graphable computation returns only loss and its metrics. FLOPs are estimated
@@ -322,6 +329,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
     _forward_backward_accelerator_graph_enabled: bool
     _accelerator_graph_per_microbatch_group_enabled: bool
     _global_routing_token_counts: torch.Tensor
+    _microbatch_group_events: list[torch.Event]
     _dist_moe_runtime: "DistMoeRuntime | None"
 
     def __init__(
@@ -627,6 +635,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 preprocess_microbatch_groups_lazily=(
                     self.config.training.preprocess_microbatch_groups_lazily
                 ),
+                record_microbatch_group_events=self.device.type != "cpu",
             )
             return
 
@@ -732,6 +741,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         )
         global_routing_token_counts = global_routing_token_counts.to(self.device)
         self._forward_backward_num_flops = 0
+        self._microbatch_group_events = []
         if self.config.training.preprocess_microbatch_groups_lazily:
             # _forward_backward_body preprocesses each group just before its forward/backward.
             self._global_routing_token_counts = global_routing_token_counts
@@ -760,7 +770,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
 
         self.loss = loss
         return ForwardBackwardResult(
-            loss, loss_metrics, num_flops=self._forward_backward_num_flops
+            loss,
+            loss_metrics,
+            num_flops=self._forward_backward_num_flops,
+            microbatch_group_events=tuple(self._microbatch_group_events),
         )
 
     def _preprocess_microbatch_groups(
@@ -837,12 +850,19 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         *,
         defer_fsdp_gradient_reduction: bool,
         preprocess_microbatch_groups_lazily: bool = False,
+        record_microbatch_group_events: bool = False,
     ) -> LossAndMetrics:
         """Run all microbatch groups in one graphable call."""
 
         accumulated_loss: torch.Tensor | None = None
         loss_metrics: list[list[dict[str, torch.Tensor]]] = []
         num_accumulation_steps = len(microbatch_groups)
+
+        if record_microbatch_group_events:
+            # SDC replay runs this body more than once per step: keep one run's events.
+            self._microbatch_group_events = []
+            self._record_microbatch_group_event()
+
         for accumulation_index, microbatch_group in enumerate(microbatch_groups):
             is_last_accumulation_step = accumulation_index == num_accumulation_steps - 1
             prepared_inputs = microbatch_group
@@ -909,8 +929,16 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 ]
             )
 
+            if record_microbatch_group_events:
+                self._record_microbatch_group_event()
+
         assert accumulated_loss is not None
         return accumulated_loss, loss_metrics
+
+    def _record_microbatch_group_event(self) -> None:
+        event = torch.Event(self.device, enable_timing=True)
+        event.record()
+        self._microbatch_group_events.append(event)
 
     def _non_pp_forward_backward_microbatch(
         self,

@@ -475,6 +475,19 @@ def test_forward_backward_without_last_pipeline_stage_returns_no_metrics() -> No
     asyncio.run(run())
 
 
+class _FakeEvent:
+    """A device event that the device reached at ``time_ms``."""
+
+    def __init__(self, time_ms: float) -> None:
+        self.time_ms = time_ms
+
+    def synchronize(self) -> None:
+        pass
+
+    def elapsed_time(self, end: "_FakeEvent") -> float:
+        return end.time_ms - self.time_ms
+
+
 def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
     async def run() -> None:
         trainer = object.__new__(Trainer)
@@ -519,6 +532,10 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             setattr(engine, "num_completed_steps", engine.num_completed_steps + 1),
             torch.tensor(2.0),
         )[1]
+        # Three microbatch groups of 9.5, 3.5 and 4 s.
+        trainer._microbatch_group_events = tuple(
+            _FakeEvent(time_ms) for time_ms in (0.0, 9500.0, 13000.0, 17000.0)
+        )
         trainer.engine = engine
         trainer._resume_state = MirroredState()
         trainer.gpu_peak_flops = 1000
@@ -563,6 +580,8 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             "trainer/policy_version": 5.0,
             "trainer/tokens_per_second": 10.0,
             "trainer/tflops": 2.0,
+            "timing/trainer/device_forward_backward_per_microbatch_group/median": 4.0,
+            "timing/trainer/device_forward_backward_per_microbatch_group/max": 9.5,
             "trainer/memory/max_active_gib": 3.0,
             "trainer/memory/max_active_percent": 4.0,
             "trainer/memory/max_reserved_gib": 5.0,

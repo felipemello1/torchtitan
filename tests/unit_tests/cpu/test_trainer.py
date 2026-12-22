@@ -794,6 +794,7 @@ def test_training_engine_skips_gradient_accumulation_graph_when_unsupported() ->
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
+            device=torch.device("cpu"),
             _forward_backward_body=eager_forward_backward,
         ),
     )
@@ -1573,6 +1574,7 @@ def test_initialize_forward_backward_uses_eager_fsdp_reduction_config(
             parallelism_context=SimpleNamespace(
                 pp_enabled=False,
             ),
+            device=torch.device("cpu"),
             _forward_backward_body=forward_backward_body,
         ),
     )
@@ -1744,6 +1746,36 @@ def test_fsdp_gradient_accumulation_reduction_policy(
         assert fsdp_root.is_last_backward_calls == []
         assert fsdp_root.reshard_after_backward_calls == []
         assert fsdp_root.requires_gradient_sync_calls == []
+
+
+def test_forward_backward_records_an_event_around_each_microbatch_group() -> None:
+    calls: list[str] = []
+
+    def forward_backward_microbatch(**kwargs) -> torch.Tensor:
+        calls.append("microbatch")
+        return torch.tensor(1.0)
+
+    engine = object.__new__(TrainingEngine)
+    engine.device = torch.device("cuda")
+    engine.parallelism_context = SimpleNamespace(
+        pp_enabled=False, dp_replicate_enabled=False
+    )
+    engine._non_pp_forward_backward_microbatch = forward_backward_microbatch
+
+    with patch("torchtitan.training_engine.torch.Event") as event_class:
+        event_class.return_value.record.side_effect = lambda: calls.append("event")
+        # Twice, like an SDC replay: only the last run's events are kept.
+        for _ in range(2):
+            calls.clear()
+            engine._forward_backward_body(
+                [("input", "labels", {}, {})] * 2,
+                torch.tensor(2),
+                defer_fsdp_gradient_reduction=False,
+                record_microbatch_group_events=True,
+            )
+
+    assert calls == ["event", "microbatch", "event", "microbatch", "event"]
+    assert len(engine._microbatch_group_events) == 3
 
 
 def test_pp_lazy_preprocessing_prepares_each_group_before_its_step() -> None:

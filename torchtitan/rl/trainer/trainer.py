@@ -4,9 +4,11 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import itertools
 import logging
 import os
 import pickle
+import statistics
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -333,6 +335,7 @@ class Trainer(Configurable):
             global_routing_token_counts=global_routing_token_counts,
         )
         self._num_flops = result.num_flops
+        self._microbatch_group_events = result.microbatch_group_events
         if not engine.pp_has_last_stage:
             return None
         microbatch_metrics: list[dict[str, float]] = []
@@ -404,6 +407,21 @@ class Trainer(Configurable):
             has_quantization=engine.has_quantization,
         )
 
+        # Groups hold equal token counts, so max far above median is a stall: a kernel
+        # compile, an allocator retry, a late read, or another rank's (this rank waits for it).
+        microbatch_group_metrics: dict[str, float] = {}
+        if self._microbatch_group_events:
+            self._microbatch_group_events[-1].synchronize()
+            group_s = [
+                start.elapsed_time(end) / 1000
+                for start, end in itertools.pairwise(self._microbatch_group_events)
+            ]
+            key = "timing/trainer/device_forward_backward_per_microbatch_group"
+            microbatch_group_metrics = {
+                f"{key}/median": statistics.median(group_s),
+                f"{key}/max": max(group_s),
+            }
+
         engine.save_checkpoint(last_step=last_step)
         engine.step_profiler()
         device_mem_stats = engine.device_memory_monitor.get_peak_stats()
@@ -422,6 +440,7 @@ class Trainer(Configurable):
                 "trainer/policy_version": float(self.policy_version),
                 "trainer/tokens_per_second": performance["tokens_per_second"],
                 "trainer/tflops": performance["tflops"],
+                **microbatch_group_metrics,
                 "trainer/memory/max_active_gib": device_mem_stats.max_active_gib,
                 "trainer/memory/max_active_percent": device_mem_stats.max_active_pct,
                 "trainer/memory/max_reserved_gib": device_mem_stats.max_reserved_gib,
