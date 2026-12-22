@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import numpy as np
 import pytest
 import torch
+from renderers import PlaceholderRange
 
 from torchtitan.rl.generator.types import (
     EngineRequest,
@@ -74,6 +75,7 @@ class _FakeExecutor(Executor):
         self.replies = {}
         # Per step, the token range each request computes.
         self.steps: list[list[tuple[int, int]]] = []
+        self.num_preempted = 0
 
     def get_kv_cache_layer_configs(self):
         attention = FullAttentionManager.layer_config(
@@ -113,6 +115,7 @@ class _FakeExecutor(Executor):
             scheduler_output.finished_req_ids | scheduler_output.preempted_req_ids
         ):
             self.requests.pop(request_id, None)
+        self.num_preempted += len(scheduler_output.preempted_req_ids)
 
         for new in scheduler_output.scheduled_new_reqs:
             self.requests[new.req_id] = _WorkerRequest(
@@ -376,7 +379,7 @@ def _run_random_sessions(engine: _Engine, rng: random.Random) -> int:
         rng.shuffle(ready)
         while ready and rng.random() < 0.5:
             session_id = ready.pop()
-            reply = [rng.randrange(1000, 1 << 19) for _ in range(rng.randint(1, 30))]
+            reply = [rng.randrange(1000, 1 << 19) for _ in range(rng.randint(1, 150))]
             reply += [STOP] if rng.random() < 0.7 else []
             num_sessions = engine.sessions.num_sessions
             request_id = engine.add_turn(
@@ -419,13 +422,15 @@ def test_sessions_under_pressure_keep_every_token_right(tmp_path, seed) -> None:
     for _ in range(2):
         engine = _Engine(
             tmp_path,
-            num_blocks=90,
+            num_blocks=70,
             max_num_seqs=6,
             max_num_batched_tokens=64,
             async_scheduling=seed % 2 == 0,
         )
         num_resumed_turns = _run_random_sessions(engine, random.Random(seed))
-        assert num_resumed_turns > 0 and engine.sessions.num_evicted > 0
+        assert num_resumed_turns > 0
+        assert engine.sessions.num_evicted > 0
+        assert engine.model.num_preempted > 0
 
         engine.engine.step()
         assert engine.sessions.num_sessions == 0
@@ -574,6 +579,29 @@ def test_a_second_call_while_the_session_generates_is_an_ordinary_request(
     assert engine.sessions.num_sessions == 1
     _, prefill = engine.run_turn("s", [*PROMPT, *reply, *NEW_TOKENS], REPLY)
     assert prefill == [(81, 86)]
+
+
+def test_an_image_prompt_ends_its_idle_session(tmp_path) -> None:
+    """Later prompts keep the image, so the session's request would hold its blocks for nothing."""
+    engine = _Engine(tmp_path)
+    [history] = _run_first_turns(engine, num_sessions=1)
+    image_request = EngineRequest(
+        request_id="s0/request=2",
+        prompt=Prompt(
+            token_ids=history + NEW_TOKENS,
+            images=(object(),),
+            image_placeholders=(PlaceholderRange(offset=60, length=2),),
+        ),
+        sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=None),
+        group_id=0,
+        routing_session_id="s0",
+        arrival_time=0.0,
+    )
+
+    assert not engine.sessions.add_turn(image_request, sampling_params=None)
+
+    assert engine.sessions.num_sessions == 0
+    assert engine.num_free_blocks == engine.num_free_blocks_at_start
 
 
 def test_session_requests_reject_kv_offload() -> None:

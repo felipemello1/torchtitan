@@ -45,7 +45,8 @@ class VLLMSessionRequests(Configurable):
     What `add_turn` does with a prompt:
 
         history + new tokens             the session's request goes on with the new tokens
-        any other prompt                 the request ends, and a new one computes the whole prompt
+        another text prompt              the request ends, and a new one computes the whole prompt
+        a prompt with images             the request ends; returns False: the caller adds an ordinary request
         the last turn still generates    returns False: the caller adds an ordinary request
 
     An idle session holds its KV blocks and one of vLLM's `max_num_seqs` slots. `after_step` ends idle
@@ -92,13 +93,16 @@ class VLLMSessionRequests(Configurable):
     ) -> bool:
         """Add the session's next turn. Returns False, with nothing added, if the turn needs an
         ordinary request: its session still generates, or its prompt has images."""
-        # TODO: resume image prompts too: the update needs the new images' features.
-        if engine_request.prompt.images:
-            return False
-
         session_id = engine_request.routing_session_id
         session = self._sessions.get(session_id)
         if session is not None and not self._is_idle(session):
+            return False
+
+        # TODO: resume image prompts too: the update needs the new images' features.
+        if engine_request.prompt.images:
+            if session is not None:
+                # Later prompts keep the image, so this request would never go on.
+                self._end(session_id)
             return False
 
         # ======== Go on with the session's request, or start a new one ========
@@ -157,8 +161,8 @@ class VLLMSessionRequests(Configurable):
         scheduler = self._scheduler
         num_running, num_waiting = scheduler.get_request_counts()
         if num_running == 0 and num_waiting > 0:
-            # vLLM refused the first waiting request for lack of blocks (or the batch just drained: one
-            # cheap extra end).
+            # vLLM refused the first waiting request for lack of blocks. If the batch just drained
+            # instead, one session ends early.
             if scheduler.idle_requests:
                 self._evict_longest_idle()
             elif scheduler.kv_holding_waiting:
