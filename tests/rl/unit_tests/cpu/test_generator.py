@@ -137,7 +137,8 @@ def _request_output(
 ):
     return SimpleNamespace(
         request_id=request_id,
-        num_cached_tokens=0,
+        prompt_token_ids=list(range(10)),
+        num_cached_tokens=4,
         metrics=SimpleNamespace(
             first_token_latency=0.012,
             queued_ts=1.0,
@@ -707,6 +708,9 @@ def test_metric_timing_math():
     )
     aggregate = m.MetricsProcessor._aggregate_metrics(metrics)
     assert all(key.startswith("generator/") for key in aggregate)
+    # 10 prompt tokens, 4 of them cached
+    assert aggregate["generator/num_cached_tokens/mean"] == 4
+    assert aggregate["generator/num_uncached_tokens/mean"] == 6
     assert aggregate["generator/num_preemptions/mean"] == 2
     assert aggregate["generator/queue_time_ms/mean"] == pytest.approx(5)
     assert aggregate["generator/time_to_first_token_ms/mean"] == 12

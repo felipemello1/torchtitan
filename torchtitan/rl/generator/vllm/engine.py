@@ -864,11 +864,14 @@ def _extract_request_metrics_inputs(
     stats = request_output.metrics
     if stats is None:
         return RequestMetricsInputs(
-            num_cached_tokens=request_output.num_cached_tokens, has_stats=False
+            num_cached_tokens=request_output.num_cached_tokens,
+            has_stats=False,
+            num_prompt_tokens=len(request_output.prompt_token_ids),
         )
     return RequestMetricsInputs(
         num_cached_tokens=request_output.num_cached_tokens,
         has_stats=True,
+        num_prompt_tokens=len(request_output.prompt_token_ids),
         queued_ts=stats.queued_ts,
         scheduled_ts=stats.scheduled_ts,
         first_token_ts=stats.first_token_ts,

@@ -391,6 +391,11 @@ def _prepare_generation_request_metrics(inputs: RequestMetricsInputs) -> list[m.
     metric_values: dict[str, float] = {}
     if inputs.num_cached_tokens is not None:
         metric_values["generator/num_cached_tokens"] = inputs.num_cached_tokens
+        # The prompt tokens the engine had to prefill. In a multi-turn rollout, far more than
+        # a turn's new tokens means the KV of its earlier turns was lost.
+        metric_values["generator/num_uncached_tokens"] = (
+            inputs.num_prompt_tokens - inputs.num_cached_tokens
+        )
 
     if inputs.has_stats:
         metric_values["generator/queue_time_ms"] = (
