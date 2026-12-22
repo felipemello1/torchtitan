@@ -1251,7 +1251,7 @@ def test_profile_run_tunes_compiled_regions_at_half_the_largest_step(
     steps = []
 
     def dummy_run(num_tokens, *, skip_attn, is_profile, randomize_inputs):
-        # No KV cache exists yet, so attention must be skipped, which vLLM allows only here.
+        # vLLM allows `skip_attn` only on profile steps.
         assert skip_attn and is_profile and randomize_inputs
         steps.append(num_tokens)
 
