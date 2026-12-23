@@ -9,7 +9,8 @@ import unittest
 import torch
 
 from torchtitan.distributed.local_compile import LocalCompileConfig
-from torchtitan.models.qwen3_5.moe import sigmoid_gate
+from torchtitan.models.common.activation import SwiGLU
+from torchtitan.models.qwen3_5.moe import gated_activation
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
@@ -24,22 +25,30 @@ class TestSigmoidGateLocalCompile(unittest.TestCase):
                 *shape, device="cuda", dtype=torch.bfloat16, generator=generator
             )
 
-        self.gate = randn(64, 1).requires_grad_()
-        self.out = randn(64, 128).requires_grad_()
-        self.grad_output = randn(64, 128)
+        self.activation_fn = SwiGLU.Config().build()
+        self.output_gate = randn(1024, 1).requires_grad_()
+        self.gate_up = randn(1024, 2, 1024).requires_grad_()
+        self.grad_output = randn(1024, 1024)
 
     def tearDown(self):
         LocalCompileConfig().apply()
         torch._dynamo.reset()
 
     def test_forward_and_backward_match_reference(self):
-        output = sigmoid_gate(self.gate, self.out)
-        grads = torch.autograd.grad(output, (self.gate, self.out), self.grad_output)
+        output = gated_activation(self.activation_fn, self.gate_up, self.output_gate)
+        grads = torch.autograd.grad(
+            output, (self.output_gate, self.gate_up), self.grad_output
+        )
 
-        # Like the compiled region, keep the sigmoid in fp32 (eager rounds it to bf16).
-        reference = (torch.sigmoid(self.gate.float()) * self.out.float()).bfloat16()
+        # Like the compiled region, compute swiglu * sigmoid in fp32.
+        gate, up = self.gate_up.float().unbind(dim=-2)
+        reference = (
+            torch.nn.functional.silu(gate)
+            * up
+            * torch.sigmoid(self.output_gate.float())
+        ).bfloat16()
         reference_grads = torch.autograd.grad(
-            reference, (self.gate, self.out), self.grad_output
+            reference, (self.output_gate, self.gate_up), self.grad_output
         )
 
         torch.testing.assert_close(output, reference)
@@ -47,20 +56,26 @@ class TestSigmoidGateLocalCompile(unittest.TestCase):
             torch.testing.assert_close(grad, reference_grad)
 
     def test_forward_and_backward_are_batch_invariant(self):
-        output = sigmoid_gate(self.gate, self.out)
-        grads = torch.autograd.grad(output, (self.gate, self.out), self.grad_output)
+        output = gated_activation(self.activation_fn, self.gate_up, self.output_gate)
+        grads = torch.autograd.grad(
+            output, (self.output_gate, self.gate_up), self.grad_output
+        )
 
+        # An uneven split (37 + 987 rows) at the 397B shared expert's hidden size, F = 1024.
+        split_sizes = [37, 987]
         split_results = []
-        for gate, out, grad_output in zip(
-            self.gate.detach().chunk(2),
-            self.out.detach().chunk(2),
-            self.grad_output.chunk(2),
+        for output_gate, gate_up, grad_output in zip(
+            self.output_gate.detach().split(split_sizes),
+            self.gate_up.detach().split(split_sizes),
+            self.grad_output.split(split_sizes),
             strict=True,
         ):
-            gate.requires_grad_()
-            out.requires_grad_()
-            split_output = sigmoid_gate(gate, out)
-            split_grads = torch.autograd.grad(split_output, (gate, out), grad_output)
+            output_gate.requires_grad_()
+            gate_up.requires_grad_()
+            split_output = gated_activation(self.activation_fn, gate_up, output_gate)
+            split_grads = torch.autograd.grad(
+                split_output, (output_gate, gate_up), grad_output
+            )
             split_results.append((split_output, *split_grads))
 
         for full, splits in zip((output, *grads), zip(*split_results), strict=True):

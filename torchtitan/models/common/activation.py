@@ -16,6 +16,18 @@ from torchtitan.config.function import Function
 from torchtitan.distributed.local_compile import local_compile
 
 
+# Backward stacks the gate and up gradients into [..., 2, F]. Both cat limits at 0 make Inductor
+# write each gradient into its half instead of one kernel picking a half per element.
+# autotune_pointwise=False keeps Inductor's default vectorized 1D block config instead of letting
+# small-T warmup pick the half-block config (1.3-1.8x slower at large T), and keeps block choices
+# deterministic across runs.
+BINARY_ACTIVATION_COMPILE_OPTIONS: dict[str, Any] = {
+    "max_pointwise_cat_inputs": 0,
+    "max_complex_pointwise_cat_inputs": 0,
+    "triton.autotune_pointwise": False,
+}
+
+
 class BinaryActivationFn(Function[torch.Tensor], ABC):
     """Base class for gated activations such as SwiGLU, applied to ``w13``'s output.
 
@@ -28,21 +40,12 @@ class BinaryActivationFn(Function[torch.Tensor], ABC):
         pass
 
     # recompile_limit=16: ~3 graphs per static F; DeepSeek-V3 at TP8 needs 10 (default 8).
-    # Backward stacks the gate and up gradients into [..., 2, F]. Both limits at 0 make Inductor write
-    # each gradient into its half, not one kernel that picks a half per element. Both are needed.
-    # autotune_pointwise=False keeps Inductor's default vectorized 1D block config instead of letting
-    # small-T warmup pick the half-block config (1.3-1.8x slower at large T), and keeps block choices
-    # deterministic across runs.
     @local_compile(
         "fused_binary_activation",
         is_batch_invariant=True,
         is_bitwise=False,
         recompile_limit=16,
-        options={
-            "max_pointwise_cat_inputs": 0,
-            "max_complex_pointwise_cat_inputs": 0,
-            "triton.autotune_pointwise": False,
-        },
+        options=BINARY_ACTIVATION_COMPILE_OPTIONS,
     )
     def __call__(
         self, gate_up: torch.Tensor, *, offsets: torch.Tensor | None = None

@@ -19,6 +19,10 @@ from torchtitan.distributed.spmd_types import (
     spmd_mesh_group,
     spmd_sparse_mesh,
 )
+from torchtitan.models.common.activation import (
+    BINARY_ACTIVATION_COMPILE_OPTIONS,
+    BinaryActivationFn,
+)
 from torchtitan.models.common.feed_forward import DenseFeedForward
 from torchtitan.models.common.linear import Linear
 
@@ -32,6 +36,11 @@ class SigmoidGatedFeedForward(DenseFeedForward):
 
     def __init__(self, config: Config):
         super().__init__(config)
+        if config.w2.bias:
+            raise ValueError(
+                "SigmoidGatedFeedForward gates w2's input, so w2 must have no bias, "
+                f"got bias={config.w2.bias}"
+            )
         self.gate = config.gate.build()
 
     def _gather_shared_input_and_compute_projections(
@@ -50,34 +59,38 @@ class SigmoidGatedFeedForward(DenseFeedForward):
                 dst=spmd.R,
                 backward_options={"op_dtype": x_TD.dtype},
             )
-
-        gate_up_T2F = self.w13(x_TD)
-        gate_out_T1 = self.gate(x_TD)
-        if ep_enabled and sp_enabled and tp_group is not None:
-            # The R -> S(0) slice reads the gate projection output with bare ops.
-            remat.recompute_needs_tensor(gate_out_T1)
-            gate_out_T1 = spmd.redistribute(
-                gate_out_T1,
-                tp_group,
-                src=spmd.R,
-                dst=spmd.S(0),
-                backward_options={"op_dtype": gate_out_T1.dtype},
-            )
-        return gate_up_T2F, gate_out_T1
+        return self.w13(x_TD), self.gate(x_TD)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # w13, gate, and w2 declare their own remat regions.
-        gate_up_T2F, gate_out_T1 = self._gather_shared_input_and_compute_projections(x)
-        remat.recompute_needs_tensor(gate_up_T2F)
-        out_TD = self.w2(self.activation_fn(gate_up_T2F))
-        remat.recompute_needs_tensor(out_TD, gate_out_T1)
-        return sigmoid_gate(gate_out_T1, out_TD)
+        gate_up_T2F, output_gate_T1 = self._gather_shared_input_and_compute_projections(
+            x
+        )
+        remat.recompute_needs_tensor(gate_up_T2F, output_gate_T1)
+        return self.w2(
+            gated_activation(self.activation_fn, gate_up_T2F, output_gate_T1)
+        )
 
 
-@local_compile("shared_expert_gate", is_batch_invariant=True, is_bitwise=False)
-def sigmoid_gate(gate_T1: torch.Tensor, out_TD: torch.Tensor) -> torch.Tensor:
-    """Scale each token's output by the sigmoid of its gate."""
-    return torch.sigmoid(gate_T1) * out_TD
+@local_compile(
+    "shared_expert_gate",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    options=BINARY_ACTIVATION_COMPILE_OPTIONS,
+)
+def gated_activation(
+    activation_fn: BinaryActivationFn,
+    gate_up_T2F: torch.Tensor,
+    output_gate_T1: torch.Tensor,
+) -> torch.Tensor:
+    """Scale the hidden activation by the sigmoid of each token's output gate.
+
+    ``w2`` is linear and has no bias, so gating its input gates its output:
+
+        w2(hidden_TF) * sigmoid(output_gate_T1)    multiplies D values per token
+        w2(hidden_TF * sigmoid(output_gate_T1))    multiplies F, e.g. D = 4096, F = 1024
+    """
+    return activation_fn(gate_up_T2F) * torch.sigmoid(output_gate_T1)
 
 
 __all__ = ["SigmoidGatedFeedForward"]
