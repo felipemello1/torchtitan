@@ -10,6 +10,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import torch_remat as remat
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.elastic.utils.distributed import get_free_port
 from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
@@ -501,10 +502,13 @@ def _build_fully_sharded_linear(
     reduce_dtype: torch.dtype,
     *,
     reshard_after_forward: bool = False,
+    **config_kwargs,
 ) -> Linear:
     torch.manual_seed(0)
     linear = (
-        linear_cls.Config(in_features=128, out_features=128, bias=False)
+        linear_cls.Config(
+            in_features=128, out_features=128, bias=False, **config_kwargs
+        )
         .build()
         .cuda()
         .bfloat16()
@@ -614,12 +618,16 @@ def _run_backward_linear_matches_references(
     world_size: int,
     port: int,
     reshard_after_forward: bool,
+    recompute_in_mxfp8: bool,
 ) -> None:
     """Test MXFP8BackwardLinear against two layers that FSDP shards the same way.
 
     The forward must be bitwise equal to ``Linear``'s and the gradients to
     ``MXFP8Linear``'s. With reshard_after_forward=True, FSDP frees the weight
     that forward saved and refills it before backward quantizes it.
+
+    recompute_in_mxfp8=True checkpoints the layer with a ``square``, whose
+    backward multiplies by the recomputed output.
     """
     os.environ["MASTER_ADDR"] = "localhost"
     os.environ["MASTER_PORT"] = str(port)
@@ -635,8 +643,13 @@ def _run_backward_linear_matches_references(
                 mesh,
                 torch.bfloat16,
                 reshard_after_forward=reshard_after_forward,
+                **config_kwargs,
             )
-            for linear_cls in (MXFP8BackwardLinear, Linear, MXFP8Linear)
+            for linear_cls, config_kwargs in (
+                (MXFP8BackwardLinear, {"recompute_in_mxfp8": recompute_in_mxfp8}),
+                (Linear, {}),
+                (MXFP8Linear, {}),
+            )
         )
         torch.manual_seed(1 + rank)
         x = torch.randn(
@@ -644,11 +657,16 @@ def _run_backward_linear_matches_references(
         )
         x_reference = x.detach().clone().requires_grad_()
 
-        output = linear(x)
-        assert torch.equal(output, bf16_reference(x))
+        def run(layer: Linear, x: torch.Tensor) -> torch.Tensor:
+            if not recompute_in_mxfp8:
+                return layer(x)
+            return remat.checkpoint(region_name="block")(lambda x: layer(x).square())(x)
+
+        output = run(linear, x)
+        assert torch.equal(output, run(bf16_reference, x))
 
         output.sum().backward()
-        mxfp8_reference(x_reference).sum().backward()
+        run(mxfp8_reference, x_reference).sum().backward()
         assert torch.equal(x.grad, x_reference.grad)
         assert torch.equal(
             linear.weight.grad.to_local(), mxfp8_reference.weight.grad.to_local()
@@ -657,11 +675,12 @@ def _run_backward_linear_matches_references(
         dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("recompute_in_mxfp8", [False, True])
 @pytest.mark.parametrize("reshard_after_forward", [False, True])
-def test_mxfp8_backward_linear_under_fsdp(reshard_after_forward):
+def test_mxfp8_backward_linear_under_fsdp(reshard_after_forward, recompute_in_mxfp8):
     mp.spawn(
         _run_backward_linear_matches_references,
-        args=(2, get_free_port(), reshard_after_forward),
+        args=(2, get_free_port(), reshard_after_forward, recompute_in_mxfp8),
         nprocs=2,
         join=True,
     )

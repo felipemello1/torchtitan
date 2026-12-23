@@ -12,6 +12,7 @@ MXFP8 training can provide substantial training speedups for models where the ma
 - [MXFP8 for Linear Modules](#mxfp8-for-linear-modules)
   - [Input Activation Storage](#input-activation-storage)
   - [Backward Only](#backward-only)
+    - [Recompute in MXFP8](#recompute-in-mxfp8)
   - [Usage](#usage)
 - [MXFP8 for Grouped GEMMs (MoE)](#mxfp8-for-grouped-gemms-moe)
   - [Usage](#usage-1)
@@ -118,9 +119,9 @@ current implementation applies the configured format to both executions. An
 MXFP8-selected linear therefore produces rowwise and columnwise operands
 during the original forward, discards the columnwise result, and produces it
 again during recomputation. Ideally, it would produce only the rowwise operand
-in the original forward and produce both operands during recomputation. We keep
-one policy for both executions to avoid adding recomputation detection and a
-second execution-dependent autograd contract.
+in the original forward and produce both operands during recomputation.
+`MXFP8Linear` keeps one policy for both executions, because they would otherwise
+save different tensors, which the checkpoint rejects.
 
 More granular `torch.remat` policies introduce additional choices about which
 operations and tensors are saved or recomputed. The optimal format is therefore
@@ -184,6 +185,69 @@ against `Linear`, lowest and highest of two runs on a shared host:
 
 The two smaller layers take 126% to 259% more at every size. Measure your trainer
 before you turn this on.
+
+##### Recompute in MXFP8
+
+A trainer that recomputes activations to save memory runs each forward twice.
+`recompute_in_mxfp8=True` moves the second one to MXFP8:
+
+| | Its output feeds | `backward_only=True` | and `recompute_in_mxfp8=True` |
+| --- | --- | --- | --- |
+| First forward | The loss | BF16 | BF16 |
+| Recomputed forward | Only the backward | BF16 | MXFP8 |
+| Input and weight gradients | The layer below and the optimizer | MXFP8 | MXFP8 |
+
+So the logprobs stay the same, bit for bit.
+
+```python
+config.trainer.activation_remat = ActivationRematConfig(
+    save_regions=["feed_forward.w2.*"]
+)
+config.trainer = apply_transforms(
+    config.trainer,
+    [
+        MXFP8LinearTransform(
+            fqns=["feed_forward"], backward_only=True, recompute_in_mxfp8=True
+        ),
+        MXFP8LinearTransform(fqns=["attention"], backward_only=True),
+    ],
+)
+```
+
+- **Use it when the trainer must recompute to fit in memory.** The default policy
+  saves every dense layer. The option does nothing there.
+- **Save `w2`.** When the block ends with `x + w2(...)`, nothing reads the
+  recomputed output of `w2`. Saving its regions skips that work, with the same
+  gradients and the same memory. The `*` includes the TP reduction after `w2`: if
+  only that is replayed, each rank keeps `w2`'s partial output for it. A model with
+  a norm after the FFN does read it, so it needs `FullActivationRematConfig`. The
+  gradient was not checked on such a model.
+- **List only FFN projections.** With attention projections, some tokens get a wrong
+  gradient, see the second table.
+- **Use CUDA graphs.** Without them, launching the extra kernels takes CPU time. At
+  10,240 tokens, the config above then takes 433 ms, and `Linear` 359 ms.
+
+Forward plus backward of one Qwen3-4B microbatch, 34,816 tokens, one GB300, CUDA
+graphs, in ms (peak memory is from the same run without CUDA graphs).
+`recompute_in_mxfp8` is on for the FFN only:
+
+| What the backward recomputes | Peak memory | `Linear` | `backward_only` | `recompute_in_mxfp8` | `MXFP8Linear` |
+| --- | --- | --- | --- | --- | --- |
+| All but `w2`, as above | 36 GiB | 920 | 808 | 783 | 714 |
+| Everything, `FullActivationRematConfig` | 36 GiB | 954 | 865 | 807 | 747 |
+| No dense layer, `DefaultActivationRematConfig` | 104 GiB | 765 | 673 | no effect | 626 |
+
+Cosine similarity of the whole gradient with BF16's, on 60 Qwen3-4B microbatches of
+34,816 tokens. The text is source code and the advantages are +1 or -1, so these are
+not real rollouts:
+
+| FFN and attention projections in MXFP8 | Median | Lowest | Below 0.95 |
+| --- | --- | --- | --- |
+| Gradients only | 0.997 | 0.994 | 0 of 60 |
+| and the recomputed FFN | 0.996 | 0.984 | 0 of 60 |
+| and the recomputed attention output | 0.996 | 0.941 | 1 of 60 |
+| and the recomputed query, key and value | 0.994 | -0.401 | 3 of 60 |
+| and the first forward (`MXFP8Linear`) | 0.788 | 0.353 | 60 of 60 |
 
 #### Usage
 

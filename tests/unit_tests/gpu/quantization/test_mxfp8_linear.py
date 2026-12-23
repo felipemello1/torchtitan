@@ -9,6 +9,7 @@ from functools import partial
 import pytest
 import torch
 import torch.nn as nn
+import torch_remat as remat
 from torch.utils.checkpoint import checkpoint
 
 
@@ -709,6 +710,64 @@ def test_mxfp8_backward_linear_matches_linear_forward_and_mxfp8_linear_gradients
         assert torch.equal(
             parameter.grad, mxfp8_reference.get_parameter(name).grad
         ), name
+
+
+@_NUM_LINEARS
+@pytest.mark.parametrize(
+    ("recompute_in_mxfp8", "save_regions", "compiled", "expected_recompute_cls"),
+    [
+        (False, [], False, Linear),
+        (True, [], False, MXFP8Linear),
+        (True, [], True, MXFP8Linear),
+        (True, ["linear"], False, Linear),
+    ],
+    ids=["bf16", "mxfp8", "mxfp8-compiled", "saved-output"],
+)
+def test_mxfp8_backward_linear_runs_only_the_recomputed_forward_in_mxfp8(
+    num_linears, recompute_in_mxfp8, save_regions, compiled, expected_recompute_cls
+):
+    """``square`` shows both forwards, each compared bitwise with a reference layer.
+
+    first forward:       output = linear(x) ** 2           equal to ``Linear``'s
+    recomputed forward:  grad_out = 2 * linear(x)          equal to the expected class's
+    """
+    dims = dict(in_features=128, out_features=96, num_linears=num_linears, bias=True)
+    linear = MXFP8BackwardLinear.Config(
+        **dims, recompute_in_mxfp8=recompute_in_mxfp8, inplace_wgrad_accum=not compiled
+    ).build()
+    linear.cuda().bfloat16().configure_remat_regions(save_regions)
+    references = {}
+    for reference_cls in (Linear, MXFP8Linear):
+        references[reference_cls] = reference_cls.Config(**dims).build().cuda()
+        references[reference_cls].bfloat16().load_state_dict(linear.state_dict())
+    # Other tests compile the same forward, and Dynamo limits its graphs per function.
+    torch._dynamo.reset()
+    linear_fn = torch.compile(linear, fullgraph=True) if compiled else linear
+
+    @remat.checkpoint(region_name="block")
+    def block(x):
+        output = linear_fn(x)
+        remat.recompute_needs_tensor(output)
+        return output.square()
+
+    # The second step finds both compiled graphs in the cache; the third recompiles.
+    for num_rows in (37, 37, 64):
+        x = torch.randn(
+            num_rows, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        x_reference = x.detach().clone().requires_grad_()
+        linear.zero_grad()
+        references[MXFP8Linear].zero_grad()
+        output = block(x)
+        output.sum().backward()
+
+        assert torch.equal(output, references[Linear](x).square())
+        grad_out = 2 * references[expected_recompute_cls](x).detach()
+        references[MXFP8Linear](x_reference).backward(grad_out)
+        assert torch.equal(x.grad, x_reference.grad)
+        for name, parameter in linear.named_parameters():
+            reference_grad = references[MXFP8Linear].get_parameter(name).grad
+            assert torch.equal(parameter.grad, reference_grad), name
 
 
 @pytest.mark.parametrize(

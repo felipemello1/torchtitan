@@ -792,6 +792,18 @@ def test_mxfp8_transform_backward_only_rejects_mxfp8_saved_inputs():
 
 
 @pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"fqns": ["w2"]}, "requires backward_only=True"),
+        ({"backward_only": True}, "requires explicit fqns"),
+    ],
+)
+def test_mxfp8_transform_rejects_recompute_in_mxfp8(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        MXFP8LinearTransform(recompute_in_mxfp8=True, **kwargs)
+
+
+@pytest.mark.parametrize(
     "config_factory, mxfp8_fqns",
     [
         (
@@ -1087,16 +1099,20 @@ def test_deepseek_nvfp4_recipes_preserve_quantization_and_routing(
             )
 
 
-def test_mxfp8_transform_backward_only_converts_matching_fqns(monkeypatch):
+@pytest.mark.parametrize("recompute_in_mxfp8", [False, True])
+def test_mxfp8_transform_backward_only_converts_matching_fqns(
+    monkeypatch, recompute_in_mxfp8
+):
     if MXFP8Linear is None:
         pytest.skip("torchao MXFP8Linear is unavailable")
     monkeypatch.setattr(quantization_transform, "has_cuda_capability", lambda *_: True)
 
-    converted = MXFP8LinearTransform(fqns=["w2"], backward_only=True).transform(
-        _dense_feed_forward_config()
-    )
+    converted = MXFP8LinearTransform(
+        fqns=["w2"], backward_only=True, recompute_in_mxfp8=recompute_in_mxfp8
+    ).transform(_dense_feed_forward_config())
 
     assert type(converted.w2) is MXFP8BackwardLinear.Config
+    assert converted.w2.recompute_in_mxfp8 is recompute_in_mxfp8
     assert type(converted.w13) is Linear.Config
     assert has_quantization(converted)
 
