@@ -289,6 +289,7 @@ def _run(layout: str) -> dict[str, dict]:
                 [[microbatch]],
                 microbatch.loss_token_counts * fsdp,
                 microbatch.routing_token_counts * fsdp,
+                num_forward_only_groups=0,
             )
         )
         parts = [None] * dist.get_world_size()

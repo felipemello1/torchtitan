@@ -13,6 +13,7 @@ from torchtitan.rl.trainer.losses import (
     DPPOLoss,
     GRPOLoss,
     IcePopLoss,
+    ScoreCentering,
 )
 from torchtitan.rl.trainer.losses.policy_gradient import (
     _normalize,
@@ -152,6 +153,38 @@ def _dppo_logits_grad_and_metrics(
     )
     loss.backward()
     return logits.grad, metrics
+
+
+@pytest.mark.parametrize(
+    "loss_cls", [DAPOLoss, GRPOLoss, CISPOLoss, IcePopLoss, DPPOLoss]
+)
+def test_zero_advantage_tokens_have_exactly_no_gradient(loss_cls) -> None:
+    """`TrainingBatchBuilder.Config.skip_zero_advantage_backward` skips their backward."""
+    torch.manual_seed(0)
+    num_tokens, vocab_size = 64, 16
+    logits = torch.randn(num_tokens, vocab_size, requires_grad=True)
+    generator_logprobs = (logits.detach() + torch.randn_like(logits)).log_softmax(-1)
+    topk = generator_logprobs.topk(4)
+    labels = topk.indices[:, 0]
+    advantages = torch.where(torch.arange(num_tokens) < 32, 0.0, 0.5)
+
+    loss, _ = loss_cls.Config(
+        score_centering=ScoreCentering.Config(num_topk_logprobs=4)
+    ).build()(
+        logits=logits,
+        labels=labels,
+        global_loss_token_counts=torch.tensor(num_tokens),
+        generator_logprobs=topk.values[:, 0],
+        temperature=torch.ones(num_tokens),
+        advantages=advantages,
+        loss_mask=torch.ones(num_tokens, dtype=torch.bool),
+        generator_topk_token_ids=topk.indices,
+        generator_topk_logprobs=topk.values,
+    )
+    loss.backward()
+
+    assert not logits.grad[:32].any()
+    assert logits.grad[32:].any()
 
 
 def test_dppo_drops_tokens_that_moved_past_threshold() -> None:

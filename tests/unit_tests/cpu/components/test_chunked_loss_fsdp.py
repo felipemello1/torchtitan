@@ -6,7 +6,9 @@
 
 import copy
 import itertools
+from contextlib import nullcontext
 from functools import partial
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -22,6 +24,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.pipeline_parallel import _build_pipeline_schedule
+from torchtitan.training_engine import TrainingEngine
 
 
 class _Decoder(torch.nn.Module):
@@ -300,12 +303,126 @@ def _exercise_multi_output_head(device, world_size):
             )
 
 
+def _advantage_weighted_loss(logits, labels, count, *, advantages):
+    nll = torch.nn.functional.cross_entropy(logits, labels, reduction="none")
+    return (nll * advantages).sum() / count, {}
+
+
 class TestChunkedLossFSDP(DTensorTestBase):
     device_type = "cpu"
 
     @property
     def world_size(self):
         return 4
+
+    @with_comms
+    def test_forward_only_groups_keep_every_gradient(self):
+        # The first num_zero_groups of 4 groups have advantage 0 on every rank. With 4, the last
+        # group still runs a backward, and every gradient is 0.
+        torch.set_num_threads(1)
+        device = torch.device(self.device_type, self.rank)
+        for replicated, deferred, num_zero_groups in itertools.product(
+            (False, True), (False, True), (2, 4)
+        ):
+            mesh = init_device_mesh(
+                self.device_type,
+                (2, 2) if replicated else (self.world_size,),
+                mesh_dim_names=("dp_replicate", "dp_shard")
+                if replicated
+                else ("dp_shard",),
+            )
+            torch.manual_seed(42)
+            model = _Decoder().to(device)
+            fully_shard(model.projection, mesh=mesh)
+            fully_shard(
+                [model.norm, model.lm_head], mesh=mesh, reshard_after_forward=False
+            )
+            fully_shard(model, mesh=mesh)
+            loss_fn = ChunkedLossWrapper.Config(num_chunks=4).build()
+            loss_fn.set_lm_head(model.lm_head)
+            loss_fn.loss_fn = _advantage_weighted_loss
+
+            engine = object.__new__(TrainingEngine)
+            engine.model_parts = [model]
+            engine.loss_fn = loss_fn
+            engine.config = SimpleNamespace(
+                debug=SimpleNamespace(spmd_typechecking=False)
+            )
+            engine.parallelism_context = SimpleNamespace(
+                pp_enabled=False,
+                dp_replicate_enabled=replicated,
+                activate_spmd=lambda **kwargs: nullcontext(),
+            )
+            all_gathers_per_group = []
+            run_group = engine._non_pp_forward_backward_microbatch
+
+            def record_group(*, run_backward, **kwargs):
+                with patch.object(
+                    dist, "all_gather_single", wraps=dist.all_gather_single
+                ) as all_gather:
+                    loss = run_group(run_backward=run_backward, **kwargs)
+                all_gathers_per_group.append(all_gather.call_count)
+                # A leftover root would make the next forward skip FSDP's root hooks.
+                state = model._get_fsdp_state()
+                if state._state_ctx.iter_forward_root is not None:
+                    raise RuntimeError(f"FSDP forward still open, {run_backward=}")
+                if not run_backward and state._comm_ctx.post_forward_order:
+                    raise RuntimeError("A forward-only group left its forward order")
+                return loss
+
+            engine._non_pp_forward_backward_microbatch = record_group
+            torch.manual_seed(1000 + self.rank)
+            groups = [
+                (
+                    model.sample_inputs(device),
+                    torch.randint(16, (8,), device=device),
+                    {},
+                    {
+                        "advantages": torch.randn(8, device=device)
+                        * (index >= num_zero_groups)
+                    },
+                )
+                for index in range(4)
+            ]
+
+            def run(step_groups, num_forward_only_groups):
+                model.zero_grad(set_to_none=True)
+                all_gathers_per_group.clear()
+                loss, _ = engine._forward_backward_body(
+                    step_groups,
+                    torch.tensor(32, device=device),
+                    defer_fsdp_gradient_reduction=deferred,
+                    num_forward_only_groups=num_forward_only_groups,
+                )
+                gradients = {
+                    name: parameter.grad.to_local().clone()
+                    for name, parameter in model.named_parameters()
+                }
+                return loss, gradients, list(all_gathers_per_group)
+
+            num_forward_only = min(num_zero_groups, 3)
+            full_loss, full_gradients, _ = run(groups, 0)
+            _, _, expected_all_gathers = run(groups[num_forward_only:], 0)
+            loss, gradients, all_gathers = run(groups, num_forward_only)
+
+            label = f"{replicated=}/{deferred=}/{num_zero_groups=}"
+            if not torch.equal(loss, full_loss):
+                raise RuntimeError(f"{label}: loss {loss} != {full_loss}")
+            for name, expected in full_gradients.items():
+                if self.device_type == "cpu":
+                    if not torch.equal(gradients[name], expected):
+                        raise RuntimeError(f"{label}: the gradient of {name} changed")
+                else:
+                    # NCCL may add the ranks' terms in another order from call to call.
+                    _compare(gradients[name], expected, f"{label}/{name}")
+                if expected.any() != (num_zero_groups < 4):
+                    raise RuntimeError(f"{label}: unexpected zeros in {name}")
+            # A backward group all-gathers as if no forward-only group ran before it.
+            if all_gathers[num_forward_only:] != expected_all_gathers:
+                raise RuntimeError(
+                    f"{label}: all-gathers {all_gathers}, expected "
+                    f"{expected_all_gathers} in the backward groups"
+                )
 
     @with_comms
     def test_accumulation_and_recovery(self):

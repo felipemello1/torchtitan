@@ -105,12 +105,14 @@ class SDCReplayMismatchTrainingEngine(TrainingEngine):
         labels: torch.Tensor | tuple[torch.Tensor, ...],
         model_kwargs: dict[str, Any],
         loss_kwargs: dict[str, Any],
+        run_backward: bool = True,
     ) -> torch.Tensor:
         loss = super()._non_pp_forward_backward_microbatch(
             inputs=inputs,
             labels=labels,
             model_kwargs=model_kwargs,
             loss_kwargs=loss_kwargs,
+            run_backward=run_backward,
         )
         self._num_forward_backward_calls += 1
         if self._num_forward_backward_calls != 2 or dist.get_rank() != 0:
@@ -196,10 +198,7 @@ def llama3_debugmodel_sdc_replay_accelerator_graph() -> Trainer.Config:
 def llama3_debugmodel_default() -> Trainer.Config:
     config = llama3_debugmodel(seq_len=2048)
     _set_spmd_typechecking(config, typechecking=True)
-    # TODO: re-enable once rocprofiler-sdk stops deadlocking in queue
-    # interposition when Kineto starts tracing (rocm10.1/gfx950 hangs at step 2).
-    if torch.version.hip is None:
-        config.profiler.trace = KinetoTraceProfiler.Config()
+    config.profiler.trace = KinetoTraceProfiler.Config()
     config.metrics.loggers = [TensorBoardLogger.Config()]
     return config
 
@@ -319,8 +318,8 @@ def muse_glimmer_debugmodel_fsdp2_pp2_deferred_gradient_reduction() -> Trainer.C
     config.parallelism.num_pp_microbatches = 8
     config.parallelism.pipeline_parallel_schedule = "Interleaved1F1B"
     config.parallelism.data_parallel_shard_degree = 2
-    config.parallelism.fsdp_defer_gradient_reduction = True
-    config.parallelism.fsdp_reshard_after_forward = "never"
+    config.parallelism.storage_sharding.defer_gradient_reduction = True
+    config.parallelism.storage_sharding.reshard_after_forward = "never"
     config.training.num_tokens_per_microbatch_per_dp_rank = 2048
     config.training.num_tokens_per_train_step = 65536
     return config
@@ -611,7 +610,7 @@ def llama3_debugmodel_fsdp2_tp2_cp2() -> Trainer.Config:
 def llama3_debugmodel_fsdp_reshard_always() -> Trainer.Config:
     config = llama3_debugmodel(seq_len=2048)
     _set_spmd_typechecking(config, typechecking=True)
-    config.parallelism.fsdp_reshard_after_forward = "always"
+    config.parallelism.storage_sharding.reshard_after_forward = "always"
     return config
 
 
@@ -670,7 +669,7 @@ def muse_glimmer_debugmodel_fsdp2_per_group_accelerator_graph() -> Trainer.Confi
 def muse_glimmer_debugmodel_fsdp2_deferred_gradient_reduction() -> Trainer.Config:
     config = muse_glimmer_debugmodel(seq_len=2048)
     _set_spmd_typechecking(config, typechecking=True)
-    config.parallelism.fsdp_defer_gradient_reduction = True
+    config.parallelism.storage_sharding.defer_gradient_reduction = True
     config.training.num_tokens_per_microbatch_per_dp_rank = 16384
     config.training.num_tokens_per_train_step = 65536
     return config
@@ -1189,6 +1188,7 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             golden_numerics_path=(
                 "tests/assets/losses/{execution_mode}/{gpu_arch}/sft.txt"
             ),
+            loss_compare_seed_config=llama3_debugmodel_sft,
         ),
         IntegrationTestDefinition(
             configs=[llama3_debugmodel_sft_multiturn],

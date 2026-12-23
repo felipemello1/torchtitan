@@ -47,6 +47,7 @@ from torchtitan.distributed.activation_remat import (
 )
 from torchtitan.distributed.batch_invariant import set_batch_invariance
 from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype_
+from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_forward_only
 from torchtitan.distributed.pipeline_parallel import (
     prepare_pipeline_schedule_for_accelerator_graph,
 )
@@ -176,16 +177,16 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 )
 
             if (
-                self.parallelism.fsdp_enable_cpu_offloading
+                self.parallelism.storage_sharding.enable_cpu_offloading
                 and "dp_shard" not in self.debug.distinct_seed_mesh_axes
             ):
                 raise ValueError(
-                    "parallelism.fsdp_enable_cpu_offloading requires 'dp_shard' in "
-                    "debug.distinct_seed_mesh_axes; otherwise every FSDP shard "
-                    "is initialized with the same CPU RNG stream."
+                    "parallelism.storage_sharding.enable_cpu_offloading requires "
+                    "'dp_shard' in debug.distinct_seed_mesh_axes; otherwise every "
+                    "FSDP shard is initialized with the same CPU RNG stream."
                 )
 
-            if self.parallelism.fsdp_enable_cpu_offloading and (
+            if self.parallelism.storage_sharding.enable_cpu_offloading and (
                 self.parallelism.tensor_parallel_degree > 1
                 or self.parallelism.context_parallel_degree > 1
             ):
@@ -195,9 +196,21 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 # encoders are FSDP-sharded over dp_shard only, so Replicate(cp)),
                 # so no choice of distinct axes initializes both correctly.
                 raise ValueError(
-                    "parallelism.fsdp_enable_cpu_offloading does not support "
-                    "tensor_parallel_degree > 1 or context_parallel_degree > 1: "
+                    "parallelism.storage_sharding.enable_cpu_offloading does not "
+                    "support tensor_parallel_degree > 1 or context_parallel_degree > 1: "
                     "TP and CP ranks would initialize identical parameter shards."
+                )
+
+            if (
+                self.comm.process_group_options
+                and self.parallelism.storage_sharding.enable_cpu_offloading
+            ):
+                # The world group is then "<device>:<backend>,cpu:gloo"; an axis
+                # override names one backend and would drop gloo for that axis's
+                # CPU collectives.
+                raise ValueError(
+                    "comm.process_group_options is not supported with "
+                    "parallelism.storage_sharding.enable_cpu_offloading"
                 )
 
             if self.parallelism.num_pp_microbatches <= 0:
@@ -220,10 +233,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                     raise ValueError(
                         "Per-group accelerator graphs do not support SDC replay."
                     )
-                if self.parallelism.fsdp_defer_gradient_reduction:
+                if self.parallelism.storage_sharding.defer_gradient_reduction:
                     raise ValueError(
                         "Per-group accelerator graphs require "
-                        "parallelism.fsdp_defer_gradient_reduction=False."
+                        "parallelism.storage_sharding.defer_gradient_reduction=False."
                     )
             if self.training.preprocess_microbatch_groups_lazily:
                 if not self.training.disable_accelerator_graphs:
@@ -270,6 +283,16 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                         "are enabled: set sdc_replayer.num_replays=1 or "
                         "training.disable_accelerator_graphs=True."
                     )
+            # The storage config's model checks run in
+            # validate_model_training_config (config/validation.py), which
+            # doesn't receive the loss, checkpointer or optimizers, so its
+            # trainer checks run here.
+            self.parallelism.storage_sharding.validate_trainer(
+                loss=self.loss,
+                checkpointer=self.checkpointer,
+                optim=self.optim,
+                trainer=type(self)._owner,
+            )
 
     config: Config
     device: torch.device
@@ -353,12 +376,15 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         with sl.log_trace_span("torch_distributed_init"):
             topology = dist_utils.init_distributed(
                 config.comm,
-                enable_cpu_backend=config.parallelism.fsdp_enable_cpu_offloading,
+                enable_cpu_backend=config.parallelism.storage_sharding.enable_cpu_offloading,
                 base_folder=self.output_dir,
                 pipeline_parallel_degree=config.parallelism.pipeline_parallel_degree,
             )
         self.parallelism_context = ParallelismContext.from_config(
-            config.parallelism, topology, dump_folder=self.output_dir
+            config.parallelism,
+            topology,
+            dump_folder=self.output_dir,
+            process_group_options=config.comm.process_group_options,
         )
         # DeviceMesh subgroups do not inherit the world group's timeout.
         dist_utils.set_pg_timeouts(
@@ -409,7 +435,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         if create_seed_checkpoint:
             init_device = "cpu"
             buffer_device = None
-        elif self.config.parallelism.fsdp_enable_cpu_offloading:
+        elif self.config.parallelism.storage_sharding.enable_cpu_offloading:
             init_device = "cpu"
             buffer_device = torch.device(self.device.type)
         else:
@@ -478,7 +504,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
 
         # Under create_seed_checkpoint the params are plain tensors, not DTensors.
         init_dtensor_params_on_cpu = (
-            self.config.parallelism.fsdp_enable_cpu_offloading
+            self.config.parallelism.storage_sharding.enable_cpu_offloading
             and not create_seed_checkpoint
         )
         with self.parallelism_context.activate_spmd():
@@ -588,7 +614,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         eager_forward_backward_fn = partial(
             self._forward_backward_body,
             defer_fsdp_gradient_reduction=(
-                self.config.parallelism.fsdp_defer_gradient_reduction
+                self.config.parallelism.storage_sharding.defer_gradient_reduction
             ),
         )
         self._run_forward_backward = eager_forward_backward_fn
@@ -693,10 +719,39 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         microbatch_groups: list[list[TrainingMicrobatch]],
         global_loss_token_counts: int | torch.Tensor,
         global_routing_token_counts: torch.Tensor,
+        num_forward_only_groups: int = 0,
     ) -> ForwardBackwardResult:
-        """Run all microbatch groups for one optimizer update."""
+        """Run all microbatch groups for one optimizer update.
+
+        Args:
+            num_forward_only_groups: How many groups, from the first, skip the backward
+                because their gradient is 0 on every rank. Not supported with pipeline
+                parallelism or accelerator graphs.
+
+        Example (4 groups, num_forward_only_groups=2):
+
+            groups 0, 1   forward and loss under no_grad
+            groups 2, 3   forward, loss and backward
+        """
         if not microbatch_groups:
             raise ValueError("microbatch_groups must not be empty.")
+        # The last group's backward gives every parameter a gradient and, with deferred
+        # reduction, reduces them.
+        if not 0 <= num_forward_only_groups < len(microbatch_groups):
+            raise ValueError(
+                "num_forward_only_groups must be at least 0 and leave one group that runs "
+                f"a backward, got {num_forward_only_groups} of {len(microbatch_groups)} "
+                "groups."
+            )
+        if num_forward_only_groups > 0 and (
+            self.parallelism_context.pp_enabled
+            or self._forward_backward_accelerator_graph_enabled
+        ):
+            raise ValueError(
+                f"num_forward_only_groups={num_forward_only_groups} is not supported with "
+                "pipeline parallelism or accelerator graphs."
+            )
+
         self.num_accumulation_steps = len(microbatch_groups)
         self.garbage_collector.run(self.num_completed_steps + 1)
         self.optim.zero_grad(
@@ -715,12 +770,20 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             step_inputs = self._preprocess_microbatch_groups(
                 microbatch_groups,
                 global_routing_token_counts=global_routing_token_counts,
+                num_forward_only_groups=num_forward_only_groups,
+            )
+
+        run_forward_backward = self._run_forward_backward
+        if num_forward_only_groups > 0:
+            # Only the eager body takes this argument; the accelerator graph runners do not.
+            run_forward_backward = partial(
+                run_forward_backward, num_forward_only_groups=num_forward_only_groups
             )
 
         if self.sdc_replayer is not None:
             loss, loss_metrics = self.sdc_replayer.run_fwd_bwd(
                 partial(
-                    self._run_forward_backward,
+                    run_forward_backward,
                     step_inputs,
                     global_loss_token_counts,
                 ),
@@ -728,7 +791,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 get_loss=lambda output: output[0],
             )
         else:
-            loss, loss_metrics = self._run_forward_backward(
+            loss, loss_metrics = run_forward_backward(
                 step_inputs,
                 global_loss_token_counts,
             )
@@ -743,14 +806,16 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         microbatch_groups: list[list[TrainingMicrobatch]],
         *,
         global_routing_token_counts: torch.Tensor,
+        num_forward_only_groups: int = 0,
     ) -> list[tuple[Any, ...]]:
         """Preprocess all microbatch groups outside CUDA capture."""
         return [
             self._preprocess_microbatch_group(
                 microbatch_group,
                 global_routing_token_counts=global_routing_token_counts,
+                run_backward=index >= num_forward_only_groups,
             )
-            for microbatch_group in microbatch_groups
+            for index, microbatch_group in enumerate(microbatch_groups)
         ]
 
     def _preprocess_microbatch_group(
@@ -758,6 +823,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         microbatch_group: list[TrainingMicrobatch],
         *,
         global_routing_token_counts: torch.Tensor,
+        run_backward: bool = True,
     ) -> tuple[Any, ...]:
         """Preprocess one group: ``(inputs, labels, model_kwargs, loss_kwargs)``, or with PP
         ``(arg_mbs, kwarg_mbs, target_mbs, loss_kwarg_mbs)``."""
@@ -765,8 +831,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         for microbatch in microbatch_group:
             # Preprocessing sees unsharded CPU inputs and runs outside graph
             # capture and SDC replay, so each microbatch is counted once.
-            self._forward_backward_num_flops += self.flops_estimator(
-                microbatch.as_input_dict()
+            num_flops = self.flops_estimator(microbatch.as_input_dict())
+            # The estimate covers one part forward and two parts backward.
+            self._forward_backward_num_flops += (
+                num_flops if run_backward else num_flops // 3
             )
             with (
                 sl.log_trace_span("preprocess_inputs"),
@@ -812,6 +880,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         *,
         defer_fsdp_gradient_reduction: bool,
         preprocess_microbatch_groups_lazily: bool = False,
+        num_forward_only_groups: int = 0,
     ) -> LossAndMetrics:
         """Run all microbatch groups in one graphable call."""
 
@@ -820,6 +889,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         num_accumulation_steps = len(microbatch_groups)
         for accumulation_index, microbatch_group in enumerate(microbatch_groups):
             is_last_accumulation_step = accumulation_index == num_accumulation_steps - 1
+            run_backward = accumulation_index >= num_forward_only_groups
             prepared_inputs = microbatch_group
             if preprocess_microbatch_groups_lazily:
                 # TODO: this waits ~4 ms per microbatch on pageable inputs and varlen's host sync
@@ -827,6 +897,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 prepared_inputs = self._preprocess_microbatch_group(
                     microbatch_group,
                     global_routing_token_counts=self._global_routing_token_counts,
+                    run_backward=run_backward,
                 )
 
             if self.parallelism_context.dp_replicate_enabled:
@@ -869,6 +940,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                         **loss_kwargs,
                         "global_loss_token_counts": global_loss_token_counts,
                     },
+                    run_backward=run_backward,
                 )
                 group_loss_metrics = [self.loss_metrics]
 
@@ -894,9 +966,13 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         labels: torch.Tensor | tuple[torch.Tensor, ...],
         model_kwargs: dict[str, Any],
         loss_kwargs: dict[str, Any],
+        run_backward: bool = True,
     ) -> torch.Tensor:
-        with self.parallelism_context.activate_spmd(
-            typechecking=self.config.debug.spmd_typechecking,
+        with (
+            self.parallelism_context.activate_spmd(
+                typechecking=self.config.debug.spmd_typechecking,
+            ),
+            torch.set_grad_enabled(run_backward),
         ):
             pred = self.model_parts[0](inputs, **model_kwargs)
             loss, self.loss_metrics = self.loss_fn(
@@ -905,8 +981,11 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 **loss_kwargs,
             )
             del pred
-            with spmd.no_typecheck():
-                loss.backward()
+            if run_backward:
+                with spmd.no_typecheck():
+                    loss.backward()
+            else:
+                complete_fsdp_forward_only(self.model_parts[0])
         return loss
 
     def _pp_forward_backward_microbatch_group(

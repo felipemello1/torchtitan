@@ -27,6 +27,7 @@ from torchtitan.components.data.types import (
 )
 from torchtitan.components.optim import GradientClipper, Optim
 from torchtitan.distributed.accelerator_graph import wrap_with_accelerator_graph
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.observability.kernel_spans import KernelSpanRecorder
@@ -399,14 +400,21 @@ def test_pp_forward_backward_copies_global_counts_and_nests_metrics() -> None:
 
 
 @pytest.mark.parametrize(
-    ("per_group_graph", "lazily", "set_to_none"),
-    [(False, False, True), (True, False, False), (False, True, True)],
+    ("per_group_graph", "lazily", "set_to_none", "num_forward_only_groups"),
+    [
+        (False, False, True, 0),
+        (True, False, False, 0),
+        (False, True, True, 0),
+        (False, True, True, 1),
+        (False, False, True, 1),
+    ],
 )
 def test_forward_backward_runs_whole_accumulation(
     monkeypatch,
     per_group_graph: bool,
     lazily: bool,
     set_to_none: bool,
+    num_forward_only_groups: int,
 ) -> None:
     captured: dict[str, Any] = {}
     events: list[str] = []
@@ -428,8 +436,11 @@ def test_forward_backward_runs_whole_accumulation(
 
     losses = iter((torch.tensor(1.0), torch.tensor(2.0)))
 
-    def forward_backward_body(*, inputs, labels, model_kwargs, loss_kwargs):
+    def forward_backward_body(
+        *, inputs, labels, model_kwargs, loss_kwargs, run_backward
+    ):
         captured.setdefault("fwd_bwd_args", []).append((inputs, labels, model_kwargs))
+        captured.setdefault("run_backward", []).append(run_backward)
         events.append("forward")
         torch.testing.assert_close(
             loss_kwargs["global_loss_token_counts"], torch.tensor(2)
@@ -450,8 +461,10 @@ def test_forward_backward_runs_whole_accumulation(
     )
     engine.config = SimpleNamespace(
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
-            fsdp_reshard_after_forward="default",
+            storage_sharding=SimpleNamespace(
+                defer_gradient_reduction=False,
+                reshard_after_forward="default",
+            ),
         ),
         training=SimpleNamespace(
             disable_accelerator_graphs=True,
@@ -467,6 +480,7 @@ def test_forward_backward_runs_whole_accumulation(
     engine.garbage_collector = SimpleNamespace(run=MagicMock())
     engine.optim = SimpleNamespace(zero_grad=MagicMock())
     engine._accelerator_graph_per_microbatch_group_enabled = per_group_graph
+    engine._forward_backward_accelerator_graph_enabled = per_group_graph
     engine.sdc_replayer = None
     engine._non_pp_forward_backward_microbatch = forward_backward_body
     engine._run_forward_backward = partial(
@@ -487,6 +501,7 @@ def test_forward_backward_runs_whole_accumulation(
         microbatch_groups=[[microbatch] for microbatch in microbatches],
         global_loss_token_counts=2,
         global_routing_token_counts=torch.tensor([2]),
+        num_forward_only_groups=num_forward_only_groups,
     )
 
     torch.testing.assert_close(result.loss, torch.tensor(3.0))
@@ -494,7 +509,9 @@ def test_forward_backward_runs_whole_accumulation(
         1.0,
         2.0,
     ]
-    assert result.num_flops == 200
+    assert captured["run_backward"] == [num_forward_only_groups == 0, True]
+    # A forward without a backward counts a third of the 100 FLOPs.
+    assert result.num_flops == (133 if num_forward_only_groups else 200)
     assert engine.num_accumulation_steps == 2
     assert engine.ntokens_seen == 114
     # Lazy preprocessing moves each microbatch to the device just before its forward.
@@ -522,6 +539,31 @@ def test_forward_backward_runs_whole_accumulation(
         "max_num_documents": 4,
         "processor": "VALUE",
     }
+
+
+@pytest.mark.parametrize(
+    ("num_forward_only_groups", "pp_enabled", "graph_enabled", "match"),
+    [
+        (-1, False, False, "at least 0"),
+        (2, False, False, "leave one group that runs a backward"),
+        (1, True, False, "pipeline parallelism"),
+        (1, False, True, "accelerator graphs"),
+    ],
+)
+def test_forward_backward_rejects_forward_only_groups(
+    num_forward_only_groups: int, pp_enabled: bool, graph_enabled: bool, match: str
+) -> None:
+    engine = object.__new__(TrainingEngine)
+    engine.parallelism_context = SimpleNamespace(pp_enabled=pp_enabled)
+    engine._forward_backward_accelerator_graph_enabled = graph_enabled
+
+    with pytest.raises(ValueError, match=match):
+        engine.forward_backward(
+            microbatch_groups=[[_batch()], [_batch()]],
+            global_loss_token_counts=1,
+            global_routing_token_counts=torch.tensor([1]),
+            num_forward_only_groups=num_forward_only_groups,
+        )
 
 
 def test_accelerator_graph_wrapper_returns_graph_owned_output():
@@ -666,8 +708,10 @@ def test_training_engine_configures_gradient_accumulation_accelerator_graph(
                 ),
                 parallelism=SimpleNamespace(
                     enable_sequence_parallel=False,
-                    fsdp_defer_gradient_reduction=True,
-                    fsdp_reshard_after_forward="never",
+                    storage_sharding=SimpleNamespace(
+                        defer_gradient_reduction=True,
+                        reshard_after_forward="never",
+                    ),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -726,7 +770,7 @@ def test_training_engine_replays_one_accelerator_graph_per_microbatch_group() ->
                     disable_accelerator_graphs=False,
                 ),
                 parallelism=SimpleNamespace(
-                    fsdp_defer_gradient_reduction=False,
+                    storage_sharding=SimpleNamespace(defer_gradient_reduction=False),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -785,7 +829,7 @@ def test_training_engine_skips_gradient_accumulation_graph_when_unsupported() ->
                 ),
                 parallelism=SimpleNamespace(
                     enable_sequence_parallel=False,
-                    fsdp_defer_gradient_reduction=False,
+                    storage_sharding=SimpleNamespace(defer_gradient_reduction=False),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -857,6 +901,7 @@ def test_optim_update_clips_before_parameter_update() -> None:
         pp_enabled=False,
         ep_enabled=False,
         get_optional_mesh=lambda name: None,
+        storage_sharding=FullyShardConfig(),
     )
     optim.parameters = []
     optim.optimizers = optimizers
@@ -867,7 +912,7 @@ def test_optim_update_clips_before_parameter_update() -> None:
         return torch.tensor(2.0)
 
     with patch(
-        "torchtitan.components.optim.optim.dist_utils.clip_grad_norm_",
+        "torchtitan.distributed.storage_sharding.fsdp.FullyShardConfig.clip_grad_norm_",
         side_effect=clip_grad_norm,
     ):
         grad_norm = optim._update(torch.tensor(1.0))
@@ -1204,7 +1249,9 @@ def test_engine_prepares_pp_metadata_before_accelerator_graph(
             accelerator_graph_per_microbatch_group=per_group,
             preprocess_microbatch_groups_lazily=False,
         ),
-        parallelism=SimpleNamespace(fsdp_defer_gradient_reduction=False),
+        parallelism=SimpleNamespace(
+            storage_sharding=SimpleNamespace(defer_gradient_reduction=False)
+        ),
         debug=SimpleNamespace(spmd_typechecking=False),
     )
     engine.parallelism_context = SimpleNamespace(
@@ -1262,8 +1309,10 @@ def test_engine_replay_checks_whole_accumulation() -> None:
             num_tokens_per_microbatch_per_dp_rank=1,
         ),
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
-            fsdp_reshard_after_forward="default",
+            storage_sharding=SimpleNamespace(
+                defer_gradient_reduction=False,
+                reshard_after_forward="default",
+            ),
         ),
     )
     engine.parallelism_context = SimpleNamespace(
@@ -1330,8 +1379,10 @@ def test_replay_failure_propagates_from_engine():
             disable_accelerator_graphs=True, preprocess_microbatch_groups_lazily=False
         ),
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
-            fsdp_reshard_after_forward="default",
+            storage_sharding=SimpleNamespace(
+                defer_gradient_reduction=False,
+                reshard_after_forward="default",
+            ),
         ),
     )
     engine.parallelism_context = SimpleNamespace(dp_enabled=False, pp_enabled=False)
@@ -1503,8 +1554,10 @@ def test_accelerator_graph_accumulation_supports_eager_gradient_reduction() -> N
                 ),
                 sdc_replayer=None,
                 parallelism=SimpleNamespace(
-                    fsdp_defer_gradient_reduction=False,
-                    fsdp_reshard_after_forward="never",
+                    storage_sharding=SimpleNamespace(
+                        defer_gradient_reduction=False,
+                        reshard_after_forward="never",
+                    ),
                 ),
             ),
             model_parts=[],
@@ -1549,8 +1602,10 @@ def test_initialize_forward_backward_uses_eager_fsdp_reduction_config(
                     preprocess_microbatch_groups_lazily=lazily,
                 ),
                 parallelism=SimpleNamespace(
-                    fsdp_defer_gradient_reduction=configured_defer,
-                    fsdp_reshard_after_forward="default",
+                    storage_sharding=SimpleNamespace(
+                        defer_gradient_reduction=configured_defer,
+                        reshard_after_forward="default",
+                    ),
                 ),
                 sdc_replayer=None,
             ),
@@ -1733,13 +1788,14 @@ def test_fsdp_gradient_accumulation_reduction_policy(
 def test_pp_lazy_preprocessing_prepares_each_group_before_its_step() -> None:
     events: list[str] = []
 
-    def preprocess(microbatch_group, *, global_routing_token_counts):
+    def preprocess(microbatch_group, *, global_routing_token_counts, run_backward):
         events.append(f"preprocess group{int(microbatch_group[0].input.item())}")
         torch.testing.assert_close(global_routing_token_counts, torch.tensor([5]))
         return TrainingEngine._preprocess_microbatch_group(
             engine,
             microbatch_group,
             global_routing_token_counts=global_routing_token_counts,
+            run_backward=run_backward,
         )
 
     def pp_step(*, finalize_gradients, **kwargs):

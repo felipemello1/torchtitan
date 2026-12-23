@@ -27,10 +27,6 @@ from torchtitan.rl.transport.rdma_microbatch import RDMAMicrobatch
 
 class _TrainerActorEndpoints:
     @concurrent_endpoint
-    async def initialize_torchstore_client(self) -> None:
-        await super().initialize_torchstore_client()
-
-    @concurrent_endpoint
     async def register_model_state_dict_source(
         self,
         config: ModelStateDictTransport.Config,
@@ -69,11 +65,13 @@ class _TrainerActorEndpoints:
         ),
         global_loss_token_counts: torch.Tensor,
         global_routing_token_counts: torch.Tensor,
+        num_forward_only_groups: int,
     ) -> dict[str, float] | None:
         return await super().forward_backward(
             microbatch_groups,
             global_loss_token_counts,
             global_routing_token_counts,
+            num_forward_only_groups,
         )
 
     @concurrent_endpoint

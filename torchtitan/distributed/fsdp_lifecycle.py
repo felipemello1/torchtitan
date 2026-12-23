@@ -41,6 +41,28 @@ def complete_fsdp_grouped_forward(module: FSDPModule, output: Any) -> Any:
     return output
 
 
+def complete_fsdp_forward_only(root: nn.Module) -> None:
+    """Clear what FSDP keeps for a backward, after a forward that has none.
+
+    With norm and lm_head in one group, norm running in the model and lm_head in the loss:
+
+        left after the forward       effect on the next microbatch
+        the group's open forward     its forward skips FSDP's root hooks and stream waits
+        the group's full weights     held in memory until the group runs again
+        the forward order            its backward all-gathers a group that nothing reads
+    """
+    if not isinstance(root, FSDPModule):
+        return
+
+    root_state = root._get_fsdp_state()
+    for state in root_state._state_ctx.all_states:
+        module = cast(FSDPModule, state._modules[-1])
+        complete_fsdp_grouped_forward(module, None)
+        module.reshard()
+    # TODO: Use a public way to end an iteration without a backward once FSDP2 has one.
+    root_state._end_backward_iteration()
+
+
 @contextmanager
 def fsdp_partial_backwards(
     module: nn.Module, *, run_backward: bool, outer_backward_follows: bool

@@ -18,6 +18,9 @@ from unittest.mock import AsyncMock, Mock, patch
 import numpy as np
 import pytest
 import torch
+from torchtitan.components.loss import CrossEntropyLoss
+from torchtitan.models.common.dist_moe.runtime import DistMoeRuntime
+from torchtitan.models.common.moe import MicrobatchWiseLoadBalanceLoss, MoE
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
 from torchtitan.rl.controller.metrics import (
@@ -111,6 +114,50 @@ def test_greedy_training_sampling_raises() -> None:
     )
     with pytest.raises(ValueError, match="generator.sampling.temperature"):
         dataclasses.replace(config, generator=generator)
+
+
+@pytest.mark.parametrize(
+    "unsupported, match",
+    [
+        ("loss", "needs a PolicyGradientLoss"),
+        ("aux_loss", "does not support auxiliary losses"),
+        ("accelerator_graphs", "disable_accelerator_graphs=True"),
+        ("pipeline_parallel_degree", "does not support trainer pipeline parallelism"),
+        ("expert_parallel_degree", "got expert_parallel_degree=2"),
+        ("context_parallel_degree", "context_parallel_degree=2"),
+        ("dist_moe", "Dist-MoE=True"),
+    ],
+)
+def test_skip_zero_advantage_backward_rejects(unsupported: str, match: str) -> None:
+    from torchtitan_recipes.tests.rl.alphabet_sort import rl_grpo_qwen3_moe_debug_varlen
+
+    config = rl_grpo_qwen3_moe_debug_varlen()
+    trainer = config.trainer
+    trainer.parallelism.expert_parallel_degree = 1
+    batch_builder = dataclasses.replace(
+        config.async_loop.training_batch_builder,
+        skip_zero_advantage_backward=True,
+        rdma_min_tensor_bytes=None,
+    )
+    async_loop = dataclasses.replace(
+        config.async_loop, training_batch_builder=batch_builder
+    )
+    # Valid as it is: only the change below makes it raise.
+    dataclasses.replace(config, async_loop=async_loop)
+
+    if unsupported == "loss":
+        trainer.loss = CrossEntropyLoss.Config()
+    elif unsupported == "aux_loss":
+        _, moe_config, _, _ = next(trainer.model.traverse(MoE.Config))
+        moe_config.router.aux_loss = MicrobatchWiseLoadBalanceLoss.Config(coeff=1e-3)
+    elif unsupported == "accelerator_graphs":
+        trainer.training.disable_accelerator_graphs = False
+    elif unsupported == "dist_moe":
+        trainer.dist_moe_runtime = DistMoeRuntime.Config()
+    else:
+        setattr(trainer.parallelism, unsupported, 2)
+    with pytest.raises(ValueError, match=match):
+        dataclasses.replace(config, async_loop=async_loop)
 
 
 def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
@@ -1312,12 +1359,12 @@ def test_validate_rolls_out_each_prompt_n_times(
     controller.config = SimpleNamespace(
         async_loop=SimpleNamespace(
             validation=ValidationConfig(
-                steps=2, num_samples_per_prompt=num_samples_per_prompt
+                steps=2, num_samples_per_prompt=num_samples_per_prompt, top_p=0.95
             )
         )
     )
     controller._sampling = RequestSampling(
-        temperature=0.8, stop_token_ids=[1], num_topk_logprobs=0, seed=7
+        temperature=0.8, stop_token_ids=[1], num_topk_logprobs=20, seed=7
     )
     controller._validation_group_ids = itertools.count(start=-1, step=-1)
     controller.generator_router = SimpleNamespace(
@@ -1339,8 +1386,9 @@ def test_validate_rolls_out_each_prompt_n_times(
 
     calls = run_group_rollouts.call_args_list
     assert [call.kwargs["group_size"] for call in calls] == [num_samples_per_prompt] * 2
+    # Validation drops the top-k rows, so its top_p < 1 needs no top_k.
     expected_sampling = RequestSampling(
-        temperature=1.0, stop_token_ids=[1], num_topk_logprobs=0, seed=7
+        temperature=1.0, top_p=0.95, stop_token_ids=[1], num_topk_logprobs=0, seed=7
     )
     assert [call.kwargs["sampling"] for call in calls] == [expected_sampling] * 2
     aggregated = m.MetricsProcessor._aggregate_metrics(metrics)
@@ -1352,6 +1400,10 @@ def test_validate_rolls_out_each_prompt_n_times(
 def test_validation_config_rejects_bad_sampling() -> None:
     with pytest.raises(ValueError, match="temperature"):
         ValidationConfig(temperature=-1.0)
+    with pytest.raises(ValueError, match="top_p"):
+        ValidationConfig(top_p=0.0)
+    with pytest.raises(ValueError, match="top_p"):
+        ValidationConfig(top_p=1.5)
     with pytest.raises(ValueError, match="num_samples_per_prompt"):
         ValidationConfig(num_samples_per_prompt=0)
     with pytest.raises(ValueError, match="greedy"):

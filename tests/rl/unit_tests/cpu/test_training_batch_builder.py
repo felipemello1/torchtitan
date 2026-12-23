@@ -28,7 +28,10 @@ from torchtitan.models.qwen3_5 import QWEN3_5_VISION_PROCESSOR_KWARGS
 from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
 
 from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
-from torchtitan.rl.trainer.training_sample_builder import TrainingSample
+from torchtitan.rl.trainer.training_sample_builder import (
+    TrainingSample,
+    TrainingSampleGroup,
+)
 
 
 def _make_samples(lengths: list[int]) -> list[TrainingSample]:
@@ -257,6 +260,120 @@ def test_packing_preserves_all_samples_and_capacity_constraints() -> None:
             for rank_samples in row
             for sample in rank_samples
         ) == list(range(len(samples)))
+
+
+@pytest.mark.parametrize(
+    "zero_advantage_lengths, other_lengths, max_num_documents, expected_forward_only",
+    [
+        ([7, 7, 2, 2, 2], [6, 6], None, 2),  # one 2 fills the padding next to each 6
+        ([2], [6, 6], 1, 1),  # no document slot left next to a 6
+        ([8], [4, 4], None, 0),  # a row for the 8 would save no backward
+        # 2 backward rows full of documents + 3 forward-only rows cost more than 3 mixed rows.
+        ([5] * 6, [1] * 12, 3, 0),
+        ([7, 6, 5, 4], [], None, 1),  # the last of 2 rows still runs a backward
+    ],
+)
+def test_zero_advantage_samples_get_forward_only_rows(
+    zero_advantage_lengths, other_lengths, max_num_documents, expected_forward_only
+) -> None:
+    samples = _make_samples(zero_advantage_lengths + other_lengths)
+    for sample in samples[len(zero_advantage_lengths) :]:
+        sample.advantage[1:] = 0.5
+    group = TrainingSampleGroup(group_id=0, training_samples=samples, metrics=[])
+    batches = []
+    for skip in (False, True):
+        training_batch_builder = TrainingBatchBuilder.Config(
+            skip_zero_advantage_backward=skip,
+            max_num_documents=max_num_documents,
+            rdma_min_tensor_bytes=None,
+        ).build(
+            num_tokens_per_microbatch_per_dp_rank=8,
+            max_context_length=8,
+            num_prompts_per_train_step=1,
+            dp_degree=2,
+            pad_id=0,
+            temperature=1.0,
+            num_topk_logprobs=0,
+            replays_kept_sets=False,
+        )
+        batch, _ = training_batch_builder.add_training_samples(training_sample_group=group)
+        batches.append(batch)
+    default_batch, batch = batches
+
+    assert default_batch.num_forward_only_groups == 0
+    assert batch.num_forward_only_groups == expected_forward_only
+    # In these cases the split never adds a row.
+    assert len(batch.microbatch_groups) == len(default_batch.microbatch_groups)
+    for [row] in batch.microbatch_groups[:expected_forward_only]:
+        assert all(not microbatch.advantages.any() for microbatch in row)
+    # Every sample is packed once, and the loss divides by the same token count.
+    assert sorted(
+        int(length)
+        for [row] in batch.microbatch_groups
+        for microbatch in row
+        for length in _document_lengths(microbatch)
+    ) == sorted(zero_advantage_lengths + other_lengths)
+    assert torch.equal(
+        batch.global_loss_token_counts, default_batch.global_loss_token_counts
+    )
+
+
+@pytest.mark.parametrize("fill_order", [(0, 1), (1, 0)])
+def test_zero_advantage_padding_fill_prefers_the_bin_with_the_same_image(
+    image_paths, fill_order
+) -> None:
+    training_batch_builder = TrainingBatchBuilder.Config(
+        skip_zero_advantage_backward=True, rdma_min_tensor_bytes=None
+    ).build(
+        num_tokens_per_microbatch_per_dp_rank=64,
+        max_context_length=64,
+        num_prompts_per_train_step=1,
+        dp_degree=1,
+        pad_id=0,
+        temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
+        vision_processor=_VISION_PROCESSOR,
+    )
+    images = [_prompt_image(path, offset=1) for path in image_paths]
+    # Each image has one long sample with a gradient, and one short sample at advantage 0. The
+    # two 56-token samples need a forward-only row each.
+    samples = [_image_sample(index, [image], 40) for index, image in enumerate(images)]
+    for sample in samples:
+        sample.advantage[-1] = 0.5
+    samples += [_image_sample(index + 2, [images[index]], 20) for index in fill_order]
+    samples += [_image_sample(index + 4, [images[0]], 56) for index in range(2)]
+
+    rows, num_forward_only = training_batch_builder._assign_forward_only_first(samples)
+
+    assert num_forward_only == 2
+    for [bin_] in rows[num_forward_only:]:
+        assert len(bin_) == 2
+        assert len({image.hash_value for sample in bin_ for image in sample.images}) == 1
+
+
+def test_skip_zero_advantage_backward_rejects_pipeline_microbatches() -> None:
+    with pytest.raises(ValueError, match="num_pp_microbatches=2"):
+        TrainingBatchBuilder.Config(
+            skip_zero_advantage_backward=True, rdma_min_tensor_bytes=None
+        ).build(
+            num_tokens_per_microbatch_per_dp_rank=8,
+            max_context_length=8,
+            num_prompts_per_train_step=1,
+            dp_degree=1,
+            num_pp_microbatches=2,
+            pad_id=0,
+            temperature=1.0,
+            num_topk_logprobs=0,
+            replays_kept_sets=False,
+        )
+
+
+def _document_lengths(microbatch) -> list[int]:
+    """Lengths of the packed samples, without the padding after them."""
+    positions = microbatch.positions[~microbatch.padding_mask]
+    starts = (positions == 0).nonzero().flatten().tolist()
+    return np.diff([*starts, len(positions)]).tolist()
 
 
 @pytest.mark.parametrize("pad_multiple", [1, 4, 8])
