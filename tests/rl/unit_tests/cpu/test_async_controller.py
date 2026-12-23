@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 import torch
 from torchtitan.components.loss import CrossEntropyLoss
+from torchtitan.models.common.dist_moe.runtime import DistMoeRuntime
 from torchtitan.models.common.moe import MicrobatchWiseLoadBalanceLoss, MoE
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
@@ -120,8 +121,11 @@ def test_greedy_training_sampling_raises() -> None:
     [
         ("loss", "needs a PolicyGradientLoss"),
         ("aux_loss", "does not support auxiliary losses"),
-        ("eager_preprocessing", "preprocess_microbatch_groups_lazily=True"),
-        ("pipeline_parallel", "does not support trainer pipeline parallelism"),
+        ("accelerator_graphs", "disable_accelerator_graphs=True"),
+        ("pipeline_parallel_degree", "does not support trainer pipeline parallelism"),
+        ("expert_parallel_degree", "got expert_parallel_degree=2"),
+        ("context_parallel_degree", "context_parallel_degree=2"),
+        ("dist_moe", "Dist-MoE=True"),
     ],
 )
 def test_skip_zero_advantage_backward_rejects(unsupported: str, match: str) -> None:
@@ -129,6 +133,7 @@ def test_skip_zero_advantage_backward_rejects(unsupported: str, match: str) -> N
 
     config = rl_grpo_qwen3_moe_debug_varlen()
     trainer = config.trainer
+    trainer.parallelism.expert_parallel_degree = 1
     batch_builder = dataclasses.replace(
         config.async_loop.training_batch_builder,
         skip_zero_advantage_backward=True,
@@ -145,10 +150,12 @@ def test_skip_zero_advantage_backward_rejects(unsupported: str, match: str) -> N
     elif unsupported == "aux_loss":
         _, moe_config, _, _ = next(trainer.model.traverse(MoE.Config))
         moe_config.router.aux_loss = MicrobatchWiseLoadBalanceLoss.Config(coeff=1e-3)
-    elif unsupported == "eager_preprocessing":
-        trainer.training.preprocess_microbatch_groups_lazily = False
+    elif unsupported == "accelerator_graphs":
+        trainer.training.disable_accelerator_graphs = False
+    elif unsupported == "dist_moe":
+        trainer.dist_moe_runtime = DistMoeRuntime.Config()
     else:
-        trainer.parallelism.pipeline_parallel_degree = 2
+        setattr(trainer.parallelism, unsupported, 2)
     with pytest.raises(ValueError, match=match):
         dataclasses.replace(config, async_loop=async_loop)
 

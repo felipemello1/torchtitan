@@ -215,7 +215,9 @@ def test_forward_backward_uses_global_token_count() -> None:
     engine.optim.zero_grad.assert_called_once_with(set_to_none=True)
     assert engine.num_accumulation_steps == 3
     engine._preprocess_microbatch_groups.assert_called_once_with(
-        microbatch_groups, global_routing_token_counts=torch.tensor([19])
+        microbatch_groups,
+        global_routing_token_counts=torch.tensor([19]),
+        num_forward_only_groups=0,
     )
 
 

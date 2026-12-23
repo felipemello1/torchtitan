@@ -260,7 +260,13 @@ class GraphTrainingEngine(TrainingEngine):
         microbatch_groups: list[list[TrainingMicrobatch]],
         global_loss_token_counts: int | torch.Tensor,
         global_routing_token_counts: torch.Tensor,
+        num_forward_only_groups: int = 0,
     ) -> ForwardBackwardResult:
+        if num_forward_only_groups != 0:
+            raise ValueError(
+                "GraphTrainer does not support num_forward_only_groups, got "
+                f"{num_forward_only_groups}: its graph always runs a backward."
+            )
         if self._optimizer_step is not None and hasattr(self, "checkpointer"):
             self.checkpointer.maybe_wait_for_staging()
         return super().forward_backward(
@@ -274,8 +280,10 @@ class GraphTrainingEngine(TrainingEngine):
         microbatch_groups: list[list[TrainingMicrobatch]],
         *,
         global_routing_token_counts: torch.Tensor,
+        num_forward_only_groups: int = 0,
     ) -> list[tuple[Any, ...]]:
         """Prepare GraphRuntime schedule inputs for AOT single-stage execution."""
+        del num_forward_only_groups  # always 0, see forward_backward
         # The traced loss only receives the shared loss arguments, on both the
         # single-stage and the PP path.
         if any(

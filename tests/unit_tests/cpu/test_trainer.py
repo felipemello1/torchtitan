@@ -406,6 +406,7 @@ def test_pp_forward_backward_copies_global_counts_and_nests_metrics() -> None:
         (True, False, False, 0),
         (False, True, True, 0),
         (False, True, True, 1),
+        (False, False, True, 1),
     ],
 )
 def test_forward_backward_runs_whole_accumulation(
@@ -479,6 +480,7 @@ def test_forward_backward_runs_whole_accumulation(
     engine.garbage_collector = SimpleNamespace(run=MagicMock())
     engine.optim = SimpleNamespace(zero_grad=MagicMock())
     engine._accelerator_graph_per_microbatch_group_enabled = per_group_graph
+    engine._forward_backward_accelerator_graph_enabled = per_group_graph
     engine.sdc_replayer = None
     engine._non_pp_forward_backward_microbatch = forward_backward_body
     engine._run_forward_backward = partial(
@@ -537,6 +539,31 @@ def test_forward_backward_runs_whole_accumulation(
         "max_num_documents": 4,
         "processor": "VALUE",
     }
+
+
+@pytest.mark.parametrize(
+    ("num_forward_only_groups", "pp_enabled", "graph_enabled", "match"),
+    [
+        (-1, False, False, "at least 0"),
+        (2, False, False, "leave one group that runs a backward"),
+        (1, True, False, "pipeline parallelism"),
+        (1, False, True, "accelerator graphs"),
+    ],
+)
+def test_forward_backward_rejects_forward_only_groups(
+    num_forward_only_groups: int, pp_enabled: bool, graph_enabled: bool, match: str
+) -> None:
+    engine = object.__new__(TrainingEngine)
+    engine.parallelism_context = SimpleNamespace(pp_enabled=pp_enabled)
+    engine._forward_backward_accelerator_graph_enabled = graph_enabled
+
+    with pytest.raises(ValueError, match=match):
+        engine.forward_backward(
+            microbatch_groups=[[_batch()], [_batch()]],
+            global_loss_token_counts=1,
+            global_routing_token_counts=torch.tensor([1]),
+            num_forward_only_groups=num_forward_only_groups,
+        )
 
 
 def test_accelerator_graph_wrapper_returns_graph_owned_output():

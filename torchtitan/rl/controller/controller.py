@@ -574,22 +574,38 @@ class Controller(Configurable):
                         f"trainer.model.{aux_loss[0]}."
                     )
 
-                # The trainer must be able to skip the backward of single microbatches.
-                if not self.trainer.training.preprocess_microbatch_groups_lazily:
+                if not self.trainer.training.disable_accelerator_graphs:
                     raise ValueError(
                         "skip_zero_advantage_backward needs "
-                        "trainer.training.preprocess_microbatch_groups_lazily=True, which "
-                        "runs without accelerator graphs: a captured graph can't change how "
-                        "many microbatches skip the backward."
+                        "trainer.training.disable_accelerator_graphs=True: a captured graph "
+                        "can't change how many microbatches skip the backward."
                     )
-                # TODO: run forward-only groups through the pipeline schedule's eval(), as
-                # validation does. Each switch between eval() and step() rebuilds the
+
+                # TODO: run forward-only microbatches through the pipeline schedule's eval(),
+                # as validation does. Each switch between eval() and step() rebuilds the
                 # schedule's metadata, so measure that cost first.
-                if self.trainer.parallelism.pipeline_parallel_degree > 1:
+                parallelism = self.trainer.parallelism
+                if parallelism.pipeline_parallel_degree > 1:
                     raise ValueError(
                         "skip_zero_advantage_backward does not support trainer pipeline "
                         "parallelism, got pipeline_parallel_degree="
-                        f"{self.trainer.parallelism.pipeline_parallel_degree}."
+                        f"{parallelism.pipeline_parallel_degree}."
+                    )
+
+                # TODO: test forward-only microbatches with expert parallelism, context
+                # parallelism and Dist-MoE, then drop this check. RL trainers with them have
+                # never run a forward under no_grad, where e.g. DeepEP takes another path.
+                if (
+                    parallelism.expert_parallel_degree > 1
+                    or parallelism.context_parallel_degree > 1
+                    or self.trainer.dist_moe_runtime is not None
+                ):
+                    raise ValueError(
+                        "skip_zero_advantage_backward does not support trainer expert "
+                        "parallelism, context parallelism or Dist-MoE yet, got "
+                        f"expert_parallel_degree={parallelism.expert_parallel_degree}, "
+                        f"context_parallel_degree={parallelism.context_parallel_degree}, "
+                        f"Dist-MoE={self.trainer.dist_moe_runtime is not None}."
                     )
 
             if self.generator.sampling.filters_vocab:

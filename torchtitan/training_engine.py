@@ -47,6 +47,7 @@ from torchtitan.distributed.activation_remat import (
 )
 from torchtitan.distributed.batch_invariant import set_batch_invariance
 from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype_
+from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_forward_only
 from torchtitan.distributed.pipeline_parallel import (
     prepare_pipeline_schedule_for_accelerator_graph,
 )
@@ -724,8 +725,8 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
 
         Args:
             num_forward_only_groups: How many groups, from the first, skip the backward
-                because their gradient is 0 on every rank. Needs
-                ``training.preprocess_microbatch_groups_lazily`` and no pipeline parallelism.
+                because their gradient is 0 on every rank. Not supported with pipeline
+                parallelism or accelerator graphs.
 
         Example (4 groups, num_forward_only_groups=2):
 
@@ -734,13 +735,23 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         """
         if not microbatch_groups:
             raise ValueError("microbatch_groups must not be empty.")
-        if num_forward_only_groups >= len(microbatch_groups):
-            # It gives every parameter a gradient, and with deferred reduction it reduces them.
+        # The last group's backward gives every parameter a gradient and, with deferred
+        # reduction, reduces them.
+        if not 0 <= num_forward_only_groups < len(microbatch_groups):
             raise ValueError(
-                "The last microbatch group must run a backward, got "
-                f"num_forward_only_groups={num_forward_only_groups} of "
-                f"{len(microbatch_groups)} groups."
+                "num_forward_only_groups must be at least 0 and leave one group that runs "
+                f"a backward, got {num_forward_only_groups} of {len(microbatch_groups)} "
+                "groups."
             )
+        if num_forward_only_groups > 0 and (
+            self.parallelism_context.pp_enabled
+            or self._forward_backward_accelerator_graph_enabled
+        ):
+            raise ValueError(
+                f"num_forward_only_groups={num_forward_only_groups} is not supported with "
+                "pipeline parallelism or accelerator graphs."
+            )
+
         self.num_accumulation_steps = len(microbatch_groups)
         self.garbage_collector.run(self.num_completed_steps + 1)
         self.optim.zero_grad(
@@ -759,13 +770,16 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             step_inputs = self._preprocess_microbatch_groups(
                 microbatch_groups,
                 global_routing_token_counts=global_routing_token_counts,
+                num_forward_only_groups=num_forward_only_groups,
             )
 
         run_forward_backward = self._run_forward_backward
         if num_forward_only_groups > 0:
+            # Only the eager body takes this argument; the accelerator graph runners do not.
             run_forward_backward = partial(
                 run_forward_backward, num_forward_only_groups=num_forward_only_groups
             )
+
         if self.sdc_replayer is not None:
             loss, loss_metrics = self.sdc_replayer.run_fwd_bwd(
                 partial(
@@ -792,14 +806,16 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         microbatch_groups: list[list[TrainingMicrobatch]],
         *,
         global_routing_token_counts: torch.Tensor,
+        num_forward_only_groups: int = 0,
     ) -> list[tuple[Any, ...]]:
         """Preprocess all microbatch groups outside CUDA capture."""
         return [
             self._preprocess_microbatch_group(
                 microbatch_group,
                 global_routing_token_counts=global_routing_token_counts,
+                run_backward=index >= num_forward_only_groups,
             )
-            for microbatch_group in microbatch_groups
+            for index, microbatch_group in enumerate(microbatch_groups)
         ]
 
     def _preprocess_microbatch_group(
@@ -968,6 +984,8 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             if run_backward:
                 with spmd.no_typecheck():
                     loss.backward()
+            else:
+                complete_fsdp_forward_only(self.model_parts[0])
         return loss
 
     def _pp_forward_backward_microbatch_group(

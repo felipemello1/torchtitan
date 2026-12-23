@@ -378,6 +378,11 @@ class TrainingBatchBuilder(Configurable):
         """``build_mrope_positions``: give microbatches with images 3D M-RoPE positions
         (``mrope_positions``), for a trainer model whose image tokens take them
         (`MultimodalModel.Config.uses_mrope_positions`); the controller sets it."""
+        if config.skip_zero_advantage_backward and num_pp_microbatches > 1:
+            raise ValueError(
+                "skip_zero_advantage_backward does not support pipeline parallelism, got "
+                f"num_pp_microbatches={num_pp_microbatches}."
+            )
         self._training_sample_builder = config.training_sample_builder.build()
         self.seq_len = max_context_length
         if num_tokens_per_microbatch_per_dp_rank < max_context_length:
@@ -801,37 +806,69 @@ class TrainingBatchBuilder(Configurable):
             returns             [[[z7], [z6]], [[6, z2], [5]]], 1
         """
         rows = self._assign_training_samples_to_microbatches(training_samples)
-        backward_rows = self._assign_training_samples_to_microbatches(
-            [sample for sample in training_samples if sample.advantage.any()]
-        )
-        # Packed apart, the samples can need more rows. That pays off only if it saves a backward.
-        if len(backward_rows) >= len(rows):
-            return rows, 0
+        zero_advantage_samples: list[TrainingSample] = []
+        other_samples: list[TrainingSample] = []
+        for sample in training_samples:
+            if sample.advantage.any():
+                other_samples.append(sample)
+            else:
+                zero_advantage_samples.append(sample)
 
-        # Fill the padding of the backward rows, longest samples first.
+        if not zero_advantage_samples:
+            return rows, 0
+        if not other_samples:
+            # The engine needs a backward in the last row, even if its gradient is 0.
+            return rows, len(rows) - 1
+
+        backward_rows = self._assign_training_samples_to_microbatches(other_samples)
+
+        # Fill the padding of the backward rows, longest samples first. Prefer a bin that
+        # already holds one of the sample's images, as `_pack_with_lpt` does.
+        bins = [bin_ for row in backward_rows for bin_ in row]
+        bin_num_tokens = [sum(map(self.num_tokens_to_pack, bin_)) for bin_ in bins]
+        bin_image_hashes = [
+            {image.hash_value for sample in bin_ for image in sample.images}
+            for bin_ in bins
+        ]
         forward_only_samples: list[TrainingSample] = []
         for sample in sorted(
-            (sample for sample in training_samples if not sample.advantage.any()),
-            key=self.num_tokens_to_pack,
-            reverse=True,
+            zero_advantage_samples, key=self.num_tokens_to_pack, reverse=True
         ):
-            for bin_ in itertools.chain.from_iterable(backward_rows):
-                num_tokens = sum(map(self.num_tokens_to_pack, [*bin_, sample]))
-                if num_tokens <= self._num_tokens_per_microbatch and (
-                    self._max_num_documents is None
-                    or len(bin_) < self._max_num_documents
-                ):
-                    bin_.append(sample)
-                    break
-            else:
+            num_tokens = self.num_tokens_to_pack(sample)
+            image_hashes = {image.hash_value for image in sample.images}
+            destination = max(
+                (
+                    index
+                    for index, bin_ in enumerate(bins)
+                    if bin_num_tokens[index] + num_tokens
+                    <= self._num_tokens_per_microbatch
+                    and (
+                        self._max_num_documents is None
+                        or len(bin_) < self._max_num_documents
+                    )
+                ),
+                key=lambda index: not image_hashes.isdisjoint(bin_image_hashes[index]),
+                default=None,
+            )
+            if destination is None:
                 forward_only_samples.append(sample)
+                continue
+
+            bins[destination].append(sample)
+            bin_num_tokens[destination] += num_tokens
+            bin_image_hashes[destination] |= image_hashes
+
         forward_only_rows = self._assign_training_samples_to_microbatches(
             forward_only_samples
         )
 
-        # The last row runs a backward even if every advantage is 0: the engine needs one.
-        rows = forward_only_rows + backward_rows
-        return rows, min(len(forward_only_rows), len(rows) - 1)
+        # Packed apart, the samples can need more rows. A backward costs about two forwards.
+        num_saved_backwards = len(rows) - len(backward_rows)
+        num_added_forwards = len(forward_only_rows) - num_saved_backwards
+        if num_added_forwards >= 2 * num_saved_backwards:
+            return rows, 0
+
+        return forward_only_rows + backward_rows, len(forward_only_rows)
 
     def _attention_workload(self, training_samples: list[TrainingSample]) -> int:
         """Estimate document and tail-padding attention as squared lengths.

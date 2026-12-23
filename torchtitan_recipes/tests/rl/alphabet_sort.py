@@ -1009,10 +1009,14 @@ def rl_grpo_fsdp2_gen_tp2_compile() -> Controller.Config:
     config.trainer.parallelism.data_parallel_shard_degree = 2
     config.trainer.parallelism.tensor_parallel_degree = 1
     config.generator.parallelism.tensor_parallel_degree = 2
+    # The two rollouts of a prompt often get the same reward, so their advantage is 0. With
+    # enough rollouts and small microbatches, some microbatches hold only those.
+    config.async_loop.training_batch_builder.skip_zero_advantage_backward = True
+    config.async_loop.num_prompts_per_train_step = 24
     return _configure_ci(
         config,
         steps=5,
-        num_tokens_per_microbatch=2048,
+        num_tokens_per_microbatch=1024,
         max_generated_tokens=256,
         use_hf_assets_from_env=True,
     )
