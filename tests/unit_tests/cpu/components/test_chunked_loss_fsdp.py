@@ -6,7 +6,9 @@
 
 import copy
 import itertools
+from contextlib import nullcontext
 from functools import partial
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -22,6 +24,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.pipeline_parallel import _build_pipeline_schedule
+from torchtitan.training_engine import TrainingEngine
 
 
 class _Decoder(torch.nn.Module):
@@ -300,12 +303,94 @@ def _exercise_multi_output_head(device, world_size):
             )
 
 
+def _advantage_weighted_loss(logits, labels, count, *, advantages):
+    nll = torch.nn.functional.cross_entropy(logits, labels, reduction="none")
+    return (nll * advantages).sum() / count, {}
+
+
 class TestChunkedLossFSDP(DTensorTestBase):
     device_type = "cpu"
 
     @property
     def world_size(self):
         return 4
+
+    @with_comms
+    def test_forward_only_groups_keep_every_gradient(self):
+        # The first num_zero_groups of 4 groups have advantage 0 on every rank. With 4, the last
+        # group still runs a backward, and every gradient is 0.
+        torch.set_num_threads(1)
+        device = torch.device(self.device_type, self.rank)
+        for replicated, deferred, num_zero_groups in itertools.product(
+            (False, True), (False, True), (2, 4)
+        ):
+            mesh = init_device_mesh(
+                self.device_type,
+                (2, 2) if replicated else (self.world_size,),
+                mesh_dim_names=("dp_replicate", "dp_shard")
+                if replicated
+                else ("dp_shard",),
+            )
+            torch.manual_seed(42)
+            model = _Decoder().to(device)
+            fully_shard(model.projection, mesh=mesh)
+            fully_shard(
+                [model.norm, model.lm_head], mesh=mesh, reshard_after_forward=False
+            )
+            fully_shard(model, mesh=mesh)
+            loss_fn = ChunkedLossWrapper.Config(num_chunks=4).build()
+            loss_fn.set_lm_head(model.lm_head)
+            loss_fn.loss_fn = _advantage_weighted_loss
+
+            engine = object.__new__(TrainingEngine)
+            engine.model_parts = [model]
+            engine.loss_fn = loss_fn
+            engine.config = SimpleNamespace(
+                debug=SimpleNamespace(spmd_typechecking=False)
+            )
+            engine.parallelism_context = SimpleNamespace(
+                pp_enabled=False,
+                dp_replicate_enabled=replicated,
+                activate_spmd=lambda **kwargs: nullcontext(),
+            )
+            torch.manual_seed(1000 + self.rank)
+            groups = [
+                (
+                    model.sample_inputs(device),
+                    torch.randint(16, (8,), device=device),
+                    {},
+                    {
+                        "advantages": torch.randn(8, device=device)
+                        * (index >= num_zero_groups)
+                    },
+                )
+                for index in range(4)
+            ]
+
+            results = []
+            for num_forward_only_groups in (0, min(num_zero_groups, 3)):
+                model.zero_grad(set_to_none=True)
+                loss, _ = engine._forward_backward_body(
+                    groups,
+                    torch.tensor(32, device=device),
+                    defer_fsdp_gradient_reduction=deferred,
+                    num_forward_only_groups=num_forward_only_groups,
+                )
+                gradients = {
+                    name: parameter.grad.to_local().clone()
+                    for name, parameter in model.named_parameters()
+                }
+                results.append((loss, gradients))
+
+            label = f"{replicated=}/{deferred=}/{num_zero_groups=}"
+            (full_loss, full_gradients), (loss, gradients) = results
+            if not torch.equal(loss, full_loss):
+                raise RuntimeError(f"{label}: loss {loss} != {full_loss}")
+            for name, expected in full_gradients.items():
+                if not torch.equal(gradients[name], expected):
+                    raise RuntimeError(f"{label}: the gradient of {name} changed")
+                if expected.any() != (num_zero_groups < 4):
+                    raise RuntimeError(f"{label}: unexpected zeros in {name}")
 
     @with_comms
     def test_accumulation_and_recovery(self):

@@ -342,12 +342,14 @@ def test_forward_backward_accumulates_microbatch_metrics(rdma: bool) -> None:
             [[microbatch] for microbatch in microbatches],
             torch.tensor([3]),
             torch.tensor([2]),
+            num_forward_only_groups=1,
         )
 
         engine.forward_backward.assert_called_once_with(
             microbatch_groups=ANY,
             global_loss_token_counts=torch.tensor([3]),
             global_routing_token_counts=torch.tensor([2]),
+            num_forward_only_groups=1,
         )
         # RDMAMicrobatches are read through the prefetcher; by value, the column is passed as is.
         groups = engine.forward_backward.call_args.kwargs["microbatch_groups"]
@@ -390,7 +392,11 @@ def test_forward_backward_rejects_a_misplaced_rdma_microbatch(
     with pytest.raises(ValueError, match=r"expected \(0, 1, 0\)"):
         asyncio.run(
             Trainer.forward_backward(
-                trainer, [[wrong]], torch.tensor([1]), torch.tensor([1])
+                trainer,
+                [[wrong]],
+                torch.tensor([1]),
+                torch.tensor([1]),
+                num_forward_only_groups=0,
             )
         )
     wrong.read.assert_not_called()
@@ -428,7 +434,11 @@ def test_forward_backward_preprocesses_images_before_training() -> None:
         microbatch.preprocess_images.return_value = preprocessed
 
         await Trainer.forward_backward(
-            trainer, [[microbatch]], torch.tensor([1]), torch.tensor([1])
+            trainer,
+            [[microbatch]],
+            torch.tensor([1]),
+            torch.tensor([1]),
+            num_forward_only_groups=0,
         )
 
         groups = engine.forward_backward.call_args.kwargs["microbatch_groups"]
@@ -458,13 +468,18 @@ def test_forward_backward_without_last_pipeline_stage_returns_no_metrics() -> No
         ]
 
         result = await Trainer.forward_backward(
-            trainer, microbatch_groups, torch.tensor([3]), torch.tensor([2])
+            trainer,
+            microbatch_groups,
+            torch.tensor([3]),
+            torch.tensor([2]),
+            num_forward_only_groups=0,
         )
 
         engine.forward_backward.assert_called_once_with(
             microbatch_groups=microbatch_groups,
             global_loss_token_counts=torch.tensor([3]),
             global_routing_token_counts=torch.tensor([2]),
+            num_forward_only_groups=0,
         )
         assert trainer._step_num_tokens_per_dp_rank == (
             4 * trainer.config.training.num_tokens_per_microbatch_per_dp_rank

@@ -199,7 +199,8 @@ class TrainingSampleBuilder(Configurable):
         """TrainingSample builder filtering knobs."""
 
         drop_zero_std_reward_groups: bool = True
-        """Drop zero-reward-variance groups;"""
+        """Drop zero-reward-variance groups. When False,
+        `TrainingBatchBuilder.Config.skip_zero_advantage_backward` can skip their backward."""
 
     def __init__(self, config: Config) -> None:
         self.config = config

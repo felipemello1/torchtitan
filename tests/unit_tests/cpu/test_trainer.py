@@ -400,14 +400,20 @@ def test_pp_forward_backward_copies_global_counts_and_nests_metrics() -> None:
 
 
 @pytest.mark.parametrize(
-    ("per_group_graph", "lazily", "set_to_none"),
-    [(False, False, True), (True, False, False), (False, True, True)],
+    ("per_group_graph", "lazily", "set_to_none", "num_forward_only_groups"),
+    [
+        (False, False, True, 0),
+        (True, False, False, 0),
+        (False, True, True, 0),
+        (False, True, True, 1),
+    ],
 )
 def test_forward_backward_runs_whole_accumulation(
     monkeypatch,
     per_group_graph: bool,
     lazily: bool,
     set_to_none: bool,
+    num_forward_only_groups: int,
 ) -> None:
     captured: dict[str, Any] = {}
     events: list[str] = []
@@ -429,8 +435,11 @@ def test_forward_backward_runs_whole_accumulation(
 
     losses = iter((torch.tensor(1.0), torch.tensor(2.0)))
 
-    def forward_backward_body(*, inputs, labels, model_kwargs, loss_kwargs):
+    def forward_backward_body(
+        *, inputs, labels, model_kwargs, loss_kwargs, run_backward
+    ):
         captured.setdefault("fwd_bwd_args", []).append((inputs, labels, model_kwargs))
+        captured.setdefault("run_backward", []).append(run_backward)
         events.append("forward")
         torch.testing.assert_close(
             loss_kwargs["global_loss_token_counts"], torch.tensor(2)
@@ -490,6 +499,7 @@ def test_forward_backward_runs_whole_accumulation(
         microbatch_groups=[[microbatch] for microbatch in microbatches],
         global_loss_token_counts=2,
         global_routing_token_counts=torch.tensor([2]),
+        num_forward_only_groups=num_forward_only_groups,
     )
 
     torch.testing.assert_close(result.loss, torch.tensor(3.0))
@@ -497,7 +507,9 @@ def test_forward_backward_runs_whole_accumulation(
         1.0,
         2.0,
     ]
-    assert result.num_flops == 200
+    assert captured["run_backward"] == [num_forward_only_groups == 0, True]
+    # A forward without a backward counts a third of the 100 FLOPs.
+    assert result.num_flops == (133 if num_forward_only_groups else 200)
     assert engine.num_accumulation_steps == 2
     assert engine.ntokens_seen == 114
     # Lazy preprocessing moves each microbatch to the device just before its forward.
@@ -1749,13 +1761,14 @@ def test_fsdp_gradient_accumulation_reduction_policy(
 def test_pp_lazy_preprocessing_prepares_each_group_before_its_step() -> None:
     events: list[str] = []
 
-    def preprocess(microbatch_group, *, global_routing_token_counts):
+    def preprocess(microbatch_group, *, global_routing_token_counts, run_backward):
         events.append(f"preprocess group{int(microbatch_group[0].input.item())}")
         torch.testing.assert_close(global_routing_token_counts, torch.tensor([5]))
         return TrainingEngine._preprocess_microbatch_group(
             engine,
             microbatch_group,
             global_routing_token_counts=global_routing_token_counts,
+            run_backward=run_backward,
         )
 
     def pp_step(*, finalize_gradients, **kwargs):

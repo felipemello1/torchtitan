@@ -105,12 +105,14 @@ class SDCReplayMismatchTrainingEngine(TrainingEngine):
         labels: torch.Tensor | tuple[torch.Tensor, ...],
         model_kwargs: dict[str, Any],
         loss_kwargs: dict[str, Any],
+        run_backward: bool = True,
     ) -> torch.Tensor:
         loss = super()._non_pp_forward_backward_microbatch(
             inputs=inputs,
             labels=labels,
             model_kwargs=model_kwargs,
             loss_kwargs=loss_kwargs,
+            run_backward=run_backward,
         )
         self._num_forward_backward_calls += 1
         if self._num_forward_backward_calls != 2 or dist.get_rank() != 0:

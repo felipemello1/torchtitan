@@ -18,6 +18,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import numpy as np
 import pytest
 import torch
+from torchtitan.components.loss import CrossEntropyLoss
+from torchtitan.models.common.moe import MicrobatchWiseLoadBalanceLoss, MoE
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
 from torchtitan.rl.controller.metrics import (
@@ -111,6 +113,44 @@ def test_greedy_training_sampling_raises() -> None:
     )
     with pytest.raises(ValueError, match="generator.sampling.temperature"):
         dataclasses.replace(config, generator=generator)
+
+
+@pytest.mark.parametrize(
+    "unsupported, match",
+    [
+        ("loss", "needs a PolicyGradientLoss"),
+        ("aux_loss", "does not support auxiliary losses"),
+        ("eager_preprocessing", "preprocess_microbatch_groups_lazily=True"),
+        ("pipeline_parallel", "does not support trainer pipeline parallelism"),
+    ],
+)
+def test_skip_zero_advantage_backward_rejects(unsupported: str, match: str) -> None:
+    from torchtitan_recipes.tests.rl.alphabet_sort import rl_grpo_qwen3_moe_debug_varlen
+
+    config = rl_grpo_qwen3_moe_debug_varlen()
+    trainer = config.trainer
+    batch_builder = dataclasses.replace(
+        config.async_loop.training_batch_builder,
+        skip_zero_advantage_backward=True,
+        rdma_min_tensor_bytes=None,
+    )
+    async_loop = dataclasses.replace(
+        config.async_loop, training_batch_builder=batch_builder
+    )
+    # Valid as it is: only the change below makes it raise.
+    dataclasses.replace(config, async_loop=async_loop)
+
+    if unsupported == "loss":
+        trainer.loss = CrossEntropyLoss.Config()
+    elif unsupported == "aux_loss":
+        _, moe_config, _, _ = next(trainer.model.traverse(MoE.Config))
+        moe_config.router.aux_loss = MicrobatchWiseLoadBalanceLoss.Config(coeff=1e-3)
+    elif unsupported == "eager_preprocessing":
+        trainer.training.preprocess_microbatch_groups_lazily = False
+    else:
+        trainer.parallelism.pipeline_parallel_degree = 2
+    with pytest.raises(ValueError, match=match):
+        dataclasses.replace(config, async_loop=async_loop)
 
 
 def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:

@@ -143,6 +143,7 @@ def _batch_queue(num_batches: int) -> asyncio.Queue:
         queue.put_nowait(
             SimpleNamespace(
                 microbatch_groups=[],
+                num_forward_only_groups=0,
                 global_loss_token_counts=torch.tensor(1),
                 global_routing_token_counts=None,
                 group_ids=[],

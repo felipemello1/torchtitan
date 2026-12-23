@@ -197,6 +197,9 @@ class TrainingBatch:
     microbatch_groups: (
         list[list[list[TrainingMicrobatch]]] | list[list[list[RDMAMicrobatch]]]
     )
+    num_forward_only_groups: int
+    """How many groups, from the first, need no backward: every sample in them has advantage 0.
+    The last group is never one of them."""
     global_loss_token_counts: torch.Tensor
     global_routing_token_counts: torch.Tensor
     metrics: list[m.Metric]
@@ -318,6 +321,16 @@ class TrainingBatchBuilder(Configurable):
         When unset, the trainer uses the microbatch token capacity as the
         CUDA-graph-safe metadata bound without imposing a tighter packing cap.
         """
+        skip_zero_advantage_backward: bool = False
+        """Run no backward for microbatches that hold only zero-advantage samples: their gradient
+        is exactly 0.
+
+        Set it with `drop_zero_std_reward_groups=False`, which keeps groups whose rollouts all got
+        the same reward. Those samples still run the forward and the loss, so the loss, its token
+        count and the metrics cover them.
+
+        They are packed apart from the other samples and run under `no_grad`, so gradients and
+        metrics can differ from a run with False by rounding."""
         rdma_min_tensor_bytes: int | None = 1024
         """Send microbatch tensors of at least this many bytes as RDMA buffers (`RDMAMicrobatch`),
         not in the RPC message:
@@ -381,6 +394,7 @@ class TrainingBatchBuilder(Configurable):
         self._per_sample_pad_multiple = config.per_sample_pad_multiple
         self._max_num_documents = config.max_num_documents
         self._num_mtp_layers = config.num_mtp_layers
+        self._skip_zero_advantage_backward = config.skip_zero_advantage_backward
         self._build_mrope_positions = build_mrope_positions
         self._num_prompts_per_train_step = num_prompts_per_train_step
         self._dp_degree = dp_degree
@@ -565,9 +579,15 @@ class TrainingBatchBuilder(Configurable):
             num_metric_only_groups,
             group_ids,
         ) = self._take_groups()
-        assignments = self._assign_training_samples_to_microbatches(
-            training_samples, num_pp_microbatches=self._num_pp_microbatches
-        )
+        num_forward_only_groups = 0
+        if self._skip_zero_advantage_backward:
+            assignments, num_forward_only_groups = self._assign_forward_only_first(
+                training_samples
+            )
+        else:
+            assignments = self._assign_training_samples_to_microbatches(
+                training_samples, num_pp_microbatches=self._num_pp_microbatches
+            )
         microbatches = [
             [self._pack_training_samples(samples) for samples in rank_assignments]
             for rank_assignments in assignments
@@ -600,6 +620,7 @@ class TrainingBatchBuilder(Configurable):
                 microbatches[start : start + num_pp_microbatches]
                 for start in range(0, len(microbatches), num_pp_microbatches)
             ],
+            num_forward_only_groups=num_forward_only_groups,
             global_loss_token_counts=global_loss_token_counts,
             global_routing_token_counts=global_routing_token_counts,
             metrics=[
@@ -618,6 +639,10 @@ class TrainingBatchBuilder(Configurable):
                     training_samples,
                     num_rollout_groups,
                     num_metric_only_groups,
+                ),
+                m.Metric(
+                    "train_batch/num_forward_only_microbatches",
+                    m.NoReduce(float(num_forward_only_groups)),
                 ),
             ],
             group_ids=group_ids,
@@ -758,6 +783,55 @@ class TrainingBatchBuilder(Configurable):
             [bins[sorted_bin_indices[index]] for index in rank_indices]
             for rank_indices in bin_indices_by_rank
         ]
+
+    def _assign_forward_only_first(
+        self, training_samples: list[TrainingSample]
+    ) -> tuple[list[list[list[TrainingSample]]], int]:
+        """Pack zero-advantage samples into rows of their own, which need no backward.
+
+        Returns the `[num_microbatches][dp_degree]` rows, forward-only rows first, and how many
+        are forward-only. A row runs on every DP rank at once, so one sample with a gradient
+        makes the whole row run a backward.
+
+        Example (dp_degree=2, 8 tokens per microbatch; a sample is its length, z: advantage 0):
+
+            samples             5  6  z7  z6  z2
+            backward rows       [[6, z2], [5]]     z2 fits in the padding, so it adds no row
+            forward-only rows   [[z7], [z6]]
+            returns             [[[z7], [z6]], [[6, z2], [5]]], 1
+        """
+        rows = self._assign_training_samples_to_microbatches(training_samples)
+        backward_rows = self._assign_training_samples_to_microbatches(
+            [sample for sample in training_samples if sample.advantage.any()]
+        )
+        # Packed apart, the samples can need more rows. That pays off only if it saves a backward.
+        if len(backward_rows) >= len(rows):
+            return rows, 0
+
+        # Fill the padding of the backward rows, longest samples first.
+        forward_only_samples: list[TrainingSample] = []
+        for sample in sorted(
+            (sample for sample in training_samples if not sample.advantage.any()),
+            key=self.num_tokens_to_pack,
+            reverse=True,
+        ):
+            for bin_ in itertools.chain.from_iterable(backward_rows):
+                num_tokens = sum(map(self.num_tokens_to_pack, [*bin_, sample]))
+                if num_tokens <= self._num_tokens_per_microbatch and (
+                    self._max_num_documents is None
+                    or len(bin_) < self._max_num_documents
+                ):
+                    bin_.append(sample)
+                    break
+            else:
+                forward_only_samples.append(sample)
+        forward_only_rows = self._assign_training_samples_to_microbatches(
+            forward_only_samples
+        )
+
+        # The last row runs a backward even if every advantage is 0: the engine needs one.
+        rows = forward_only_rows + backward_rows
+        return rows, min(len(forward_only_rows), len(rows) - 1)
 
     def _attention_workload(self, training_samples: list[TrainingSample]) -> int:
         """Estimate document and tail-padding attention as squared lengths.

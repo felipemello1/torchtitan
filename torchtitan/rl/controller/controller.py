@@ -104,7 +104,7 @@ from typing import Any
 import torch  # noqa: F401
 
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
-from torchtitan.components.loss import ChunkedLossWrapper
+from torchtitan.components.loss import ChunkedLossWrapper, Loss
 from torchtitan.components.renderer import RendererConfig
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import (
@@ -114,6 +114,7 @@ from torchtitan.config import (
     PrecisionConfig,
 )
 from torchtitan.config.format import format_config
+from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.system import ActorSystem, TrainerHandle
@@ -557,10 +558,42 @@ class Controller(Configurable):
             # e.g. rollout max length cannot be larger than the model max_seq_len
             # or the packing len, etc.
 
+            if self.async_loop.training_batch_builder.skip_zero_advantage_backward:
+                # Advantage 0 must mean no gradient, from any loss.
+                if not isinstance(self._inner_loss, PolicyGradientLoss.Config):
+                    raise ValueError(
+                        "skip_zero_advantage_backward needs a PolicyGradientLoss, whose "
+                        "gradient is proportional to the advantage; got "
+                        f"{type(self._inner_loss).__qualname__}."
+                    )
+                aux_loss = next(self.trainer.model.traverse(AuxLoss.Config), None)
+                if aux_loss is not None:
+                    raise ValueError(
+                        "skip_zero_advantage_backward does not support auxiliary losses, "
+                        "which give zero-advantage samples a gradient; got one at "
+                        f"trainer.model.{aux_loss[0]}."
+                    )
+
+                # The trainer must be able to skip the backward of single microbatches.
+                if not self.trainer.training.preprocess_microbatch_groups_lazily:
+                    raise ValueError(
+                        "skip_zero_advantage_backward needs "
+                        "trainer.training.preprocess_microbatch_groups_lazily=True, which "
+                        "runs without accelerator graphs: a captured graph can't change how "
+                        "many microbatches skip the backward."
+                    )
+                # TODO: run forward-only groups through the pipeline schedule's eval(), as
+                # validation does. Each switch between eval() and step() rebuilds the
+                # schedule's metadata, so measure that cost first.
+                if self.trainer.parallelism.pipeline_parallel_degree > 1:
+                    raise ValueError(
+                        "skip_zero_advantage_backward does not support trainer pipeline "
+                        "parallelism, got pipeline_parallel_degree="
+                        f"{self.trainer.parallelism.pipeline_parallel_degree}."
+                    )
+
             if self.generator.sampling.filters_vocab:
-                loss = self.trainer.loss
-                if isinstance(loss, ChunkedLossWrapper.Config):
-                    loss = loss.loss_fn
+                loss = self._inner_loss
                 if not isinstance(loss, PolicyGradientLoss.Config):
                     raise ValueError(
                         "top-k/top-p sampling (generator.sampling.top_k or top_p < 1) needs a "
@@ -644,12 +677,16 @@ class Controller(Configurable):
         @property
         def _score_centering(self) -> ScoreCentering.Config | None:
             """The policy loss's score centering, if any."""
-            loss = self.trainer.loss
-            if isinstance(loss, ChunkedLossWrapper.Config):
-                loss = loss.loss_fn
+            loss = self._inner_loss
             if isinstance(loss, PolicyGradientLoss.Config):
                 return loss.score_centering
             return None
+
+        @property
+        def _inner_loss(self) -> Loss.Config:
+            """The trainer's loss, without its `ChunkedLossWrapper` if it has one."""
+            loss = self.trainer.loss
+            return loss.loss_fn if isinstance(loss, ChunkedLossWrapper.Config) else loss
 
         @property
         def avg_num_seqs_per_generator_dp_rank(self) -> int:
@@ -1547,6 +1584,7 @@ class Controller(Configurable):
                                 ],
                                 packed.global_loss_token_counts,
                                 packed.global_routing_token_counts,
+                                packed.num_forward_only_groups,
                             )
                             for dp_rank, trainer_at_dp_rank in enumerate(
                                 self.trainer.by_dp_rank

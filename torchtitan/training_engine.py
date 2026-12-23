@@ -718,10 +718,29 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         microbatch_groups: list[list[TrainingMicrobatch]],
         global_loss_token_counts: int | torch.Tensor,
         global_routing_token_counts: torch.Tensor,
+        num_forward_only_groups: int = 0,
     ) -> ForwardBackwardResult:
-        """Run all microbatch groups for one optimizer update."""
+        """Run all microbatch groups for one optimizer update.
+
+        Args:
+            num_forward_only_groups: How many groups, from the first, skip the backward
+                because their gradient is 0 on every rank. Needs
+                ``training.preprocess_microbatch_groups_lazily`` and no pipeline parallelism.
+
+        Example (4 groups, num_forward_only_groups=2):
+
+            groups 0, 1   forward and loss under no_grad
+            groups 2, 3   forward, loss and backward
+        """
         if not microbatch_groups:
             raise ValueError("microbatch_groups must not be empty.")
+        if num_forward_only_groups >= len(microbatch_groups):
+            # It gives every parameter a gradient, and with deferred reduction it reduces them.
+            raise ValueError(
+                "The last microbatch group must run a backward, got "
+                f"num_forward_only_groups={num_forward_only_groups} of "
+                f"{len(microbatch_groups)} groups."
+            )
         self.num_accumulation_steps = len(microbatch_groups)
         self.garbage_collector.run(self.num_completed_steps + 1)
         self.optim.zero_grad(
@@ -742,10 +761,15 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 global_routing_token_counts=global_routing_token_counts,
             )
 
+        run_forward_backward = self._run_forward_backward
+        if num_forward_only_groups > 0:
+            run_forward_backward = partial(
+                run_forward_backward, num_forward_only_groups=num_forward_only_groups
+            )
         if self.sdc_replayer is not None:
             loss, loss_metrics = self.sdc_replayer.run_fwd_bwd(
                 partial(
-                    self._run_forward_backward,
+                    run_forward_backward,
                     step_inputs,
                     global_loss_token_counts,
                 ),
@@ -753,7 +777,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 get_loss=lambda output: output[0],
             )
         else:
-            loss, loss_metrics = self._run_forward_backward(
+            loss, loss_metrics = run_forward_backward(
                 step_inputs,
                 global_loss_token_counts,
             )
@@ -783,6 +807,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         microbatch_group: list[TrainingMicrobatch],
         *,
         global_routing_token_counts: torch.Tensor,
+        run_backward: bool = True,
     ) -> tuple[Any, ...]:
         """Preprocess one group: ``(inputs, labels, model_kwargs, loss_kwargs)``, or with PP
         ``(arg_mbs, kwarg_mbs, target_mbs, loss_kwarg_mbs)``."""
@@ -790,8 +815,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         for microbatch in microbatch_group:
             # Preprocessing sees unsharded CPU inputs and runs outside graph
             # capture and SDC replay, so each microbatch is counted once.
-            self._forward_backward_num_flops += self.flops_estimator(
-                microbatch.as_input_dict()
+            num_flops = self.flops_estimator(microbatch.as_input_dict())
+            # The estimate covers one part forward and two parts backward.
+            self._forward_backward_num_flops += (
+                num_flops if run_backward else num_flops // 3
             )
             with (
                 sl.log_trace_span("preprocess_inputs"),
@@ -837,6 +864,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         *,
         defer_fsdp_gradient_reduction: bool,
         preprocess_microbatch_groups_lazily: bool = False,
+        num_forward_only_groups: int = 0,
     ) -> LossAndMetrics:
         """Run all microbatch groups in one graphable call."""
 
@@ -845,6 +873,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         num_accumulation_steps = len(microbatch_groups)
         for accumulation_index, microbatch_group in enumerate(microbatch_groups):
             is_last_accumulation_step = accumulation_index == num_accumulation_steps - 1
+            run_backward = accumulation_index >= num_forward_only_groups
             prepared_inputs = microbatch_group
             if preprocess_microbatch_groups_lazily:
                 # TODO: this waits ~4 ms per microbatch on pageable inputs and varlen's host sync
@@ -852,6 +881,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 prepared_inputs = self._preprocess_microbatch_group(
                     microbatch_group,
                     global_routing_token_counts=self._global_routing_token_counts,
+                    run_backward=run_backward,
                 )
 
             if self.parallelism_context.dp_replicate_enabled:
@@ -894,6 +924,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                         **loss_kwargs,
                         "global_loss_token_counts": global_loss_token_counts,
                     },
+                    run_backward=run_backward,
                 )
                 group_loss_metrics = [self.loss_metrics]
 
@@ -919,9 +950,13 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         labels: torch.Tensor | tuple[torch.Tensor, ...],
         model_kwargs: dict[str, Any],
         loss_kwargs: dict[str, Any],
+        run_backward: bool = True,
     ) -> torch.Tensor:
-        with self.parallelism_context.activate_spmd(
-            typechecking=self.config.debug.spmd_typechecking,
+        with (
+            self.parallelism_context.activate_spmd(
+                typechecking=self.config.debug.spmd_typechecking,
+            ),
+            torch.set_grad_enabled(run_backward),
         ):
             pred = self.model_parts[0](inputs, **model_kwargs)
             loss, self.loss_metrics = self.loss_fn(
@@ -930,8 +965,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 **loss_kwargs,
             )
             del pred
-            with spmd.no_typecheck():
-                loss.backward()
+            if run_backward:
+                with spmd.no_typecheck():
+                    loss.backward()
         return loss
 
     def _pp_forward_backward_microbatch_group(

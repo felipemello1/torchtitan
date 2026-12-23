@@ -264,6 +264,7 @@ class Trainer(Configurable):
         ),
         global_loss_token_counts: torch.Tensor,
         global_routing_token_counts: torch.Tensor,
+        num_forward_only_groups: int,
     ) -> dict[str, float] | None:
         """Run one optimizer step's forward/backward microbatches.
 
@@ -276,6 +277,7 @@ class Trainer(Configurable):
                 global batch.
             global_routing_token_counts: Per-depth non-padding routing-token
                 counts across the global batch.
+            num_forward_only_groups: How many groups, from the first, need no backward.
 
         Returns:
             dict[str, float] | None: Globally-reduced metrics, or ``None`` on
@@ -331,6 +333,7 @@ class Trainer(Configurable):
             microbatch_groups=microbatch_groups,
             global_loss_token_counts=global_loss_token_counts,
             global_routing_token_counts=global_routing_token_counts,
+            num_forward_only_groups=num_forward_only_groups,
         )
         self._num_flops = result.num_flops
         if not engine.pp_has_last_stage:
