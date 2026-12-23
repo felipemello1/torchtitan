@@ -7,7 +7,8 @@
 """MXFP8 linear training with 32x32 weight tiles.
 
 ``MXFP8Linear`` runs every GEMM in MXFP8, on weight operands that FSDP caches.
-``MXFP8BackwardLinear`` runs only the two backward GEMMs in MXFP8.
+``MXFP8BackwardLinear`` runs only the two backward GEMMs in MXFP8, and optionally
+the forward that activation checkpointing recomputes for them.
 
 Tensor shape suffixes:
     M: flattened token rows
@@ -22,6 +23,7 @@ from typing import Literal
 import spmd_types as spmd
 import torch
 import torch.nn.functional as F
+import torch_remat as remat
 from torch import nn
 from torch.autograd.function import once_differentiable
 
@@ -411,7 +413,12 @@ class _MXFP8LinearFunction(torch.autograd.Function):
 
 @torch._dynamo.allow_in_graph
 class _MXFP8BackwardFunction(torch.autograd.Function):
-    """``F.linear`` in BF16 whose DGRAD and WGRAD run in MXFP8."""
+    """``F.linear`` whose DGRAD and WGRAD run in MXFP8.
+
+    The forward runs in BF16, or in MXFP8 with ``forward_in_mxfp8``. Both save the
+    same BF16 tensors: under activation checkpointing, the backward of the first
+    forward reads what the recomputed forward saved.
+    """
 
     @staticmethod
     # pyrefly: ignore [bad-override]
@@ -420,6 +427,7 @@ class _MXFP8BackwardFunction(torch.autograd.Function):
         x: torch.Tensor,
         weight: torch.Tensor,
         bias_N: torch.Tensor | None,
+        forward_in_mxfp8: bool,
         inplace_wgrad_accum: bool,
     ) -> torch.Tensor:
         if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
@@ -453,7 +461,24 @@ class _MXFP8BackwardFunction(torch.autograd.Function):
         ctx.weight_shape = weight.shape
         ctx.wgrad_dtype = weight.grad_dtype or weight.dtype
         ctx.weight_param = weight if inplace_wgrad_accum else None
-        return F.linear(x, weight.flatten(0, -2), bias_N)
+
+        weight_NK = weight.flatten(0, -2)
+        if not forward_in_mxfp8:
+            return F.linear(x, weight_NK, bias_N)
+
+        # Grad mode is off here, so this only runs the forward and saves nothing.
+        operands = _quantize_mxfp8_weight(weight_NK)
+        return _MXFP8LinearFunction.apply(
+            x,
+            weight,
+            operands.weight_qdata_fprop_KN,
+            operands.weight_scale_fprop_swizzled,
+            operands.weight_qdata_dgrad_NK,
+            operands.weight_scale_dgrad_swizzled,
+            bias_N,
+            "bf16",  # input_activation_format_for_backward
+            False,  # inplace_wgrad_accum
+        )
 
     @staticmethod
     @once_differentiable
@@ -463,8 +488,9 @@ class _MXFP8BackwardFunction(torch.autograd.Function):
         weight_dgrad_operands = None
         if weight is not None:
             # TODO: quantize once per optimizer step, keyed on the weight's version
-            # counter. Every microbatch repeats this on an unchanged weight. FSDP
-            # would have to free the cached operands when it reshards.
+            # counter. Every microbatch, and an MXFP8 forward, repeats this on an
+            # unchanged weight. FSDP would have to free the cached operands when it
+            # reshards.
             operands = _quantize_mxfp8_weight(weight.flatten(0, -2))
             weight_dgrad_operands = (
                 operands.weight_qdata_dgrad_NK,
@@ -477,7 +503,7 @@ class _MXFP8BackwardFunction(torch.autograd.Function):
             weight_dgrad_operands=weight_dgrad_operands,
             x_hp=x,
         )
-        return grad_input, grad_weight, grad_bias_N, None
+        return grad_input, grad_weight, grad_bias_N, None, None
 
 
 # Marks the functions local-only so SPMD type checking can propagate through
@@ -615,15 +641,16 @@ class MXFP8Linear(Linear):
 
 
 class MXFP8BackwardLinear(Linear):
-    """``Linear`` with MXFP8 gradients and a forward bitwise equal to ``Linear``'s.
+    """``Linear`` with MXFP8 gradients and a first forward bitwise equal to ``Linear``'s.
 
     The weight stays a plain BF16 parameter, which FSDP all-gathers as it does
     for ``Linear``.
 
                           MXFP8Linear               MXFP8BackwardLinear
         FPROP             MXFP8                     BF16
+        recomputed FPROP  MXFP8                     BF16, or MXFP8 (recompute_in_mxfp8)
         DGRAD and WGRAD   MXFP8                     MXFP8
-        weight quantized  once per FSDP unshard     in every backward with a DGRAD
+        weight quantized  once per FSDP unshard     in every MXFP8 FPROP and DGRAD
         saved input       BF16 or MXFP8             BF16
     """
 
@@ -631,8 +658,18 @@ class MXFP8BackwardLinear(Linear):
     class Config(Linear.Config):
         """Drop-in replacement for ``Linear.Config``."""
 
+        recompute_in_mxfp8: bool = False
+        """Use MXFP8 for the forward that activation checkpointing recomputes.
+
+        The first forward, whose output reaches the loss, stays in BF16.
+        """
+
         def __post_init__(self) -> None:
             _validate_block_size(self)
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.recompute_in_mxfp8 = config.recompute_in_mxfp8
 
     def _linear(
         self,
@@ -644,5 +681,8 @@ class MXFP8BackwardLinear(Linear):
             input,
             weight,
             None if bias is None else bias.flatten(),
+            # Read outside the Function: Dynamo guards on it here, so torch.compile
+            # builds one graph for the first forward and one for the recompute.
+            self.recompute_in_mxfp8 and remat.is_recomputing(),
             uses_inplace_wgrad_accum(self.inplace_wgrad_accum, weight, self),
         )

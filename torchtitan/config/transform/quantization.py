@@ -139,9 +139,9 @@ class MXFP8LinearTransform(QuantizationTransform):
     linear selected here produces its columnwise MXFP8 input in both the
     original forward and recomputation, even though the original result is
     discarded. An ideal checkpoint-aware policy could produce it only
-    during recomputation, but distinguishing those executions would add
-    complexity to the linear and its autograd contract. We intentionally
-    apply the same policy to both.
+    during recomputation, but the two executions would then save different
+    tensors, which the checkpoint rejects. We intentionally apply the same
+    policy to both.
 
     More granular ``torch.remat`` policies add further save-versus-recompute
     choices, so the optimal format depends on both model activation
@@ -162,6 +162,20 @@ class MXFP8LinearTransform(QuantizationTransform):
            than in BF16.
     """
 
+    recompute_in_mxfp8: bool = False
+    """With ``backward_only=True``, also run recomputed forwards in MXFP8.
+
+    A layer that activation checkpointing recomputes runs its forward twice:
+
+        first forward       feeds the loss, e.g. RL logprobs        always BF16
+        recomputed forward  feeds only the backward                 MXFP8 if True
+
+    The backward then reads rounded activations. ``fqns`` must list the layers, and
+    should list only FFN projections: in an attention projection, the rounding can
+    give a token a wrong gradient. It acts only in a forward that ``torch_remat``
+    replays in Python, so not on a layer that the remat policy saves.
+    """
+
     def __post_init__(self) -> None:
         if any(not fqn for fqn in self.linears_saving_inputs_for_backward_in_mxfp8):
             raise ValueError(
@@ -173,6 +187,16 @@ class MXFP8LinearTransform(QuantizationTransform):
                 "MXFP8 backward_only=True always saves BF16 inputs, so "
                 "linears_saving_inputs_for_backward_in_mxfp8 must be empty; got "
                 f"{self.linears_saving_inputs_for_backward_in_mxfp8}."
+            )
+        if self.recompute_in_mxfp8 and not self.backward_only:
+            raise ValueError(
+                "MXFP8 recompute_in_mxfp8=True requires backward_only=True; "
+                "MXFP8Linear already runs every forward in MXFP8."
+            )
+        if self.recompute_in_mxfp8 and not self.fqns:
+            raise ValueError(
+                "MXFP8 recompute_in_mxfp8=True requires explicit fqns; an empty list "
+                "also selects attention projections, whose gradients can be wrong."
             )
 
     def transform(self, model):
@@ -226,11 +250,14 @@ class MXFP8LinearTransform(QuantizationTransform):
             owner = config._owner
             assert owner is not None and issubclass(owner, Linear)
             config_cls = get_quantized_linear(quantized_cls, owner).Config
-            saved_input_kwargs = {}
-            if not self.backward_only:
-                saved_input_kwargs["input_activation_format_for_backward"] = (
-                    "mxfp8" if fqn in mxfp8_fqns else "bf16"
-                )
+            if self.backward_only:
+                quantized_kwargs = {"recompute_in_mxfp8": self.recompute_in_mxfp8}
+            else:
+                quantized_kwargs = {
+                    "input_activation_format_for_backward": (
+                        "mxfp8" if fqn in mxfp8_fqns else "bf16"
+                    )
+                }
             new_config = config_cls(
                 in_features=config.in_features,
                 out_features=config.out_features,
@@ -239,7 +266,7 @@ class MXFP8LinearTransform(QuantizationTransform):
                 param_init=config.param_init,
                 sharding_config=config.sharding_config,
                 inplace_wgrad_accum=config.inplace_wgrad_accum,
-                **saved_input_kwargs,
+                **quantized_kwargs,
             )
             if parent is None:
                 model = new_config
@@ -252,7 +279,8 @@ class MXFP8LinearTransform(QuantizationTransform):
         num_bf16 = len(targets) - num_mxfp8
         logger.info(
             f"Converted Linear layers to {quantized_cls.__name__} "
-            f"(backward_only={self.backward_only}) with saved input activation "
+            f"(backward_only={self.backward_only}, "
+            f"recompute_in_mxfp8={self.recompute_in_mxfp8}) with saved input activation "
             f"formats: {num_bf16} bf16, {num_mxfp8} mxfp8"
         )
         logger.debug(f"Linears saving MXFP8 input activations: {sorted(mxfp8_fqns)}")
