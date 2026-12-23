@@ -31,7 +31,7 @@ class _GeneratorActorEndpoints:
         *,
         precision: PrecisionConfig,
         model_path: str,
-        max_num_seqs: int,
+        avg_num_seqs_per_dp_rank: int,
         max_num_topk_logprobs: int,
         output_dir: str,
         vision_processor: VisionProcessor.Config | None = None,
@@ -41,7 +41,7 @@ class _GeneratorActorEndpoints:
             config,
             precision=precision,
             model_path=model_path,
-            max_num_seqs=max_num_seqs,
+            avg_num_seqs_per_dp_rank=avg_num_seqs_per_dp_rank,
             max_num_topk_logprobs=max_num_topk_logprobs,
             output_dir=output_dir,
             rank=current_rank().rank,
@@ -50,10 +50,6 @@ class _GeneratorActorEndpoints:
             vision_processor=vision_processor,
             mooncake_master_address=mooncake_master_address,
         )
-
-    @concurrent_endpoint
-    async def initialize_torchstore_client(self, requester_index: int) -> None:
-        await super().initialize_torchstore_client(requester_index)
 
     @concurrent_endpoint
     async def model_state_dict_layout(self) -> tuple[int, dict[str, TensorShard]]:

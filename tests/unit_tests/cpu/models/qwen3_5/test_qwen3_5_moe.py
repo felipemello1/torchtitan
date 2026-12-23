@@ -47,13 +47,6 @@ class TestSigmoidGatedFeedForward(unittest.TestCase):
                     call(
                         ANY,
                         tp_group,
-                        src=spmd.R,
-                        dst=spmd.S(0),
-                        backward_options={"op_dtype": x_TD.dtype},
-                    ),
-                    call(
-                        ANY,
-                        tp_group,
                         src=spmd.P,
                         dst=spmd.S(0),
                         backward_options={"op_dtype": x_TD.dtype},
@@ -110,6 +103,20 @@ class TestSigmoidGatedFeedForward(unittest.TestCase):
                 expected_names,
             )
             self.assertEqual(redistribute.call_args_list, expected_redistributions)
+
+            if not sp_enabled:
+                reference = torch.sigmoid(shared_expert.gate(x_TD)) * shared_expert.w2(
+                    shared_expert.activation_fn(shared_expert.w13(x_TD))
+                )
+                torch.testing.assert_close(output_TD, reference)
+
+    def test_w2_bias_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "bias=True"):
+            SigmoidGatedFeedForward.Config(
+                w13=Linear.Config(in_features=4, out_features=8, num_linears=2),
+                w2=Linear.Config(in_features=8, out_features=4, bias=True),
+                gate=Linear.Config(in_features=4, out_features=1),
+            ).build()
 
 
 if __name__ == "__main__":
