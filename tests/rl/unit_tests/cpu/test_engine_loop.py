@@ -99,6 +99,7 @@ def _bare_loop(
     rank: int = 0,
     request_dispatcher: RequestDispatcher | None = None,
     inflight: bool = False,
+    burst_size: int = 16,
     dp_size: int = 1,
     dp_routing_strategy: RoutingStrategy.Config | None = None,
     reset_kv_cache_on_model_state_dict_load: bool = False,
@@ -113,7 +114,7 @@ def _bare_loop(
         or _dispatcher(dp_size=dp_size, dp_routing_strategy=dp_routing_strategy),
         rank=rank,
         broadcast_group=None,
-        max_engine_steps_between_decisions=16,
+        max_engine_steps_between_decisions=burst_size,
         reset_kv_cache_on_model_state_dict_load=reset_kv_cache_on_model_state_dict_load,
         fetch_model_state_dict=fetch_model_state_dict,
     )
@@ -715,10 +716,11 @@ def _stop_engine_thread(engine_thread: EngineLoopThread) -> None:
     event_loop.close()
 
 
-@pytest.fixture
-def engine_thread(monkeypatch):
+# With a burst of 1 step, every step runs while the next decision is broadcast.
+@pytest.fixture(params=[1, 16], ids=lambda burst_size: f"burst_{burst_size}")
+def engine_thread(monkeypatch, request):
     """Returns a function that builds an engine loop around `engine`, with its engine loop thread
-    running; stops those threads afterwards."""
+    running and bursts of `request.param` steps; stops those threads afterwards."""
     # Rank 0 is the only rank, so the decision broadcast and the load's all-reduce are no-ops.
     monkeypatch.setattr(
         engine_loop_module.dist, "broadcast_object_list", lambda *a, **k: None
@@ -729,7 +731,12 @@ def engine_thread(monkeypatch):
     def start(engine: _FakeEngine, **kwargs: Any) -> EngineLoop:
         thread = EngineLoopThread(name="engine-loop")
         engine_threads.append(thread)
-        engine_loop = _bare_loop(event_loop=thread.event_loop, engine=engine, **kwargs)
+        engine_loop = _bare_loop(
+            event_loop=thread.event_loop,
+            engine=engine,
+            burst_size=request.param,
+            **kwargs,
+        )
         engine_loop.engine_thread = thread  # for the tests to check
         return engine_loop
 
@@ -818,10 +825,7 @@ def test_close_releases_the_engine() -> None:
         _stop_engine_thread(engine_thread)
 
 
-@pytest.mark.parametrize("burst_size", [1, 16])
-def test_background_cache_work_progresses_after_last_output(
-    engine_thread, burst_size
-) -> None:
+def test_background_cache_work_progresses_after_last_output(engine_thread) -> None:
     drained = threading.Event()
 
     class SavingEngine(_FakeEngine):
@@ -845,13 +849,121 @@ def test_background_cache_work_progresses_after_last_output(
     async def run():
         engine = SavingEngine()
         loop = engine_thread(engine)
-        loop._max_engine_steps_between_decisions = burst_size
         loop.start()
         result = await asyncio.wait_for(_generate(loop, "r0"), _TIMEOUT_S)
         assert result.request_id == "r0"
         assert await asyncio.to_thread(drained.wait, _TIMEOUT_S)
         assert engine.remaining_steps == 0
         await asyncio.wait_for(loop.close(), _TIMEOUT_S)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "engine_thread, arrival_step, admission_step, expected_broadcasts",
+    [(4, 3, 5, 3), (4, 4, 9, 4), (1, 1, 3, 5)],
+    indirect=["engine_thread"],
+)
+def test_last_step_of_a_burst_runs_while_the_next_decision_is_broadcast(
+    engine_thread, monkeypatch, arrival_step, admission_step, expected_broadcasts
+) -> None:
+    engine = _HeldEngine()
+    # A burst's last step and the broadcast wait for each other, so both time out unless they overlap.
+    overlap = threading.Barrier(2)
+    num_steps = 0
+    num_broadcasts = 0
+    admission_steps: dict[str, int] = {}
+    late = _message(_request("late"))
+
+    def broadcast_object_list(container, **kwargs):
+        nonlocal num_broadcasts
+        num_broadcasts += 1
+        if engine.running:
+            overlap.wait(_TIMEOUT_S)
+
+    monkeypatch.setattr(
+        engine_loop_module.dist, "broadcast_object_list", broadcast_object_list
+    )
+
+    async def run() -> None:
+        engine_loop = engine_thread(engine)
+
+        def admit(request: EngineRequest) -> None:
+            _FakeEngine.admit(engine, request)
+            admission_steps[request.request_id] = num_steps + 1
+            if request.request_id == "late":
+                engine.finish.set()
+
+        def step_hook() -> None:
+            nonlocal num_steps
+            num_steps += 1
+            if num_steps == arrival_step:
+                engine_loop._queue.put(late)
+            if num_steps % engine_loop._max_engine_steps_between_decisions == 0:
+                overlap.wait(_TIMEOUT_S)
+
+        engine.admit = admit
+        engine.step_hook = step_hook
+        engine_loop.start()
+        await asyncio.wait_for(_generate(engine_loop, "r0"), _TIMEOUT_S)
+        await asyncio.wait_for(asyncio.wrap_future(late.reply), _TIMEOUT_S)
+        assert admission_steps == {"r0": 1, "late": admission_step}
+
+        await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+        assert num_broadcasts == expected_broadcasts
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("engine_thread", [1], indirect=True)
+@pytest.mark.parametrize("failing", ["step", "broadcast"])
+def test_failure_while_the_next_decision_is_broadcast_fails_every_call(
+    engine_thread, monkeypatch, failing
+) -> None:
+    engine = _StuckEngine()
+    # Step 1 queues both, so the decision broadcast during step 2 has taken them off the queue.
+    queued, load = _message(_request("queued")), _load(4)
+    step_failed = threading.Event()
+    num_steps = 0
+
+    def broadcast_object_list(container, **kwargs):
+        if container[0].action is not LoopAction.LOAD_MODEL_STATE_DICT:
+            return
+        if failing == "broadcast":
+            raise RuntimeError("broadcast failed")
+        # Held until the test has seen every call fail.
+        step_failed.wait(_TIMEOUT_S)
+
+    monkeypatch.setattr(
+        engine_loop_module.dist, "broadcast_object_list", broadcast_object_list
+    )
+
+    async def run() -> None:
+        engine_loop = engine_thread(engine)
+
+        def step_hook() -> None:
+            nonlocal num_steps
+            num_steps += 1
+            if num_steps == 1:
+                engine_loop._queue.put(queued)
+                engine_loop._queue.put(load)
+            elif failing == "step":
+                raise RuntimeError("step failed")
+
+        engine.step_hook = step_hook
+        engine_loop.start()
+        for call in (
+            _generate(engine_loop, "running"),
+            asyncio.wrap_future(queued.reply),
+            asyncio.wrap_future(load.reply),
+            engine_loop.wait(),
+        ):
+            with pytest.raises(RuntimeError, match=f"{failing} failed"):
+                await asyncio.wait_for(call, _TIMEOUT_S)
+        assert num_steps == 2
+        step_failed.set()
+
+        await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
 
     asyncio.run(run())
 
@@ -1410,10 +1522,14 @@ def test_follower_applies_broadcast_decisions_on_the_engine_thread(
         ]
     )
 
+    load_received = threading.Event()
+
     def broadcast_object_list(container, **kwargs):
         # A follower sends nothing and receives rank 0's decision.
         assert container == [None]
         container[0] = next(decisions)
+        if container[0].action is LoopAction.LOAD_MODEL_STATE_DICT:
+            load_received.set()
 
     monkeypatch.setattr(
         engine_loop_module.dist, "broadcast_object_list", broadcast_object_list
@@ -1426,11 +1542,18 @@ def test_follower_applies_broadcast_decisions_on_the_engine_thread(
     async def run() -> None:
         engine = _loading_engine(monkeypatch, load_pre_hook)
         stepped: list[list[str]] = []
-        engine.step_hook = lambda: stepped.append(list(engine.running))
         # TP rank 1 of a DP=1, TP=2 generator.
         engine_loop = engine_thread(
             engine, rank=1, request_dispatcher=_dispatcher(rank=1, tp_rank=1)
         )
+
+        def step_hook() -> None:
+            stepped.append(list(engine.running))
+            # A follower joins the next broadcast during the last step of its burst, as rank 0 does.
+            if engine_loop._max_engine_steps_between_decisions == 1:
+                assert load_received.wait(_TIMEOUT_S)
+
+        engine.step_hook = step_hook
         engine_loop.start()
 
         # The broadcast CLOSE ends the loop; a follower's close only waits for that.

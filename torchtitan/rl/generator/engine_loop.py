@@ -283,6 +283,13 @@ class EngineLoop:
         `_decide_next_action` is consulted once every `max_engine_steps_between_decisions` steps (a burst),
         so new requests buffer and prefill together instead of on every step.
 
+        A burst's last step runs while the next decision is broadcast, so the next burst starts sooner:
+
+            step 15 | decide | step 16              | admit | step 1 of the next burst
+                             | broadcast (a thread) |
+
+        A request that arrives during step 16 waits for the decision after that one.
+
         Example:
             max_engine_steps_between_decisions = 16
             check `_decide_next_action` --> "STEP"         --> run engine.step 16 times
@@ -300,39 +307,20 @@ class EngineLoop:
         # The last all-rank step check. A burst ending after a step stays awake
         # until the next check confirms that requests and cleanup have drained.
         has_unfinished_requests = False
+        # Set by a burst's last step; None when the next iteration has to make the decision itself.
+        next_decision: asyncio.Future[LoopDecision] | None = None
         try:
             # One-time dispatcher setup before the loop starts.
             self._request_dispatcher.setup(self._rank0_result_drain_failed)
             while True:
-                # Rank 0 decides next decision; followers pass None and learn from the broadcast.
-                decision = (
-                    await self._decide_next_action(
+                if next_decision is None:
+                    next_decision = await self._start_next_decision(
                         pending_engine_requests,
                         pending_load_messages,
                         has_unfinished_requests=has_unfinished_requests,
                     )
-                    if self._rank == 0
-                    else None
-                )
-
-                # Barrier(gloo, CPU): Ship rank 0's decision (incl. prompts) to every TP rank via gloo/CPU, off the
-                # NCCL stream. broadcast_object_list mutates a list in place; `to_thread` runs the
-                # blocking call in a worker so the event loop can still serve generate/load/close.
-                # TODO(perf): overlap this broadcast with the step burst (pipeline the next decision) so
-                # gloo transfer hides behind GPU compute.
-                # TODO(perf): swap broadcast_object_list (double serialization of pickle+broadcast) for a byte
-                # broadcast, to cut pickle overhead. i.e. serialize the decision to bytes on rank 0, then broadcast.
-                # TODO: Revisit when enabling DP>1
-                decision_broadcast_container = [decision] if self._rank == 0 else [None]
-                await asyncio.to_thread(
-                    dist.broadcast_object_list,
-                    decision_broadcast_container,
-                    src=0,
-                    group=self._broadcast_group,
-                    device=torch.device("cpu"),
-                )
-                # get rank 0's broadcasted decision
-                decision = decision_broadcast_container[0]  # [num_ranks]
+                decision = await next_decision
+                next_decision = None
 
                 if decision.action is LoopAction.CLOSE:
                     if self._rank == 0:
@@ -382,15 +370,21 @@ class EngineLoop:
                 # The step burst `max_engine_steps_between_decisions` gives the generator time to buffer
                 # new requests and avoid a prefill in between every engine decode step, which is inefficient.
                 with sl.log_trace_span("vllm_engine_step_burst"):
-                    for _ in range(self._max_engine_steps_between_decisions):
-                        # After a full burst this is the value from before the last step.
-                        # If that step finished all work, rank 0 decides once more without
-                        # waiting and broadcasts an empty STEP, whose first check breaks.
-                        # Cheaper than rechecking after every full burst, a collective on
-                        # the busy path with multi-rank KV offload.
+                    for step in range(self._max_engine_steps_between_decisions):
+                        # After a full burst this is the value from before the last step, and so is the
+                        # decision made there: if that step finished all work, the next STEP is empty and
+                        # its first check breaks.
                         has_unfinished_requests = self._engine.has_unfinished_requests()
                         if not has_unfinished_requests:
                             break
+
+                        if step == self._max_engine_steps_between_decisions - 1:
+                            next_decision = await self._start_next_decision(
+                                pending_engine_requests,
+                                pending_load_messages,
+                                has_unfinished_requests=has_unfinished_requests,
+                            )
+
                         finished_requests = self._engine.step()
                         self._request_dispatcher.process_finished_requests(
                             finished_requests, self.policy_version
@@ -406,6 +400,45 @@ class EngineLoop:
             raise
         finally:
             await self._release_resources()
+
+    async def _start_next_decision(
+        self,
+        pending_engine_requests: list[EngineRequest],
+        pending_load_messages: list[ModelStateDictLoadMessage],
+        *,
+        has_unfinished_requests: bool,
+    ) -> asyncio.Future[LoopDecision]:
+        """ALL RANKS: make the next decision on rank 0 and start its broadcast on a worker thread.
+        The returned future resolves to the decision."""
+        # Rank 0 decides next decision; followers pass None and learn from the broadcast.
+        decision = (
+            await self._decide_next_action(
+                pending_engine_requests,
+                pending_load_messages,
+                has_unfinished_requests=has_unfinished_requests,
+            )
+            if self._rank == 0
+            else None
+        )
+
+        def broadcast_decision() -> LoopDecision:
+            # Barrier(gloo, CPU): Ship rank 0's decision (incl. prompts) to every TP rank via gloo/CPU, off the
+            # NCCL stream. broadcast_object_list mutates a list in place.
+            # TODO(perf): swap broadcast_object_list (double serialization of pickle+broadcast) for a byte
+            # broadcast, to cut pickle overhead. i.e. serialize the decision to bytes on rank 0, then broadcast.
+            # TODO: Revisit when enabling DP>1
+            decision_broadcast_container = [decision]
+            dist.broadcast_object_list(
+                decision_broadcast_container,
+                src=0,
+                group=self._broadcast_group,
+                device=torch.device("cpu"),
+            )
+            return decision_broadcast_container[0]
+
+        # Starts the thread right away. `asyncio.to_thread` in a task would start it only after
+        # `engine.step()`, which blocks the event loop.
+        return asyncio.get_running_loop().run_in_executor(None, broadcast_decision)
 
     async def _rank0_close_and_fail_queue(self, exc: Exception) -> None:
         """RANK 0: after the loop crashed, close the queue so later calls raise, and fail the
